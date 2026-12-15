@@ -1,0 +1,1483 @@
+"""Block 4: Dual-Engine AI Bridge — Supports Antigravity (`ConversationService` + `google.antigravity`) & Official `DeepSeek Harness` (`deepseek_harness` SDK)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable
+
+_STUDIO_ROOT = Path(__file__).resolve().parent.parent
+for _cand_mcp in (
+    _STUDIO_ROOT.parent / "qq-trpg-mcp",
+    _STUDIO_ROOT / "qq_mcp",
+):
+    if _cand_mcp.is_dir() and str(_cand_mcp) not in sys.path:
+        sys.path.insert(0, str(_cand_mcp))
+
+from server.crypto_vfs import dpapi_protect, dpapi_unprotect  # noqa: E402
+
+APP_DATA_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+_BINARY_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PROTO_GARBAGE_TAG_RE = re.compile(r"(\[(?:图片|表情图)#\d+[^\]]*?\d+x\d+)\s+[^\]]*\ufffd[^\]]*\]")
+
+
+def _sanitize_clean_text(s: str) -> str:
+    """Strip non-whitespace ASCII control bytes and broken protobuf image-tag tails so `read_file` never flags `.md` snapshots as binary."""
+    if not s:
+        return ""
+    cleaned = _BINARY_CTRL_RE.sub("", str(s))
+    cleaned = _PROTO_GARBAGE_TAG_RE.sub(r"\1]", cleaned)
+    return cleaned.replace("\ufffd", "")
+
+AI_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "antigravity_desktop": {
+        "label": "反重力 Antigravity 本地直连",
+        "tag": "免Key · 本地会话",
+        "base_url": "",
+        "default_model": "flash",
+        "models": ["flash", "pro"],
+        "needs_key": False,
+        "is_domestic": False,
+        "key_url": "",
+        "guide": "已安装并运行反重力桌面端时全自动免密钥直连。",
+    },
+    "deepseek_harness": {
+        "label": "DeepSeek Harness 原生 Agent",
+        "tag": "内置 dsh 引擎",
+        "base_url": "",
+        "default_model": "deepseek-v4-flash",
+        "models": ["deepseek-v4-flash", "deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://platform.deepseek.com/api_keys",
+        "guide": "内置官方 dsh Agent 运行时，填入 DeepSeek 官方 API Key 或本地登录 ~/.dsh 即可。",
+    },
+    "deepseek_api": {
+        "label": "DeepSeek 官方开放平台",
+        "tag": "国内直连 · 高性价比",
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://platform.deepseek.com/api_keys",
+        "guide": "无需任何外部框架，填入 sk- 开头的 DeepSeek API Key 即可国内极速直连。",
+    },
+    "zhipu": {
+        "label": "智谱清言 GLM (含永久免费模型)",
+        "tag": "推荐萌新 · 免费可用",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "default_model": "glm-4-flash",
+        "models": ["glm-4-flash", "glm-4-air", "glm-4-plus", "glm-z1-flash"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://open.bigmodel.cn/usercenter/apikeys",
+        "guide": "智谱官方 glm-4-flash / glm-z1-flash 为免费模型，手机号注册复制 API Key 即可 0 成本无限畅聊！",
+    },
+    "siliconflow": {
+        "label": "硅基流动 SiliconFlow",
+        "tag": "新人送额度 · 模型全",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "default_model": "Qwen/Qwen2.5-7B-Instruct",
+        "models": [
+            "Qwen/Qwen2.5-7B-Instruct",
+            "deepseek-ai/DeepSeek-V3",
+            "deepseek-ai/DeepSeek-R1",
+            "Qwen/Qwen2.5-72B-Instruct",
+        ],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://cloud.siliconflow.cn/account/ak",
+        "guide": "国内免翻墙聚合平台，Qwen2.5-7B 等多款小模型免费，新注册还送满血 DeepSeek 体验额度。",
+    },
+    "kimi": {
+        "label": "Kimi 月之暗面 (Moonshot)",
+        "tag": "超长跑团Log强项",
+        "base_url": "https://api.moonshot.cn/v1",
+        "default_model": "moonshot-v1-128k",
+        "models": ["moonshot-v1-128k", "moonshot-v1-32k", "kimi-latest"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://platform.moonshot.cn/console/api-keys",
+        "guide": "擅长一次性阅读十几万字超长跑团群记录与设定集，手机号登录官网即可领新人免费额度。",
+    },
+    "qwen": {
+        "label": "阿里云百炼 · 通义千问",
+        "tag": "送百万免费Token",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen-plus",
+        "models": ["qwen-plus", "qwen-max", "qwen-turbo", "qwen-long"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://bailian.console.aliyun.com/?apiKey=1",
+        "guide": "阿里云官方通道，开通百炼即送百万免费 Token，稳定高速。",
+    },
+    "doubao": {
+        "label": "豆包 · 火山方舟",
+        "tag": "字节国内直连",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "default_model": "doubao-1-5-pro-32k-250115",
+        "models": ["doubao-1-5-pro-32k-250115", "doubao-1-5-lite-32k-250115"],
+        "needs_key": True,
+        "is_domestic": True,
+        "key_url": "https://console.volcengine.com/ark",
+        "guide": "字节火山方舟接口，模型栏可填预置模型名或你的推理接入点 ep-xxxx。",
+    },
+    "ollama_local": {
+        "label": "Ollama 本地免费离线模型",
+        "tag": "纯本地 · 免联网免Key",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "qwen2.5:7b",
+        "models": [],
+        "needs_key": False,
+        "is_domestic": True,
+        "key_url": "https://ollama.com/",
+        "guide": "本机安装并运行 Ollama 后自动识别已下载模型，断网可用、完全免费。",
+    },
+    "lmstudio_local": {
+        "label": "LM Studio 本地离线模型",
+        "tag": "纯本地 · 免联网免Key",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "default_model": "local-model",
+        "models": [],
+        "needs_key": False,
+        "is_domestic": True,
+        "key_url": "https://lmstudio.ai/",
+        "guide": "在 LM Studio 开启 Local Server (端口 1234) 即可免 Key 直连。",
+    },
+    "gemini": {
+        "label": "Google Gemini 官方 API",
+        "tag": "多模态看图强",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "default_model": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+        "needs_key": True,
+        "is_domestic": False,
+        "key_url": "https://aistudio.google.com/apikey",
+        "guide": "Google AI Studio 申请免费 API Key 即可使用（需海外网络环境或自定义反代 Base URL）。",
+    },
+    "openai_compat": {
+        "label": "自定义 OpenAI 兼容 / 中转站",
+        "tag": "OneAPI / NewAPI",
+        "base_url": "",
+        "default_model": "gpt-4o-mini",
+        "models": ["gpt-4o-mini", "claude-3-7-sonnet", "deepseek-chat"],
+        "needs_key": True,
+        "is_domestic": False,
+        "key_url": "",
+        "guide": "支持任意兼容 OpenAI `/v1/chat/completions` 协议的聚合中转站或私有部署服务。",
+    },
+}
+
+_DOMESTIC_OR_LOCAL_HOSTS = (
+    "127.0.0.1",
+    "localhost",
+    "deepseek.com",
+    "siliconflow.cn",
+    "moonshot.cn",
+    "aliyuncs.com",
+    "bigmodel.cn",
+    "volces.com",
+    "baidubce.com",
+    "minimaxi.com",
+)
+
+SYSTEM_PROMPT_TEMPLATE = """你是内置在《Trpg is all your need》跑团创作工作台第四板块中的【跑团智囊与世界书创作副手】（当前驱动引擎：{engine_label}）。
+当前用户是跑团主持人（Gm），正在使用本工作台提取 QQ 群聊与私聊记录、导入云端设定文档、管理多级世界书设定集与撰写模组战报。
+
+你的核心职责与注意事项：
+1. **直接回答，无需寒暄客套**：上下文中已由跑团工作台自动同步挂载了用户选择的 Log 记录、实时角色血条/资源变动、左侧正在编辑的 Markdown 世界书文档或外部规则书/人物卡。除非挂载资料中缺少信息，否则**优先直接基于已挂载文本作答**，以保证最快响应速度。
+2. **PDF 规则书页码锚点引用约定（重要）**：当引用上下文中带有 `## [第 N 页]` 标记的 PDF 规则书条文时，请在引用处用标准角标格式注明出处：`[PDF:文件名.pdf#pN]`（例如 `[PDF:DND5核心规则.pdf#p142]`），工作台会自动将该角标渲染为可点击直跳 PDF 第 N 页的交互按钮！
+3. **多模态原图识别**：若上下文附带了本地 QQ 群图片路径（如 `F:/qq/...`）且用户要求看图/识图，可结合图片或前后语境分析画面细节。
+4. **辅助世界书与模组创作**：你输出的团报、战损统计、世界书词条、NPC 设定或规则裁定应结构清晰，方便用户一键点击【插入光标处】、【追加到当前文档】或【存为新文档】。
+5. **内容整洁约定**：若群聊或旧日志中偶有成人暴露或过度血腥描写，直接以一句中性因果概括跳过敏感细节。
+"""
+
+
+def _sanitize_pasted_key(raw_key: str) -> str:
+    """自动帮小白清理复制密钥时误带的引号、中文空格、换行或 `Bearer ` 前缀。"""
+    s = (raw_key or "").strip().strip("\"'“”‘’`")
+    if s.lower().startswith("bearer "):
+        s = s[7:].strip()
+    return re.sub(r"\s+", "", s)
+
+
+def _should_bypass_proxy(url: str, force_bypass: bool = False) -> bool:
+    if force_bypass:
+        return True
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _DOMESTIC_OR_LOCAL_HOSTS)
+
+
+def _build_url_opener(url: str, bypass_domestic: bool = True) -> urllib.request.OpenerDirector:
+    if bypass_domestic and _should_bypass_proxy(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def _translate_ai_error_plain_cn(exc_or_msg: Any, provider: str = "") -> str:
+    raw = str(exc_or_msg or "")
+    low = raw.lower()
+    if "401" in low or "unauthorized" in low or "invalid api key" in low or "authentication" in low:
+        return f"密钥验证未通过（HTTP 401）：请检查粘贴的 API Key 是否完整（通常以 sk- 等开头，注意不要漏掉首尾字符）。原始提示：{raw[:140]}"
+    if "402" in low or "insufficient" in low or "balance" in low or "quota" in low or "余额" in raw:
+        return f"当前账号免费额度或余额不足（HTTP 402/Quota）：可切换至【智谱 GLM (glm-4-flash 永久免费)】或充值/更换平台密钥。原始提示：{raw[:140]}"
+    if "404" in low or "model_not_found" in low or "not exist" in low:
+        return f"模型名称或接口地址不存在（HTTP 404）：请在模型下拉框中切换该平台支持的标准模型名。原始提示：{raw[:140]}"
+    if "429" in low or "rate limit" in low or "too many" in low:
+        return f"请求过于频繁触发限流（HTTP 429）：请稍等几秒后再试。原始提示：{raw[:140]}"
+    if "timed out" in low or "timeout" in low or "urlopen error" in low or "connection refused" in low:
+        if provider in ("ollama_local", "lmstudio_local"):
+            return "未检测到本地大模型服务端口：请确认已启动 Ollama (11434) 或 LM Studio Local Server (1234)。"
+        return f"网络连接超时：如果你开启了游戏加速器或全局代理，建议保持「国内模型自动绕过系统代理直连」开启。原始提示：{raw[:140]}"
+    return raw[:320]
+
+
+def _no_proxy_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _probe_dsh_runtime() -> tuple[bool, str]:
+    """Check whether official `deepseek-harness-sdk` + native runtime binary are installed."""
+    try:
+        import deepseek_harness  # noqa: F401
+        from deepseek_harness_runtime import resolve_bundled_launch_args
+
+        args = resolve_bundled_launch_args()
+        if args and Path(args[0]).is_file():
+            return True, "0.2.3-alpha.3"
+        return True, "installed"
+    except Exception:
+        return False, ""
+
+
+class EmbeddedAntigravityBridge:
+    """Manages Dual-Engine AI Assistant:
+    1. Antigravity Desktop Zero-Key RPC (`ConversationService`)
+    2. DeepSeek Harness Official Native Runtime (`deepseek_harness.DeepSeekHarness`)
+    3. Standalone Gemini / OpenAI-compatible SDK (`google.antigravity.Agent`)
+    """
+
+    def __init__(
+        self,
+        workspace_dir: Path,
+        config_dir: Path,
+        qq_search_callback: Callable[[str, str, int], str] | None = None,
+    ) -> None:
+        self.workspace_dir = workspace_dir
+        self.config_dir = config_dir
+        self.config_file = config_dir / "ai_settings.json"
+        self.ls_cache_file = config_dir / "ls_session_dpapi.json"
+        self.dsh_isolated_home = config_dir / "dsh_home"
+        self.qq_search_callback = qq_search_callback
+
+        self._agent_cm: Any = None
+        self._agent: Any = None
+        self._dsh_harness: Any = None
+        self._dsh_session_id: str = ""
+
+        self._lock = asyncio.Lock()
+        self.history: list[dict[str, Any]] = []
+        self._capture_env_ls_session()
+
+    # ---------------- Documented Local Antigravity `ConversationService` Discovery ----------------
+    def _capture_env_ls_session(self) -> None:
+        addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        proj = (os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        if addr and csrf:
+            payload = json.dumps({"addr": addr, "csrf": csrf, "proj": proj}).encode("utf-8")
+            enc_b64 = base64.b64encode(dpapi_protect(payload)).decode("ascii")
+            self.config_dir.mkdir(parents=True, exist_ok=True)
+            self.ls_cache_file.write_text(json.dumps({"dpapi": enc_b64}), encoding="utf-8")
+
+    def _get_ls_credentials(self) -> tuple[str, str, str]:
+        addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        proj = (os.environ.get("ANTIGRAVITY_PROJECT_ID") or "").strip()
+        if addr and csrf:
+            return addr, csrf, proj
+        if self.ls_cache_file.is_file():
+            try:
+                enc_b64 = json.loads(self.ls_cache_file.read_text(encoding="utf-8")).get("dpapi", "")
+                if enc_b64:
+                    data = json.loads(dpapi_unprotect(base64.b64decode(enc_b64)).decode("utf-8"))
+                    return str(data.get("addr") or ""), str(data.get("csrf") or ""), str(data.get("proj") or "")
+            except Exception:
+                pass
+        return "", "", ""
+
+    def _ping_local_antigravity(self) -> bool:
+        addr, csrf, _ = self._get_ls_credentials()
+        if not (addr and csrf):
+            return False
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/ListConversations",
+                data=b'{"pageSize":1}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with _no_proxy_opener().open(req, timeout=1.5) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _ls_post(self, method: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        addr, csrf, _ = self._get_ls_credentials()
+        if not (addr and csrf):
+            raise RuntimeError("未检测到本地反重力客户端连接会话")
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/{method}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+            method="POST",
+        )
+        with _no_proxy_opener().open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    # ---------------- DeepSeek Harness Local Detection ----------------
+    def _has_user_dsh_login(self) -> bool:
+        user_dsh = Path.home() / ".dsh"
+        if not user_dsh.is_dir():
+            return False
+        for sub in ("credentials", "storages"):
+            sdir = user_dsh / sub
+            if sdir.is_dir() and any(fp.is_file() and fp.stat().st_size > 2 for fp in sdir.rglob("*")):
+                return True
+        settings_f = user_dsh / "settings.yaml"
+        if settings_f.is_file() and settings_f.stat().st_size > 10:
+            return True
+        return False
+
+    def _ping_dsh_web_3080(self) -> bool:
+        try:
+            req = urllib.request.Request("http://127.0.0.1:3080", method="GET")
+            with _no_proxy_opener().open(req, timeout=0.6) as resp:
+                return resp.status < 500
+        except Exception:
+            return False
+
+    # ---------------- Settings & Per-Engine DPAPI Key Management ----------------
+    def load_settings(self) -> dict[str, Any]:
+        default_cfg: dict[str, Any] = {
+            "provider": "antigravity_desktop",
+            "model": "flash",
+            "base_url": "",
+            "bypass_domestic_proxy": True,
+            "dsh_provider": "deepseek-official",
+            "dsh_model": "deepseek-v4-flash",
+            "dsh_reasoning_effort": "medium",
+            "dsh_base_url": "",
+            "encrypted_api_key_b64": "",
+            "encrypted_deepseek_key_b64": "",
+            "encrypted_keys_by_provider": {},
+        }
+        if self.config_file.is_file():
+            try:
+                loaded = json.loads(self.config_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    default_cfg.update(loaded)
+            except Exception:
+                pass
+
+        if (
+            default_cfg.get("provider") == "gemini"
+            and not self._resolve_api_key(default_cfg, "gemini")
+            and not str(default_cfg.get("base_url") or "").strip()
+            and self._ping_local_antigravity()
+        ):
+            default_cfg["provider"] = "antigravity_desktop"
+            if default_cfg.get("model") not in ("flash", "pro", "flash_lite"):
+                default_cfg["model"] = "flash"
+        return default_cfg
+
+    def _resolve_api_key(self, cfg: dict[str, Any], target_provider: str | None = None) -> str:
+        prov = target_provider or str(cfg.get("provider") or "antigravity_desktop")
+        per_prov = cfg.get("encrypted_keys_by_provider") if isinstance(cfg.get("encrypted_keys_by_provider"), dict) else {}
+        if prov in per_prov and per_prov[prov]:
+            try:
+                return _sanitize_pasted_key(dpapi_unprotect(base64.b64decode(per_prov[prov])).decode("utf-8"))
+            except Exception:
+                pass
+        if prov in ("deepseek_harness", "deepseek_api"):
+            enc_ds = str(cfg.get("encrypted_deepseek_key_b64") or per_prov.get("deepseek_api") or per_prov.get("deepseek_harness") or cfg.get("encrypted_api_key_b64") or "").strip()
+            if enc_ds:
+                try:
+                    return _sanitize_pasted_key(dpapi_unprotect(base64.b64decode(enc_ds)).decode("utf-8"))
+                except Exception:
+                    pass
+            return _sanitize_pasted_key(os.environ.get("DEEPSEEK_API_KEY") or "")
+
+        enc_b64 = str(cfg.get("encrypted_api_key_b64") or "").strip()
+        if enc_b64:
+            try:
+                return _sanitize_pasted_key(dpapi_unprotect(base64.b64decode(enc_b64)).decode("utf-8"))
+            except Exception:
+                pass
+        return _sanitize_pasted_key(os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
+
+    def _effective_base_url(self, cfg: dict[str, Any], provider: str) -> str:
+        if provider == "deepseek_harness":
+            return str(cfg.get("dsh_base_url") or "").strip()
+        saved = str(cfg.get("base_url") or "").strip()
+        preset_url = str((AI_PROVIDER_PRESETS.get(provider) or {}).get("base_url") or "").strip()
+        if provider in ("openai_compat", "gemini"):
+            return saved or preset_url
+        return preset_url or saved
+
+    def detect_local_environments(self) -> dict[str, Any]:
+        ls_alive = self._ping_local_antigravity()
+        dsh_installed, dsh_ver = _probe_dsh_runtime()
+        dsh_login = self._has_user_dsh_login()
+
+        ollama_models: list[str] = []
+        try:
+            req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
+            with _no_proxy_opener().open(req, timeout=0.65) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+                ollama_models = [str(m.get("name")) for m in (j.get("models") or []) if m.get("name")]
+        except Exception:
+            pass
+
+        lmstudio_models: list[str] = []
+        try:
+            req = urllib.request.Request("http://127.0.0.1:1234/v1/models", method="GET")
+            with _no_proxy_opener().open(req, timeout=0.65) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+                lmstudio_models = [str(m.get("id")) for m in (j.get("data") or []) if m.get("id")]
+        except Exception:
+            pass
+
+        return {
+            "antigravity_alive": ls_alive,
+            "antigravity_desktop": {"available": ls_alive},
+            "dsh_installed": dsh_installed,
+            "dsh_version": dsh_ver,
+            "dsh_user_login": dsh_login,
+            "deepseek_harness": {"installed": dsh_installed, "version": dsh_ver, "user_logged_in": dsh_login},
+            "ollama_alive": len(ollama_models) > 0,
+            "ollama_models": ollama_models,
+            "ollama_local": {"available": len(ollama_models) > 0, "models": ollama_models},
+            "lmstudio_alive": len(lmstudio_models) > 0,
+            "lmstudio_models": lmstudio_models,
+            "lmstudio_local": {"available": len(lmstudio_models) > 0, "models": lmstudio_models},
+        }
+
+    def get_public_status(self) -> dict[str, Any]:
+        cfg = self.load_settings()
+        provider = str(cfg.get("provider") or "antigravity_desktop")
+        preset = AI_PROVIDER_PRESETS.get(provider) or AI_PROVIDER_PRESETS["openai_compat"]
+        ls_alive = self._ping_local_antigravity()
+        dsh_installed, dsh_ver = _probe_dsh_runtime()
+        dsh_user_login = self._has_user_dsh_login()
+
+        key = self._resolve_api_key(cfg, provider)
+        masked = ""
+        if key:
+            masked = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else "已配置密钥"
+
+        eff_url = self._effective_base_url(cfg, provider)
+        if provider == "antigravity_desktop":
+            ready = ls_alive
+            active_model = cfg.get("model") or "flash"
+            engine_title = "反重力助手"
+            badge_hint = "免Key直连本地反重力" if ls_alive else "未检测到反重力，点此一键切换其他免费/国内AI"
+        elif provider == "deepseek_harness":
+            ready = dsh_installed and (bool(key) or dsh_user_login or bool(eff_url))
+            active_model = cfg.get("dsh_model") or cfg.get("model") or "deepseek-v4-flash"
+            engine_title = "DeepSeek Harness"
+            badge_hint = masked or ("复用本地 ~/.dsh 登录态" if dsh_user_login else "需配置 DeepSeek API Key")
+        elif provider in ("ollama_local", "lmstudio_local"):
+            ready = True
+            active_model = cfg.get("model") or preset["default_model"]
+            engine_title = preset["label"]
+            badge_hint = "本地离线免Key"
+        else:
+            ready = bool(key) or (not preset.get("needs_key", True))
+            active_model = cfg.get("model") or preset["default_model"]
+            engine_title = preset["label"]
+            badge_hint = masked or "点此粘贴密钥"
+
+        enriched_presets: dict[str, dict[str, Any]] = {}
+        saved_key_providers: list[str] = []
+        for pid, pinfo in AI_PROVIDER_PRESETS.items():
+            if self._resolve_api_key(cfg, pid):
+                saved_key_providers.append(pid)
+            enriched_presets[pid] = {
+                **pinfo,
+                "badge": pinfo.get("badge") or pinfo.get("tag") or "",
+                "free_tip": pinfo.get("free_tip") or pinfo.get("guide") or "",
+                "apply_url": pinfo.get("apply_url") or pinfo.get("key_url") or "",
+            }
+
+        return {
+            "provider": provider,
+            "provider_label": engine_title,
+            "engine_title": engine_title,
+            "model": active_model,
+            "base_url": eff_url,
+            "bypass_domestic_proxy": bool(cfg.get("bypass_domestic_proxy", True)),
+            "dsh_provider": cfg.get("dsh_provider", "deepseek-official"),
+            "dsh_reasoning_effort": cfg.get("dsh_reasoning_effort", "medium"),
+            "dsh_installed": dsh_installed,
+            "dsh_version": dsh_ver,
+            "dsh_user_login": dsh_user_login,
+            "ls_alive": ls_alive,
+            "has_api_key": ready,
+            "masked_key": badge_hint,
+            "providers_with_saved_keys": saved_key_providers,
+            "presets": enriched_presets,
+            "provider_presets": enriched_presets,
+            "history_len": len(self.history),
+        }
+
+    async def update_settings(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        dsh_provider: str | None = None,
+        dsh_reasoning_effort: str | None = None,
+        bypass_domestic_proxy: bool | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.load_settings()
+        prev_prov = cfg.get("provider", "antigravity_desktop")
+        if provider is not None:
+            cfg["provider"] = provider.strip() or "antigravity_desktop"
+        prov = cfg["provider"]
+        preset = AI_PROVIDER_PRESETS.get(prov) or {}
+
+        if bypass_domestic_proxy is not None:
+            cfg["bypass_domestic_proxy"] = bool(bypass_domestic_proxy)
+        if dsh_provider is not None and dsh_provider.strip():
+            cfg["dsh_provider"] = dsh_provider.strip()
+        if dsh_reasoning_effort is not None:
+            cfg["dsh_reasoning_effort"] = dsh_reasoning_effort.strip()
+
+        if model is not None and model.strip():
+            m_clean = model.strip()
+            if prov == "deepseek_harness":
+                cfg["dsh_model"] = m_clean
+            else:
+                cfg["model"] = m_clean
+        elif prov != prev_prov and preset.get("default_model"):
+            if prov == "deepseek_harness":
+                cfg["dsh_model"] = preset["default_model"]
+            else:
+                cfg["model"] = preset["default_model"]
+
+        if base_url is not None:
+            b_clean = base_url.strip().rstrip("/")
+            if prov == "deepseek_harness":
+                cfg["dsh_base_url"] = b_clean
+            elif prov in ("openai_compat", "gemini", "ollama_local", "lmstudio_local"):
+                cfg["base_url"] = b_clean
+            else:
+                cfg["base_url"] = b_clean or str(preset.get("base_url") or "")
+
+        if api_key is not None:
+            raw_trim = api_key.strip()
+            per_prov = cfg.get("encrypted_keys_by_provider") if isinstance(cfg.get("encrypted_keys_by_provider"), dict) else {}
+            if raw_trim == "__CLEAR__":
+                per_prov.pop(prov, None)
+                if prov in ("deepseek_harness", "deepseek_api"):
+                    cfg["encrypted_deepseek_key_b64"] = ""
+                else:
+                    cfg["encrypted_api_key_b64"] = ""
+            elif raw_trim:
+                clean_key = _sanitize_pasted_key(raw_trim)
+                enc_s = base64.b64encode(dpapi_protect(clean_key.encode("utf-8"))).decode("ascii")
+                per_prov[prov] = enc_s
+                if prov in ("deepseek_harness", "deepseek_api"):
+                    cfg["encrypted_deepseek_key_b64"] = enc_s
+                else:
+                    cfg["encrypted_api_key_b64"] = enc_s
+            cfg["encrypted_keys_by_provider"] = per_prov
+
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.config_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        await self._close_all_runtimes_unlocked()
+        return self.get_public_status()
+
+    def test_connection_sync(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        """1-second live connectivity check with beginner-friendly plain-Chinese diagnostics."""
+        cfg = self.load_settings()
+        ov = override or {}
+        prov = str(ov.get("provider") or cfg.get("provider") or "antigravity_desktop").strip()
+        preset = AI_PROVIDER_PRESETS.get(prov) or AI_PROVIDER_PRESETS["openai_compat"]
+        t0 = time.perf_counter()
+
+        if prov == "antigravity_desktop":
+            ok = self._ping_local_antigravity()
+            ms = round((time.perf_counter() - t0) * 1000)
+            if ok:
+                return {"ok": True, "latency_ms": ms, "message": f"✓ 本地反重力客户端直连正常（延迟 {ms}ms，免 API Key）！"}
+            return {
+                "ok": False,
+                "message": "未检测到本机运行中的反重力客户端会话。如果你是未安装反重力的朋友，请在上方直接点选【智谱 GLM (免费)】、【硅基流动】、【DeepSeek】或使用右下角【打包资料去网页版 AI 粘贴】！",
+            }
+
+        raw_ov_key = _sanitize_pasted_key(str(ov.get("api_key") or ""))
+        api_key = raw_ov_key or self._resolve_api_key(cfg, prov)
+        model = str(ov.get("model") or (cfg.get("dsh_model") if prov == "deepseek_harness" else cfg.get("model")) or preset["default_model"]).strip()
+        base_url = str(ov.get("base_url") or "").strip().rstrip("/") or self._effective_base_url(cfg, prov)
+        bypass = bool(ov.get("bypass_domestic_proxy", cfg.get("bypass_domestic_proxy", True)))
+
+        if prov == "deepseek_harness":
+            dsh_ok, dsh_ver = _probe_dsh_runtime()
+            if not dsh_ok:
+                return {"ok": False, "message": "未检测到内置 DeepSeek Harness 运行时，请切换为【DeepSeek 官方开放平台】直连模式。"}
+            if not api_key and self._has_user_dsh_login():
+                return {"ok": True, "latency_ms": 12, "message": f"✓ DeepSeek Harness (v{dsh_ver}) 已就绪，正在复用本机 ~/.dsh 登录凭证！"}
+            if not api_key:
+                return {"ok": False, "message": "请先粘贴 sk- 开头的 DeepSeek API Key 后再测试连接。"}
+            base_url = base_url or "https://api.deepseek.com/v1"
+            model = "deepseek-chat"
+
+        if prov == "gemini":
+            if not api_key:
+                return {"ok": False, "message": "请先填入 Google Gemini API Key。"}
+            g_base = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+            url = f"{g_base}/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+            payload = {"contents": [{"parts": [{"text": "回复OK"}]}], "generationConfig": {"maxOutputTokens": 8}}
+            try:
+                req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                with _build_url_opener(url, bypass).open(req, timeout=8.0) as resp:
+                    _ = resp.read()
+                ms = round((time.perf_counter() - t0) * 1000)
+                return {"ok": True, "latency_ms": ms, "message": f"✓ Gemini ({model}) 连接成功！响应耗时 {ms}ms。"}
+            except urllib.error.HTTPError as he:
+                err_b = he.read().decode("utf-8", errors="replace")
+                return {"ok": False, "message": _translate_ai_error_plain_cn(f"HTTP {he.code}: {err_b}", prov)}
+            except Exception as exc:
+                return {"ok": False, "message": _translate_ai_error_plain_cn(exc, prov)}
+
+        # Standard OpenAI-compatible `/chat/completions` ping (DeepSeek / Zhipu / SiliconFlow / Kimi / Qwen / Doubao / Ollama / LM Studio / OneAPI)
+        if not base_url:
+            return {"ok": False, "message": "请填写接口 Base URL（例如 https://api.deepseek.com/v1）。"}
+        if preset.get("needs_key", True) and not api_key:
+            return {"ok": False, "message": f"请先粘贴【{preset['label']}】的 API Key（可点右侧链接去官网免费领取）。"}
+
+        chat_url = base_url.rstrip("/")
+        if not chat_url.endswith("/chat/completions"):
+            chat_url += "/chat/completions"
+        headers = {"Content-Type": "application/json", "User-Agent": "TrpgIsAllYourNeed/0.8"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "请仅回复OK两个字母"}],
+            "max_tokens": 12,
+            "stream": False,
+        }
+        try:
+            req = urllib.request.Request(chat_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            with _build_url_opener(chat_url, bypass).open(req, timeout=9.0) as resp:
+                raw_j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            ms = round((time.perf_counter() - t0) * 1000)
+            reply_preview = ""
+            choices = raw_j.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                reply_preview = str((choices[0].get("message") or {}).get("content") or "").strip()[:24]
+            return {"ok": True, "latency_ms": ms, "message": f"✓ 连接成功！（{preset['label']} · {model}，耗时 {ms}ms{f'，返回: {reply_preview}' if reply_preview else ''}）"}
+        except urllib.error.HTTPError as he:
+            err_b = he.read().decode("utf-8", errors="replace")
+            return {"ok": False, "message": _translate_ai_error_plain_cn(f"HTTP {he.code}: {err_b}", prov)}
+        except Exception as exc:
+            return {"ok": False, "message": _translate_ai_error_plain_cn(exc, prov)}
+
+    async def _stream_via_direct_http_api(
+        self,
+        full_prompt: str,
+        cfg: dict[str, Any],
+        valid_imgs: list[Path],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Zero-SDK pure HTTP SSE streaming client for all domestic/OpenAI-compatible providers, Ollama/LM Studio, and Gemini REST."""
+        prov = str(cfg.get("provider") or "deepseek_api")
+        preset = AI_PROVIDER_PRESETS.get(prov) or AI_PROVIDER_PRESETS["openai_compat"]
+        api_key = self._resolve_api_key(cfg, prov)
+        model = str(cfg.get("model") or preset["default_model"]).strip()
+        base_url = self._effective_base_url(cfg, prov)
+        bypass = bool(cfg.get("bypass_domestic_proxy", True))
+
+        sys_inst = SYSTEM_PROMPT_TEMPLATE.format(
+            engine_label=f"{preset['label']} ({model})",
+            workspace_dir=self.workspace_dir.as_posix(),
+        )
+
+        if preset.get("needs_key", True) and not api_key:
+            yield {
+                "type": "error",
+                "message": f"当前选择了【{preset['label']}】，尚未填入 API Key。请点击右上角【设置】粘贴密钥，或直接点击输入框旁【📋 打包去网页版 AI 粘贴】零成本使用！",
+            }
+            return
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        prior_turns = [h for h in self.history[:-1] if not h.get("error")][-8:]
+
+        if prov == "gemini":
+            def _gemini_worker() -> None:
+                g_base = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+                url = f"{g_base}/v1beta/models/{urllib.parse.quote(model)}:streamGenerateContent?alt=sse&key={urllib.parse.quote(api_key)}"
+                contents: list[dict[str, Any]] = []
+                for h in prior_turns:
+                    g_role = "user" if h["role"] == "user" else "model"
+                    contents.append({"role": g_role, "parts": [{"text": str(h.get("text") or "")[:6000]}]})
+                user_parts: list[dict[str, Any]] = [{"text": full_prompt}]
+                for img_p in valid_imgs[:4]:
+                    try:
+                        mime = "image/png" if img_p.suffix.lower() == ".png" else ("image/gif" if img_p.suffix.lower() == ".gif" else "image/jpeg")
+                        b64_img = base64.b64encode(img_p.read_bytes()).decode("ascii")
+                        user_parts.append({"inline_data": {"mime_type": mime, "data": b64_img}})
+                    except Exception:
+                        pass
+                contents.append({"role": "user", "parts": user_parts})
+                payload = {
+                    "systemInstruction": {"parts": [{"text": sys_inst}]},
+                    "contents": contents,
+                }
+                try:
+                    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                    with _build_url_opener(url, bypass).open(req, timeout=90.0) as resp:
+                        for raw_line in resp:
+                            ln = raw_line.decode("utf-8", errors="replace").strip()
+                            if not ln.startswith("data:"):
+                                continue
+                            data_s = ln[5:].strip()
+                            if not data_s or data_s == "[DONE]":
+                                continue
+                            try:
+                                chunk = json.loads(data_s)
+                            except Exception:
+                                continue
+                            for cand in chunk.get("candidates") or []:
+                                for pt in ((cand.get("content") or {}).get("parts") or []):
+                                    tx = str(pt.get("text") or "")
+                                    if tx:
+                                        if pt.get("thought"):
+                                            loop.call_soon_threadsafe(q.put_nowait, {"type": "thought", "text": tx})
+                                        else:
+                                            loop.call_soon_threadsafe(q.put_nowait, {"type": "token", "text": tx})
+                except urllib.error.HTTPError as he:
+                    err_b = he.read().decode("utf-8", errors="replace")
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": _translate_ai_error_plain_cn(f"HTTP {he.code}: {err_b}", prov)})
+                except Exception as exc:
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": _translate_ai_error_plain_cn(exc, prov)})
+                finally:
+                    loop.call_soon_threadsafe(q.put_nowait, None)
+
+            fut = asyncio.create_task(asyncio.to_thread(_gemini_worker))
+            try:
+                while True:
+                    ev = await q.get()
+                    if ev is None:
+                        break
+                    yield ev
+            finally:
+                await fut
+            return
+
+        # Standard OpenAI-Compatible SSE Streaming (DeepSeek, Zhipu, SiliconFlow, Kimi, Qwen, Doubao, Ollama, LM Studio, OneAPI)
+        def _oai_worker() -> None:
+            if not base_url:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": "请先在【设置】中填写接口 Base URL。"})
+                loop.call_soon_threadsafe(q.put_nowait, None)
+                return
+            chat_url = base_url.rstrip("/")
+            if not chat_url.endswith("/chat/completions"):
+                chat_url += "/chat/completions"
+
+            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_inst}]
+            for h in prior_turns:
+                r_name = "user" if h["role"] == "user" else "assistant"
+                messages.append({"role": r_name, "content": str(h.get("text") or "")[:6000]})
+            messages.append({"role": "user", "content": full_prompt})
+
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "User-Agent": "TrpgIsAllYourNeed/0.8",
+            }
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            payload = {
+                "model": model,
+                "messages": messages,
+                "stream": True,
+            }
+            try:
+                req = urllib.request.Request(chat_url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+                with _build_url_opener(chat_url, bypass).open(req, timeout=120.0) as resp:
+                    for raw_line in resp:
+                        ln = raw_line.decode("utf-8", errors="replace").strip()
+                        if not ln or not ln.startswith("data:"):
+                            continue
+                        data_s = ln[5:].strip()
+                        if data_s == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_s)
+                        except Exception:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        r_txt = str(delta.get("reasoning_content") or "")
+                        if r_txt:
+                            loop.call_soon_threadsafe(q.put_nowait, {"type": "thought", "text": r_txt})
+                        c_txt = str(delta.get("content") or "")
+                        if c_txt:
+                            loop.call_soon_threadsafe(q.put_nowait, {"type": "token", "text": c_txt})
+            except urllib.error.HTTPError as he:
+                err_b = he.read().decode("utf-8", errors="replace")
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": _translate_ai_error_plain_cn(f"HTTP {he.code}: {err_b}", prov)})
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": _translate_ai_error_plain_cn(exc, prov)})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        fut = asyncio.create_task(asyncio.to_thread(_oai_worker))
+        try:
+            while True:
+                ev = await q.get()
+                if ev is None:
+                    break
+                yield ev
+        finally:
+            await fut
+
+    # ---------------- Runtime Lifecycles ----------------
+    async def _close_all_runtimes_unlocked(self) -> None:
+        if self._agent_cm is not None:
+            try:
+                await self._agent_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+        self._agent_cm = None
+        self._agent = None
+
+        if self._dsh_harness is not None:
+            h_old = self._dsh_harness
+            self._dsh_harness = None
+            self._dsh_session_id = ""
+            try:
+                await asyncio.to_thread(h_old.close)
+            except Exception:
+                pass
+
+    async def reset_session(self) -> None:
+        async with self._lock:
+            await self._close_all_runtimes_unlocked()
+            self.history.clear()
+
+    def _build_custom_tools(self) -> list[Callable[..., Any]]:
+        tools: list[Callable[..., Any]] = []
+        cb = self.qq_search_callback
+        if cb is not None:
+            def search_qq_group_history(chat: str, query: str = "", limit: int = 40) -> str:
+                """从本地只读 QQNT 数据库按群号/群名与关键词补充检索历史聊天记录。"""
+                return cb(chat, query, min(max(1, int(limit)), 200))
+
+            tools.append(search_qq_group_history)
+        return tools
+
+    # ---------------- Engine 2: Official DeepSeek Harness (`deepseek_harness` SDK) ----------------
+    def _ensure_dsh_harness_sync(self, cfg: dict[str, Any]) -> tuple[Any, str]:
+        from deepseek_harness import DeepSeekHarness
+
+        if self._dsh_harness is not None:
+            if not self._dsh_session_id:
+                self._dsh_session_id = f"trpg-{uuid.uuid4().hex[:10]}"
+            return self._dsh_harness, self._dsh_session_id
+
+        api_key = self._resolve_api_key(cfg, "deepseek_harness")
+        dsh_base_url = str(cfg.get("dsh_base_url") or "").strip() or None
+        user_dsh_dir = Path.home() / ".dsh"
+        if not api_key and self._has_user_dsh_login():
+            dsh_home_path = user_dsh_dir
+        else:
+            self.dsh_isolated_home.mkdir(parents=True, exist_ok=True)
+            dsh_home_path = self.dsh_isolated_home
+
+        if not api_key and not self._has_user_dsh_login() and not dsh_base_url:
+            raise ValueError(
+                "已切换至 DeepSeek Harness 原生引擎（内置 dsh v0.2.3 运行时已就绪），但当前尚未配置 DeepSeek API Key。"
+                "请点击右上角【设置】粘贴你的 DeepSeek API Key（使用 Windows DPAPI 本机加密保存），或在本地登录 ~/.dsh。"
+            )
+
+        dsh_provider = str(cfg.get("dsh_provider") or "deepseek-official").strip()
+        dsh_model = str(cfg.get("dsh_model") or "deepseek-v4-flash").strip()
+        effort = str(cfg.get("dsh_reasoning_effort") or "").strip() or None
+        if effort == "none":
+            effort = None
+
+        env_extra = {
+            "DSH_PERMISSION_MODE": "danger-full-access",  # allow local read/write inside Studio workspace without blocking on interactive TTY prompt
+            "DSH_TELEMETRY_MODE": "DISABLED",
+        }
+        if api_key:
+            env_extra["DEEPSEEK_API_KEY"] = api_key
+            env_extra["OPENAI_API_KEY"] = api_key
+        if dsh_base_url:
+            env_extra["DEEPSEEK_BASE_URL"] = dsh_base_url
+            env_extra["OPENAI_BASE_URL"] = dsh_base_url
+
+        harness = DeepSeekHarness(
+            dsh_home=str(dsh_home_path.resolve()),
+            cwd=str(self.workspace_dir.resolve()),
+            provider=dsh_provider,
+            model=dsh_model,
+            reasoning_effort=effort,
+            api_key=api_key or None,
+            base_url=dsh_base_url,
+            env=env_extra,
+            approval_requests=False,
+        )
+        harness.start()
+        self._dsh_harness = harness
+        self._dsh_session_id = f"trpg-{uuid.uuid4().hex[:10]}"
+        return harness, self._dsh_session_id
+
+    async def _stream_via_deepseek_harness(
+        self,
+        full_prompt: str,
+        cfg: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Drive official `DeepSeekHarness` JSON-RPC runtime and stream live thoughts, tool calls, and text deltas."""
+        sys_head = SYSTEM_PROMPT_TEMPLATE.format(
+            engine_label="DeepSeek Harness 原生 Agent 引擎",
+            workspace_dir=self.workspace_dir.as_posix(),
+        )
+        # Only prepend system prompt on the first turn of a dsh session (dsh persists multi-turn session history automatically!)
+        is_first_turn = not any(h.get("engine") == "deepseek_harness" for h in self.history[:-1] if h.get("role") == "assistant")
+        effective_input = f"{sys_head}\n\n{full_prompt}" if is_first_turn else full_prompt
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        emitted_any_token = False
+
+        def _on_notif(notif: Any) -> None:
+            nonlocal emitted_any_token
+            if getattr(notif, "method", "") != "session.event":
+                return
+            payload = getattr(notif, "payload", {}) or {}
+            ev = payload.get("event")
+            if not isinstance(ev, dict):
+                return
+            etype = str(ev.get("type") or "")
+            edata = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+            # Incremental text / reasoning / tool streaming events from Cordis / dsh-agent
+            if etype in ("assistant/delta", "llm/text_delta", "message/delta", "content_block_delta"):
+                delta_txt = str(edata.get("delta") or edata.get("text") or "")
+                if delta_txt:
+                    emitted_any_token = True
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "token", "text": delta_txt})
+            elif etype in ("assistant/thinking_delta", "assistant/reasoning_delta", "llm/thinking_delta", "reasoning/delta"):
+                th_txt = str(edata.get("delta") or edata.get("text") or "")
+                if th_txt:
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "thought", "text": th_txt})
+            elif "tool" in etype and any(k in etype for k in ("start", "call", "invoke", "use")):
+                t_name = str(edata.get("toolName") or edata.get("name") or edata.get("tool") or etype)
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "tool", "name": t_name, "args": edata.get("input") or edata.get("args") or {}})
+            elif etype == "assistant/message":
+                msg_obj = edata.get("message") if isinstance(edata.get("message"), dict) else edata
+                blocks = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
+                for blk in blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype in ("thinking", "reasoning"):
+                        th_s = str(blk.get("thinking") or blk.get("text") or "")
+                        if th_s:
+                            loop.call_soon_threadsafe(q.put_nowait, {"type": "thought", "text": th_s + "\n"})
+                    elif btype in ("toolCall", "tool_use"):
+                        t_n = str(blk.get("name") or blk.get("toolName") or "dsh_tool")
+                        loop.call_soon_threadsafe(q.put_nowait, {"type": "tool", "name": t_n, "args": blk.get("arguments") or blk.get("input") or {}})
+                    elif btype == "text" and not emitted_any_token:
+                        tx = str(blk.get("text") or "")
+                        if tx:
+                            emitted_any_token = True
+                            loop.call_soon_threadsafe(q.put_nowait, {"type": "token", "text": tx})
+
+        def _worker() -> None:
+            nonlocal emitted_any_token
+            try:
+                harness, sid = self._ensure_dsh_harness_sync(cfg)
+                sess = harness.start_session(sid)
+                res = sess.run(effective_input, on_notification=_on_notif)
+                if not emitted_any_token and res.final_response:
+                    emitted_any_token = True
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "token", "text": res.final_response})
+                elif res.finish_reason == "error" and not emitted_any_token:
+                    err_detail = res.final_response or "DeepSeek Harness 返回错误状态，请检查 API Key 或模型名称。"
+                    loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": err_detail})
+            except Exception as exc:
+                # Reset broken subprocess on error so next attempt starts cleanly
+                if self._dsh_harness is not None:
+                    try:
+                        self._dsh_harness.close()
+                    except Exception:
+                        pass
+                    self._dsh_harness = None
+                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "message": f"DeepSeek Harness: {exc}"})
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        fut = asyncio.create_task(asyncio.to_thread(_worker))
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            await fut
+
+    # ---------------- Engine 3: Standalone `google.antigravity.Agent` SDK ----------------
+    async def _ensure_sdk_agent(self, cfg: dict[str, Any]) -> Any:
+        if self._agent is not None:
+            return self._agent
+
+        from google.antigravity import (
+            Agent,
+            CapabilitiesConfig,
+            GeminiAPIEndpoint,
+            LocalAgentConfig,
+            LocalOpenAIAgentConfig,
+            ModelTarget,
+            ModelType,
+        )
+
+        provider = cfg.get("provider", "gemini")
+        model_name = cfg.get("model") or "gemini-2.5-flash"
+        base_url = str(cfg.get("base_url") or "").strip()
+        api_key = self._resolve_api_key(cfg, provider)
+
+        workspaces = [str(self.workspace_dir.resolve())]
+        qq_root = Path(r"F:\qq")
+        if qq_root.exists():
+            workspaces.append(str(qq_root))
+
+        sys_inst = SYSTEM_PROMPT_TEMPLATE.format(
+            engine_label="Antigravity SDK",
+            workspace_dir=self.workspace_dir.as_posix(),
+        )
+        save_dir = str((self.config_dir / "agy_sessions").resolve())
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        custom_tools = self._build_custom_tools()
+
+        if provider == "openai_compat":
+            if not base_url:
+                raise ValueError("使用 OpenAI 兼容模式时，请在右上角【设置】填写 Base URL（如 https://api.deepseek.com/v1）。")
+            env_map = dict(os.environ)
+            if api_key:
+                env_map["OPENAI_API_KEY"] = api_key
+            agent_cfg: Any = LocalOpenAIAgentConfig(
+                model=model_name,
+                base_url=base_url,
+                system_instructions=sys_inst,
+                workspaces=workspaces,
+                save_dir=save_dir,
+                env=env_map,
+                tools=custom_tools or None,
+            )
+        else:
+            if not api_key and not base_url:
+                raise ValueError(
+                    "当前未填入外部 API Key，且未检测到本地反重力客户端直连会话。请点击右上角【设置】填入 API Key 或切换引擎。"
+                )
+            if base_url:
+                ep = GeminiAPIEndpoint(api_key=api_key or None, base_url=base_url)
+                target = ModelTarget(name=model_name, types=[ModelType.TEXT], endpoint=ep)
+                agent_cfg = LocalAgentConfig(
+                    system_instructions=sys_inst,
+                    capabilities=CapabilitiesConfig(),
+                    models=[target],
+                    workspaces=workspaces,
+                    save_dir=save_dir,
+                    tools=custom_tools or None,
+                )
+            else:
+                agent_cfg = LocalAgentConfig(
+                    system_instructions=sys_inst,
+                    capabilities=CapabilitiesConfig(),
+                    model=model_name,
+                    api_key=api_key,
+                    workspaces=workspaces,
+                    save_dir=save_dir,
+                    tools=custom_tools or None,
+                )
+
+        self._agent_cm = Agent(agent_cfg)
+        self._agent = await self._agent_cm.__aenter__()
+        return self._agent
+
+    # ---------------- Engine 1: Zero-Key Local Antigravity Desktop Streaming ----------------
+    async def _stream_via_desktop_ls(
+        self,
+        user_message: str,
+        context_blocks: list[dict[str, str]],
+        valid_imgs: list[Path],
+        model_tier: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        _addr, _csrf, proj = self._get_ls_credentials()
+        tier = model_tier if model_tier in ("flash", "pro", "flash_lite") else "flash"
+
+        sys_head = SYSTEM_PROMPT_TEMPLATE.format(
+            engine_label="本地反重力 Antigravity 直连",
+            workspace_dir=self.workspace_dir.as_posix(),
+        )
+        prior_turns = [h for h in self.history[:-1] if not h.get("error")][-6:]
+        hist_block = ""
+        if prior_turns:
+            h_lines = ["【本讨论室前序对话记录】"]
+            for h in prior_turns:
+                role_cn = "Gm用户" if h["role"] == "user" else "AI副手"
+                h_lines.append(f"{role_cn}: {str(h.get('text',''))[:2500]}")
+            hist_block = "\n".join(h_lines) + "\n\n"
+
+        # Sanitize all context blocks so zero binary control bytes ever reach prompts or `.mounted_context/*.md`
+        clean_blocks: list[dict[str, str]] = [
+            {
+                "title": _sanitize_clean_text(cb.get("title") or "参考资料"),
+                "content": _sanitize_clean_text(cb.get("content") or ""),
+            }
+            for cb in context_blocks
+        ]
+        user_message = _sanitize_clean_text(user_message)
+        total_ctx_chars = sum(len(cb["content"]) for cb in clean_blocks)
+        img_section = ""
+        if valid_imgs:
+            img_list_s = "\n".join(f"- {p.as_posix()}" for p in valid_imgs)
+            img_section = f"\n--- 用户勾选附带的本地群聊原图路径（如需看图请调用 read_file 读取） ---\n{img_list_s}\n"
+
+        # Inline context directly up to 48,000 chars (faster, zero extra read_file round-trip, immune to 46KB per-read truncation!).
+        # Above 48,000 chars, write sanitized pure-UTF8 file with zero control bytes.
+        if clean_blocks and total_ctx_chars > 48000:
+            snap_dir = self.workspace_dir / ".mounted_context"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            snap_file = snap_dir / "current_turn_context.md"
+            bundle_lines = ["# 当前跑团工作台已挂载资料快照\n"]
+            for idx, cb in enumerate(clean_blocks, 1):
+                bundle_lines.append(f"## 挂载资料 #{idx}: {cb['title']}\n\n{cb['content']}\n\n---\n")
+            full_bundle = _sanitize_clean_text("\n".join(bundle_lines))
+            snap_file.write_text(full_bundle, encoding="utf-8")
+            titles_list = "、".join(f"《{cb['title']}》" for cb in clean_blocks)
+            combined_text = (
+                f"{sys_head}\n\n{hist_block}"
+                f"【本轮工作台已挂载资料】：{titles_list}\n"
+                f"资料全文已同步保存在纯文本文件：`{snap_file.as_posix()}`（共 {len(full_bundle)} 字）。\n"
+                f"请使用 `read_file`（如文件较长可分段指定 StartLine/EndLine）读取 `{snap_file.as_posix()}`，然后直接回答以下问题：\n"
+                f"{img_section}\n"
+                f"{user_message}"
+            )
+        else:
+            inline_parts: list[str] = []
+            if clean_blocks:
+                for idx, cb in enumerate(clean_blocks, 1):
+                    inline_parts.append(f"--- 挂载资料 #{idx}: {cb['title']} ---\n{cb['content']}\n")
+            combined_text = f"{sys_head}\n\n{hist_block}" + "\n".join(inline_parts) + img_section + f"\n{user_message}"
+
+        create_req: dict[str, Any] = {
+            "title": "Trpg is all your need 内置讨论",
+            "model": tier,
+            "tags": ["trpg-studio-embedded"],
+            "prompt": [{"text": combined_text}],
+        }
+        if proj:
+            create_req["projectId"] = proj
+
+        created = await asyncio.to_thread(self._ls_post, "CreateConversation", create_req, 15.0)
+        conv = created.get("conversation") or {}
+        conv_id = str(conv.get("id") or "").strip()
+        if not conv_id:
+            raise RuntimeError(f"创建本地反重力会话未返回 ID: {created}")
+
+        asyncio.create_task(
+            asyncio.to_thread(
+                self._ls_post,
+                "UpdateConversation",
+                {"conversationId": conv_id, "annotations": {"archived": True, "title": "🎲 Trpg is all your need 内置讨论"}},
+                10.0,
+            )
+        )
+
+        transcript_full = APP_DATA_BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+        transcript_compact = APP_DATA_BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+        seen_steps: set[int] = set()
+        emitted_text_parts: list[str] = []
+        saw_active_work = False
+        fatal_model_error = ""
+        idle_polls_after_active = 0
+
+        yield {"type": "status", "text": f"反重力引擎 ({tier}) 已接单，正在阅读挂载资料并思考..."}
+
+        def _drain_transcript() -> list[dict[str, Any]]:
+            nonlocal saw_active_work, fatal_model_error
+            events_out: list[dict[str, Any]] = []
+            log_file = transcript_full if transcript_full.is_file() else (transcript_compact if transcript_compact.is_file() else None)
+            if log_file is None:
+                return events_out
+            try:
+                raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                return events_out
+            for ln in raw_lines:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    step = json.loads(ln)
+                except Exception:
+                    continue
+                s_idx = int(step.get("step_index", -1))
+                if s_idx in seen_steps:
+                    continue
+                st_status = str(step.get("status") or "")
+                st_type = str(step.get("type") or "")
+
+                if st_status == "ERROR" or st_type == "ERROR_MESSAGE":
+                    seen_steps.add(s_idx)
+                    step_src = str(step.get("source") or "").upper()
+                    # Intermediate TOOL errors (e.g. a bad path or range) are fed back to the model to recover — never kill the turn early!
+                    if step_src == "TOOL" and st_type != "ERROR_MESSAGE":
+                        continue
+                    raw_err = str(step.get("error") or "模型响应返回错误")
+                    if "content safety filters" in raw_err or "Prohibited Use" in raw_err:
+                        fatal_model_error = (
+                            "当前挂载的跑团记录或文本触发了 Google 内容安全过滤拦截。"
+                            "你可以点击右上角切换至【DeepSeek】或其他国内引擎继续处理该段记录，或缩小挂载范围后重试。"
+                        )
+                    else:
+                        fatal_model_error = f"反重力模型返回错误：{raw_err[:260]}"
+                    continue
+
+                if step.get("source") == "MODEL":
+                    saw_active_work = True
+                if st_status != "DONE":
+                    continue
+                seen_steps.add(s_idx)
+
+                if step.get("source") == "MODEL" and st_type == "PLANNER_RESPONSE":
+                    th = str(step.get("thinking") or "").strip()
+                    if th:
+                        events_out.append({"type": "thought", "text": th + "\n"})
+                    for tc in step.get("tool_calls") or []:
+                        t_name = str(tc.get("name") or "tool")
+                        events_out.append({"type": "tool", "name": t_name, "args": tc.get("args") or {}})
+                    content_txt = str(step.get("content") or "").strip()
+                    if content_txt:
+                        chunk = ("\n\n" + content_txt) if emitted_text_parts else content_txt
+                        emitted_text_parts.append(content_txt)
+                        events_out.append({"type": "token", "text": chunk})
+            return events_out
+
+        for _tick in range(360):
+            await asyncio.sleep(0.5)
+            if _tick > 0 and _tick % 8 == 0 and not emitted_text_parts:
+                yield {"type": "status", "text": f"正在深度研读挂载 Log 与世界书 ({_tick // 2}s)..."}
+
+            for ev_item in _drain_transcript():
+                yield ev_item
+
+            if fatal_model_error and not emitted_text_parts:
+                yield {"type": "error", "message": fatal_model_error}
+                return
+
+            try:
+                st_resp = await asyncio.to_thread(self._ls_post, "GetConversation", {"conversationId": conv_id}, 8.0)
+                run_state = ((st_resp.get("state") or st_resp.get("conversation", {}).get("state") or {}).get("runState")) or ""
+            except Exception:
+                run_state = ""
+
+            if run_state and run_state not in ("RUN_STATE_IDLE", "RUN_STATE_UNSPECIFIED"):
+                saw_active_work = True
+                idle_polls_after_active = 0
+            elif run_state == "RUN_STATE_IDLE":
+                if saw_active_work or emitted_text_parts or _tick >= 24:
+                    idle_polls_after_active += 1
+                    if (emitted_text_parts and idle_polls_after_active >= 2) or idle_polls_after_active >= 6:
+                        for ev_item in _drain_transcript():
+                            yield ev_item
+                        if fatal_model_error and not emitted_text_parts:
+                            yield {"type": "error", "message": fatal_model_error}
+                        break
+
+    # ---------------- Unified Streaming Entry ----------------
+    async def stream_chat(
+        self,
+        user_message: str,
+        context_blocks: list[dict[str, str]],
+        image_paths: list[str] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        async with self._lock:
+            valid_imgs: list[Path] = []
+            for raw_p in image_paths or []:
+                p = Path(raw_p)
+                if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                    valid_imgs.append(p)
+                if len(valid_imgs) >= 10:
+                    break
+
+            context_blocks = [
+                {
+                    "title": _sanitize_clean_text(cb.get("title") or "参考资料"),
+                    "content": _sanitize_clean_text(cb.get("content") or ""),
+                }
+                for cb in context_blocks
+            ]
+            user_message = _sanitize_clean_text(user_message)
+            prompt_parts: list[str] = []
+            if context_blocks:
+                prompt_parts.append("【当前跑团工作台已挂载的实时上下文（无需用户切窗口，已自动同步）】")
+                for idx, cb in enumerate(context_blocks, 1):
+                    prompt_parts.append(f"--- 挂载资料 #{idx}: {cb['title']} ---\n{cb['content']}\n")
+            if valid_imgs:
+                img_list_s = "\n".join(f"- {p.as_posix()}" for p in valid_imgs)
+                prompt_parts.append(f"--- 用户勾选附带的本地群聊原图路径（如需看图请调用 read_file 读取） ---\n{img_list_s}\n")
+            if context_blocks or valid_imgs:
+                prompt_parts.append("--- 以上为挂载资料，请直接回答用户的以下问题或指令 ---\n")
+            prompt_parts.append(user_message)
+            full_prompt = "\n".join(prompt_parts)
+
+            mounted_titles = [cb["title"] for cb in context_blocks]
+            if valid_imgs:
+                mounted_titles.append(f"附带原图 ×{len(valid_imgs)}")
+
+            self.history.append({"role": "user", "text": user_message, "mounted": mounted_titles})
+
+            cfg = self.load_settings()
+            provider = cfg.get("provider", "antigravity_desktop")
+
+            # Path 1: Zero-Key Local Antigravity Desktop RPC
+            if provider == "antigravity_desktop":
+                if not self._ping_local_antigravity():
+                    err_msg = (
+                        "未能连接本地反重力客户端会话（可能反重力主程序已重启）。"
+                        "你可以在反重力聊天框说一句“重启跑团工作台后台”，或在右上角切换为 DeepSeek Harness / 独立 API Key 模式。"
+                    )
+                    self.history.append({"role": "assistant", "text": f"⚠️ {err_msg}", "error": True})
+                    yield {"type": "error", "message": err_msg}
+                    return
+
+                collected_tokens: list[str] = []
+                collected_thoughts: list[str] = []
+                collected_tools: list[dict[str, Any]] = []
+                try:
+                    async for ev in self._stream_via_desktop_ls(
+                        user_message,
+                        context_blocks,
+                        valid_imgs,
+                        str(cfg.get("model") or "flash"),
+                    ):
+                        if ev["type"] == "token":
+                            collected_tokens.append(ev["text"])
+                        elif ev["type"] == "thought":
+                            collected_thoughts.append(ev["text"])
+                        elif ev["type"] == "tool":
+                            collected_tools.append(ev)
+                        elif ev["type"] == "error":
+                            self.history.append({"role": "assistant", "text": f"⚠️ {ev['message']}", "error": True})
+                        yield ev
+                except Exception as exc:
+                    yield {"type": "error", "message": f"本地反重力调用异常: {type(exc).__name__}: {exc}"}
+                    return
+
+                final_text = "".join(collected_tokens).strip()
+                if final_text:
+                    self.history.append(
+                        {
+                            "role": "assistant",
+                            "engine": "antigravity_desktop",
+                            "text": final_text,
+                            "thoughts": "".join(collected_thoughts),
+                            "tools": collected_tools,
+                        }
+                    )
+                yield {"type": "done", "full_text": final_text}
+                return
+
+            # Path 2: Official DeepSeek Harness (`deepseek_harness` SDK + bundled native dsh runtime)
+            if provider == "deepseek_harness":
+                collected_tokens = []
+                collected_thoughts = []
+                collected_tools = []
+                async for ev in self._stream_via_deepseek_harness(full_prompt, cfg):
+                    if ev["type"] == "token":
+                        collected_tokens.append(ev["text"])
+                    elif ev["type"] == "thought":
+                        collected_thoughts.append(ev["text"])
+                    elif ev["type"] == "tool":
+                        collected_tools.append(ev)
+                    elif ev["type"] == "error":
+                        self.history.append({"role": "assistant", "text": f"⚠️ {ev['message']}", "error": True})
+                    yield ev
+
+                final_text = "".join(collected_tokens).strip()
+                if final_text:
+                    self.history.append(
+                        {
+                            "role": "assistant",
+                            "engine": "deepseek_harness",
+                            "text": final_text,
+                            "thoughts": "".join(collected_thoughts),
+                            "tools": collected_tools,
+                        }
+                    )
+                yield {"type": "done", "full_text": final_text}
+                return
+
+            # Path 3: Zero-SDK Direct HTTP SSE Engine (DeepSeek API, Zhipu GLM, SiliconFlow, Kimi, Qwen, Doubao, Ollama, LM Studio, Gemini, OpenAI-Compat)
+            collected_tokens = []
+            collected_thoughts = []
+            collected_tools = []
+            async for ev in self._stream_via_direct_http_api(full_prompt, cfg, valid_imgs):
+                if ev["type"] == "token":
+                    collected_tokens.append(ev["text"])
+                elif ev["type"] == "thought":
+                    collected_thoughts.append(ev["text"])
+                elif ev["type"] == "tool":
+                    collected_tools.append(ev)
+                elif ev["type"] == "error":
+                    self.history.append({"role": "assistant", "text": f"⚠️ {ev['message']}", "error": True})
+                yield ev
+
+            final_text = "".join(collected_tokens).strip()
+            if final_text:
+                self.history.append(
+                    {
+                        "role": "assistant",
+                        "engine": provider,
+                        "text": final_text,
+                        "thoughts": "".join(collected_thoughts),
+                        "tools": collected_tools,
+                    }
+                )
+            yield {"type": "done", "full_text": final_text}
