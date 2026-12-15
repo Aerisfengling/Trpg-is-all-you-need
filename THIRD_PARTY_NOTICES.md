@@ -2,7 +2,7 @@
 
 ## 一、本项目版权与开源许可声明
 
-**Trpg is all your need**  
+**Trpg is all you need**  
 Copyright (C) 2026 **风铃（亦称：洛璃 / 碳酸舍曲林）** & **亲爱的哈基米**
 
 本项目整体采用 **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)** 协议开源发布：

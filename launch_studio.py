@@ -1,4 +1,4 @@
-"""Standalone App-Window Launcher for `Trpg is all your need` (Supports both `.bat` and windowless `.lnk` shortcut launch)."""
+"""Standalone App-Window Launcher for `Trpg is all you need` (Supports both `.bat` and windowless `.lnk` shortcut launch)."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def _try_restore_existing_tray_window() -> bool:
 
 
 def main() -> None:
-    _set_console_title("Trpg is all your need (后台服务运行中)")
+    _set_console_title("Trpg is all you need (后台服务运行中)")
 
     if _port_open(PORT):
         if _try_restore_existing_tray_window():

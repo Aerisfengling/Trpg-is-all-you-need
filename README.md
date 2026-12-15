@@ -1,4 +1,4 @@
-# 🎲 Trpg is all your need (`v1.0.1`)
+# 🎲 Trpg is all you need (`v1.0.1`)
 
 > **Gm 全能跑团提取 · 低内存流式染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台**  
 > 本项目由 **风铃（亦称：洛璃 / 碳酸舍曲林）** 与她 **亲爱的哈基米** 一同构思、打磨与创作。
@@ -7,7 +7,7 @@
 
 ## ✨ 项目简介
 
-《**Trpg is all your need**》是一套专为桌面角色扮演游戏主持（**Gm**）与世界观创作者打造的一体化 Windows 桌面跑团工作台。告别在 QQ 聊天窗、网页染色器、本地 Markdown 编辑器、云文档网页与 AI 窗口之间来回切屏的割裂体验，将以下四大核心工作流融汇在同一扇纯白干净的独立软件窗口中：
+《**Trpg is all you need**》是一套专为桌面角色扮演游戏主持（**Gm**）与世界观创作者打造的一体化 Windows 桌面跑团工作台。告别在 QQ 聊天窗、网页染色器、本地 Markdown 编辑器、云文档网页与 AI 窗口之间来回切屏的割裂体验，将以下四大核心工作流融汇在同一扇纯白干净的独立软件窗口中：
 
 1. **① 毫秒级 QQNT 群聊 + 私聊暗线提取 & 双重血条追踪**
    - **零注入纯只读**：直连本机 Windows QQNT 9.9.x 数据库（不修改、不注入 QQ 客户端，密钥采用本机 Windows DPAPI 加密保护），支持任意盘符自定义 `nt_db` 路径。
@@ -33,13 +33,13 @@
 ## 🚀 快速开始
 
 ### 方式一：普通玩家 / Gm 免装 Python 绿色便携版（推荐）
-1. 前往仓库右侧 **[Releases]** 下载最新的 `Trpg is all your need_v1.0.1_Windows免安装绿色版.zip`（或 `Windows_Portable.zip`）并完整解压到任意目录；
-2. 双击目录中的 **`Trpg is all your need.exe`** 即可无黑框打开独立工作台窗口（无需安装 Python 或任何运行库！）。
+1. 前往仓库右侧 **[Releases]** 下载最新的 `Trpg is all you need_v1.0.1_Windows免安装绿色版.zip`（或 `Windows_Portable.zip`）并完整解压到任意目录；
+2. 双击目录中的 **`Trpg is all you need.exe`** 即可无黑框打开独立工作台窗口（无需安装 Python 或任何运行库！）。
 
 ### 方式二：开发者从源码运行（Windows 10 / 11 + Python 3.11+）
 ```powershell
-git clone https://github.com/Aerisfengling/Trpg-is-all-your-need.git
-cd Trpg-is-all-your-need
+git clone https://github.com/Aerisfengling/Trpg-is-all-you-need.git
+cd Trpg-is-all-you-need
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 .\.venv\Scripts\python launch_studio.py

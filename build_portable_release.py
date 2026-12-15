@@ -1,9 +1,9 @@
 """=============================================================================
-`Trpg is all your need` — 免装 Python 绿色便携发布版一键打包器 (`build_portable_release.py`)
+`Trpg is all you need` — 免装 Python 绿色便携发布版一键打包器 (`build_portable_release.py`)
 =============================================================================
 解决痛点 #01（朋友电脑没装 Python 如何双击即用 & 绝对不泄露作者个人世界书/聊天记录/密钥）：
   1. 自动提取当前虚拟环境对应的基础 Python 解释器核心 + 已安装的第三方依赖 (`runtime/`)，清除 `pyvenv.cfg` 硬编码路径，让没有装 Python 的 Windows 10/11 电脑解压即可离线运行；
-  2. 使用 Windows 内置 `.NET Framework csc.exe` 编译零黑框原生启动器 `Trpg is all your need.exe`；
+  2. 使用 Windows 内置 `.NET Framework csc.exe` 编译零黑框原生启动器 `Trpg is all you need.exe`；
   3. 严格执行【白名单隐私脱敏】：
      - 保留：`backend/`、`static/`、`qq_mcp/server/`、16 款预设高清图标库、以及「规则书资料」永久内置六大标准体系空目录 (`DND5 / COC7th / 无限 / FU / 匕首之心 / 写作学习资源`)；
      - 彻底剥离：作者个人 `workspace/lore` 世界书、`logs` 跑团记录、`drafts` 草稿、`assets/qq_avatars` 头像缓存、`uploads_*` 上传文件、`config/agy_settings.json` 加密 API Key、`qq_chat_prefs.json`、`group_profiles.json`、`keys_*.json` 数据库密钥缓存与 `system_logs/`！
@@ -11,7 +11,7 @@
 用法：
   - 仅校验脱敏清单与运行时结构（极速预检，不拷贝大文件）：
       python build_portable_release.py --dry-run
-  - 生成完整免装 Python 绿色版文件夹（默认输出到 `dist_portable/Trpg is all your need`）：
+  - 生成完整免装 Python 绿色版文件夹（默认输出到 `dist_portable/Trpg is all you need`）：
       python build_portable_release.py
   - 生成完整绿色版并自动压缩为可发群友的 `.zip`：
       python build_portable_release.py --zip
@@ -303,17 +303,17 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     for rb_rel, _ic in BUILTIN_RULEBOOK_SUBFOLDERS:
         rb_dir = pkg_dir / "workspace" / rb_rel
         rb_dir.mkdir(parents=True, exist_ok=True)
-        (rb_dir / ".keep").write_text("Permanent built-in rulebook folder for Trpg is all your need.\n", encoding="utf-8")
+        (rb_dir / ".keep").write_text("Permanent built-in rulebook folder for Trpg is all you need.\n", encoding="utf-8")
     (pkg_dir / "workspace" / "drafts" / "欢迎使用_快速上手指南.md").write_text(
         f"# 欢迎使用《{APP_NAME}》 (v{APP_VERSION})\n\n"
-        "- **免装 Python 开箱即用**：双击根目录的 `Trpg is all your need.exe` 即可无黑框打开独立工作台窗口。\n"
+        "- **免装 Python 开箱即用**：双击根目录的 `Trpg is all you need.exe` 即可无黑框打开独立工作台窗口。\n"
         "- **零门槛连接 AI**：点击右侧 AI 栏顶部的「设置」，推荐点选 **智谱清言 GLM（`glm-4-flash` 永久免费）** 或 **硅基流动 / DeepSeek** 卡片粘贴 Key；若不想注册任何 Key，也可直接点发送键旁的 **「📋 打包去网页AI」**！\n"
         "- **内置技巧**：按 `Ctrl + K` 全局秒搜设定；在编辑器直接 `Ctrl + V` 粘贴截图；点击下方命刻左键 `+1` / 右键 `-1`：\n\n"
         "### 【命刻】初探跑团工作台 `1 / 6`\n",
         encoding="utf-8",
     )
 
-    # 6. Compile native windowless `Trpg is all your need.exe`
+    # 6. Compile native windowless `Trpg is all you need.exe`
     compile_native_exe(
         cs_path=pkg_dir / "config" / "launcher_win32.cs",
         out_exe=pkg_dir / f"{APP_NAME}.exe",
@@ -393,7 +393,7 @@ def build_clean_github_source_repo(out_repo_dir: Path) -> dict[str, object]:
     for rb_rel, _ic in BUILTIN_RULEBOOK_SUBFOLDERS:
         rb_dir = out_repo_dir / "workspace" / rb_rel
         rb_dir.mkdir(parents=True, exist_ok=True)
-        (rb_dir / ".keep").write_text("Permanent built-in rulebook folder for Trpg is all your need.\n", encoding="utf-8")
+        (rb_dir / ".keep").write_text("Permanent built-in rulebook folder for Trpg is all you need.\n", encoding="utf-8")
 
     for p in out_repo_dir.rglob("*"):
         if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):

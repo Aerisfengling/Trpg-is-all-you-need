@@ -1,6 +1,7 @@
-# Trpg is all your need — 版本更新日志 (Changelog)
+# Trpg is all you need — 版本更新日志 (Changelog)
 
-## v1.0.1 (2026-12-15) — 安全与进程生命周期加固、纯净白名单绿色包瘦身 80% & 本机 `dsh` 跨环境自动嗅探
+## v1.0.1 (2026-12-15) — 品牌正式正名 `Trpg is all you need`、安全与进程加固、绿色包瘦身 84% & 本机 `dsh` 自动嗅探
+- **英文品牌正式正名**：全面正名为标准英语表达 **`Trpg is all you need`**（GitHub 仓库同步更名为 `Trpg-is-all-you-need`，自动保留旧链接永久跳转，原生 `.exe` 启动器与快捷方式自动迁移替换）。
 - **进程退出守护与全局鼠标钩子优化**：修复无黑框模式下关闭主窗口或点击托盘「彻底退出」后后台 `pythonw.exe` 仍常驻的缺陷（自动清理 `NIM_DELETE` 托盘图标并优雅退出后台服务释放端口）；将 `WH_MOUSE_LL` 防误关钩子的窗口句柄刷新移至独立后台协程，点击其他软件或游戏实现 `O(1)` 零枚举透传，并严格排除普通浏览器（如打开 GitHub 网页时）的标题误判。
 - **本地端口 CSRF/Origin 鉴权与前端 XSS 防护**：新增每次启动随机生成的 `X-Studio-Token` 会话令牌、`Host` 防 DNS 重绑定与 `Sec-Fetch-Site` 跨站拦截中间件；修复前端 Markdown 渲染器单引号转义、`javascript:` 协议过滤与 `data-*` 属性绑定；全部 JSON 配置文件改为临时文件 `os.replace` 原子写入。
 - **全盘符图廊导出兼容与通用角色染色**：修复图廊批量导出与转存世界书时硬编码盘符白名单导致自定义盘符 QQ 找不到原图的 Bug；消除后台定时同步对全局 `ACTIVE_SESSION` 的跨线程覆盖竞态；移除 `assign_speaker_colors` 中的私人角色名硬编码。
@@ -38,7 +39,7 @@
 - **一键同步多级世界书**：导入的多层智能文档可自动或随时一键按其原始多层目录树展开存入左侧【世界书 (`lore/`)】多级文件夹中。
 
 ## v0.4.0 (2026-12-15) — 品牌重塑、关于维护中心与四板块模块化架构
-- **品牌重命名**：软件正式更名为 **`Trpg is all your need`**，支持左上角一键更换自定义图标并实时联动桌面快捷方式与 Windows 任务栏图标。
+- **品牌重命名**：软件正式更名为 **`Trpg is all you need`**，支持左上角一键更换自定义图标并实时联动桌面快捷方式与 Windows 任务栏图标。
 - **新增「ⓘ 关于与维护」栏**：提供版本信息、版本更新日志时间轴、**GitHub 仓库绑定与 Releases 更新检测预留接口**、四板块代码维护地图以及实时分级运行日志查看器。
 - **全套系统运行日志**：新增 `backend/logger_setup.py`（轮转写入 `system_logs/trpg_studio.log` 与 `system_logs/error.log`，按 `CORE / BLOCK1 / BLOCK2 / BLOCK3 / BLOCK4 / ABOUT` 分级打标）。
 - **四板块模块化拆分**：后端按职责清晰拆分为 `block1_qq_routes.py`、`block2_render_routes.py`、`block3_writing_routes.py`、`block4_ai_routes.py`、`about_routes.py` 与 `state.py`，前后端均附带完整板块切分注释目录。
