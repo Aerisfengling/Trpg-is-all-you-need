@@ -4828,6 +4828,7 @@ async function loadAboutPanel() {
         ? `<span class="env-chip ok">● DeepSeek Harness v${escHtml(rt.deepseek_harness_version || "0.2.3")} 就绪</span>`
         : `<span class="env-chip">○ DeepSeek Harness 未安装</span>`,
       `<span class="env-chip ok">● 分级轮转日志已启用</span>`,
+      `<span class="env-chip ok">⚖️ ${escHtml((d.credits && d.credits.license_spdx) || "GPL-3.0")} 开源协议</span>`,
     ];
     document.getElementById("aboutEnvPills").innerHTML = pills.join("");
 
@@ -4854,6 +4855,31 @@ async function loadAboutPanel() {
     }
     if (intro.sync_note) {
       document.getElementById("aboutIntroFoot").textContent = intro.sync_note;
+    }
+
+    // Render Open-Source License & Upstream Third-Party Credits
+    const cr = d.credits || {};
+    const licBadge = document.getElementById("aboutLicenseBadge");
+    if (licBadge && cr.license_spdx) licBadge.textContent = cr.license_spdx;
+    const crBody = document.getElementById("aboutCreditsBody");
+    if (crBody) {
+      const upHtml = (cr.upstream_projects || []).map(u => `
+        <div style="margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+            <b style="color:var(--text-primary);">${escHtml(u.name)}</b>
+            <span class="env-chip" style="font-size:11px;padding:1px 7px;">${escHtml(u.license)}</span>
+            <a href="${escHtml(u.url)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--qq-blue);text-decoration:none;">${escHtml(u.url)} ↗</a>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-secondary);">${escHtml(u.scope)}</div>
+        </div>
+      `).join("");
+      crBody.innerHTML = `
+        <div style="margin-bottom:6px;"><b style="color:var(--text-primary);">${escHtml(cr.license_name || "GNU General Public License v3.0 (GPL-3.0)")}</b> · ${escHtml(cr.copyright || "")}</div>
+        <div style="font-size:12.5px;margin-bottom:8px;">${escHtml(cr.license_summary || "")}</div>
+        ${upHtml}
+        <div style="margin-top:9px;font-size:12px;color:var(--text-muted);"><b>开源运行库声明：</b>${escHtml(cr.runtime_libs || "")}</div>
+        <div style="margin-top:4px;font-size:12px;color:var(--text-muted);">${escHtml(cr.ecosystem_note || "")}</div>
+      `;
     }
 
     // Render Changelog
