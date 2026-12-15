@@ -19,6 +19,7 @@ from pathlib import Path
 import platform
 import sys
 import tempfile
+import time
 import urllib.parse
 import zipfile
 
@@ -54,6 +55,7 @@ from backend.version_info import (
     PROJECT_INTRO,
     check_github_release_update,
     load_github_config,
+    parse_semver_tuple,
     save_github_config,
 )
 from backend.window_guard import (
@@ -196,16 +198,59 @@ async def api_app_about_get(request: Request) -> JSONResponse:
 
 
 async def api_app_about_save(request: Request) -> JSONResponse:
-    body = await request.json()
-    saved = save_github_config(body)
-    log.info("已更新 GitHub 仓库预留接口配置: repo_url=%s", saved.get("repo_url") or "(未设置)")
-    return JSONResponse({"ok": True, "github": saved})
+    """GitHub repository URL is permanently fixed to the official repo and cannot be altered."""
+    locked_cfg = load_github_config()
+    log.warning("拦截修改官方固定 GitHub 仓库接口的请求: repo_url=%s (locked)", locked_cfg["repo_url"])
+    return JSONResponse(
+        {
+            "ok": False,
+            "locked": True,
+            "error": "官方 GitHub 仓库链接已永久固定，不支持修改。",
+            "github": locked_cfg,
+        },
+        status_code=403,
+    )
 
 
 async def api_app_check_update(request: Request) -> JSONResponse:
+    is_auto = (request.query_params.get("auto") or "").strip().lower() in {"1", "true", "yes"}
     res = await asyncio.to_thread(check_github_release_update)
-    log.info("执行 GitHub Release 检查更新: configured=%s | msg=%s", res.get("configured"), res.get("message") or res.get("error"))
+    st = await asyncio.to_thread(load_studio_settings)
+    dismissed_ver = str(st.get("dismissed_update_version") or "").lstrip("vV").strip()
+    now_ts = time.time()
+    if res.get("ok"):
+        await asyncio.to_thread(save_studio_settings, {"last_update_check_ts": now_ts})
+    latest_ver = str(res.get("latest_version") or "").lstrip("vV").strip()
+    has_upd = bool(res.get("has_update"))
+    # Automatic checks suppress popup if user already clicked "否" for this exact (or higher) version;
+    # as soon as an even newer version (> dismissed_ver) is published on GitHub, should_popup becomes True again!
+    is_dismissed = bool(
+        has_upd
+        and dismissed_ver
+        and parse_semver_tuple(latest_ver) <= parse_semver_tuple(dismissed_ver)
+    )
+    should_popup = bool(has_upd and (not is_auto or not is_dismissed))
+    res["dismissed_update_version"] = dismissed_ver
+    res["is_dismissed_for_latest"] = is_dismissed
+    res["should_popup"] = should_popup
+    res["checked_at_ts"] = now_ts
+    log.info(
+        "执行 GitHub Release 检查更新 (auto=%s): has_update=%s | latest=%s | dismissed=%s | popup=%s",
+        is_auto,
+        has_upd,
+        latest_ver or "-",
+        dismissed_ver or "-",
+        should_popup,
+    )
     return JSONResponse(res)
+
+
+async def api_app_dismiss_update(request: Request) -> JSONResponse:
+    body = await request.json()
+    ver = str(body.get("version") or "").lstrip("vV").strip()
+    saved = await asyncio.to_thread(save_studio_settings, {"dismissed_update_version": ver})
+    log.info("用户暂不更新版本 v%s（在检测到更高版本前不再自动弹窗）", ver or "-")
+    return JSONResponse({"ok": True, "dismissed_update_version": saved.get("dismissed_update_version", "")})
 
 
 async def api_app_system_logs(request: Request) -> JSONResponse:
@@ -411,6 +456,7 @@ ABOUT_ROUTES = [
     Route("/api/app/about", api_app_about_get, methods=["GET"]),
     Route("/api/app/about", api_app_about_save, methods=["POST"]),
     Route("/api/app/check-update", api_app_check_update, methods=["GET"]),
+    Route("/api/app/dismiss-update", api_app_dismiss_update, methods=["POST"]),
     Route("/api/app/system-logs", api_app_system_logs, methods=["GET"]),
     Route("/api/app/open-system-logs", api_app_open_system_logs, methods=["POST"]),
 ]

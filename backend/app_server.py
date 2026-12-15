@@ -117,7 +117,16 @@ class StudioDiagnosticsMiddleware(BaseHTTPMiddleware):
             return JSONResponse({"ok": False, "error": f"服务器内部异常: {exc}"}, status_code=500)
 
 
+_LAST_INDEX_LOG_TS = 0.0
+
+
 async def index_page(request: Request) -> Response:
+    global _LAST_INDEX_LOG_TS
+    now_m = time.monotonic()
+    if now_m - _LAST_INDEX_LOG_TS >= 30.0:
+        _LAST_INDEX_LOG_TS = now_m
+        ua = (request.headers.get("user-agent") or "unknown")[:120]
+        core_log.info("前端主界面已命中加载 (UA=%s)", ua)
     idx_file = STATIC_DIR / "index.html"
     css_v = int((STATIC_DIR / "styles.css").stat().st_mtime)
     js_v = int((STATIC_DIR / "app.js").stat().st_mtime)

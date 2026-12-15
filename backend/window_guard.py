@@ -95,6 +95,8 @@ def load_studio_settings() -> dict[str, Any]:
         "dice_keywords": DEFAULT_DICE_KEYWORDS,
         "custom_qq_db_dir": "",
         "dismissed_welcome": False,
+        "dismissed_update_version": "",
+        "last_update_check_ts": 0.0,
     }
     if SETTINGS_FILE.is_file():
         try:
@@ -116,6 +118,11 @@ def load_studio_settings() -> dict[str, Any]:
                     defaults["dice_keywords"] = dk
                 defaults["custom_qq_db_dir"] = str(raw.get("custom_qq_db_dir") or "").strip()
                 defaults["dismissed_welcome"] = bool(raw.get("dismissed_welcome", False))
+                defaults["dismissed_update_version"] = str(raw.get("dismissed_update_version") or "").lstrip("vV").strip()
+                try:
+                    defaults["last_update_check_ts"] = float(raw.get("last_update_check_ts") or 0.0)
+                except Exception:
+                    defaults["last_update_check_ts"] = 0.0
         except Exception:
             pass
     return defaults
@@ -168,9 +175,18 @@ def save_studio_settings(updates: dict[str, Any]) -> dict[str, Any]:
         cur["custom_qq_db_dir"] = str(updates["custom_qq_db_dir"]).strip()
     if "dismissed_welcome" in updates and updates["dismissed_welcome"] is not None:
         cur["dismissed_welcome"] = bool(updates["dismissed_welcome"])
+    if "dismissed_update_version" in updates and updates["dismissed_update_version"] is not None:
+        cur["dismissed_update_version"] = str(updates["dismissed_update_version"]).lstrip("vV").strip()
+    if "last_update_check_ts" in updates and updates["last_update_check_ts"] is not None:
+        try:
+            cur["last_update_check_ts"] = float(updates["last_update_check_ts"])
+        except Exception:
+            pass
 
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_p = SETTINGS_FILE.with_suffix(".json.tmp")
+    tmp_p.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_p, SETTINGS_FILE)
 
     apply_window_dark_titlebar(cur["theme_mode"] == "dark")
     apply_close_and_tray_guards(cur["close_to_minimize"], cur["minimize_to_tray"])

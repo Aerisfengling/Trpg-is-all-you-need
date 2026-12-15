@@ -18,8 +18,16 @@ from typing import Any
 
 APP_NAME = "Trpg is all you need"
 APP_SUBTITLE = "Gm 全能跑团提取 · 染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.3"
 APP_RELEASE_DATE = "2026-12-15"
+
+# Permanently locked official GitHub repository endpoints (Immutable — cannot be modified via UI or API)
+OFFICIAL_GITHUB_REPO_URL = "https://github.com/Aerisfengling/Trpg-is-all-you-need"
+OFFICIAL_GITHUB_BRANCH = "main"
+OFFICIAL_GITHUB_RELEASES_URL = f"{OFFICIAL_GITHUB_REPO_URL}/releases"
+OFFICIAL_GITHUB_RELEASES_LATEST_URL = f"{OFFICIAL_GITHUB_REPO_URL}/releases/latest"
+OFFICIAL_GITHUB_RELEASES_API_URL = "https://api.github.com/repos/Aerisfengling/Trpg-is-all-you-need/releases/latest"
+OFFICIAL_GITHUB_ISSUES_URL = f"{OFFICIAL_GITHUB_REPO_URL}/issues"
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = STUDIO_ROOT / "config"
@@ -79,6 +87,26 @@ OPEN_SOURCE_CREDITS: dict[str, Any] = {
 
 # Structured Changelog (newest first — automatically displayed in the `ⓘ 关于` panel)
 CHANGELOG_HISTORY: list[dict[str, Any]] = [
+    {
+        "version": "1.0.3",
+        "date": "2026-12-15",
+        "tag": "永久固定官方 GitHub 仓库接口 · 启动及每 24 小时自动检测更新弹窗（支持单版本静默免打扰）",
+        "highlights": [
+            "官方 GitHub 仓库地址永久固定锁定：关于页面的开源仓库链接已永久绑定至 https://github.com/Aerisfengling/Trpg-is-all-you-need（分支 main）并设为只读锁定，禁止前端或接口篡改，开箱即享一键直达仓库、Releases 下载页与 Issues 反馈。",
+            "每次启动与每 24 小时自动版本更新检测弹窗：软件启动后及后台常驻每满 24 小时自动静默检测 GitHub 最新 Release（内置 GitHub REST API + releases/latest 重定向双通道，彻底免疫 API 频率限制），发现新版本时自动弹出「是否前往更新？」询问窗口。",
+            "人性化单版本免打扰记忆：在更新询问弹窗点击一次「否」后，系统将自动记忆该版本号，在 GitHub 发布更高的新版本之前绝不再重复弹窗打扰（仍可随时在「ⓘ 关于」页手动点击检查更新）；同步完成全项目 Trpg is all you need 正名收口。",
+        ],
+    },
+    {
+        "version": "1.0.2",
+        "date": "2026-12-15",
+        "tag": "根治独立窗口白屏与 3 秒闪退重开循环 · 新增默认浏览器启动入口 · 窄屏左栏防折行防裁切",
+        "highlights": [
+            "独立软件窗口防白屏与闪退自动兜底：重构 launch_studio.py，将独立窗口 Profile 迁移至纯英文路径（%LOCALAPPDATA%\\TrpgIsAllYouNeed\\app_profile），新增 --no-proxy-server、--disable-gpu-compositing、--disable-features=RendererCodeIntegrity,msEdgeSidebarV2、--disable-extensions、--disable-sync 与 --disable-background-mode 参数，彻底免疫全局代理劫持、双显卡 GPU 合成白屏及 Edge/Chrome 独立档案 3 秒崩溃重启循环。",
+            "闪退自动回退默认浏览器 & 新增一键浏览器入口：独立窗口进程若在启动初期异常退出，自动无感回退至系统默认浏览器打开 http://127.0.0.1:17860；同时新增根目录「用默认浏览器打开.bat」（支持 launch_studio.py --browser）及前端首次命中加载诊断日志。",
+            "小屏与高 DPI 缩放排版修复：优化板块一左栏顶部标题与刷新/定时同步双行排布，防止「QQ 会话」「连接中...」异常折行，并为起始/截止日期输入框补齐 minmax(0, 1fr) 防裁切约束。",
+        ],
+    },
     {
         "version": "1.0.1",
         "date": "2026-12-15",
@@ -225,99 +253,139 @@ ARCHITECTURE_MODULES: list[dict[str, str]] = [
 ]
 
 
+def parse_semver_tuple(ver_str: str) -> tuple[int, ...]:
+    """Parse version string like 'v1.0.3' into comparable integer tuple `(1, 0, 3)`."""
+    s = str(ver_str or "").strip().lstrip("vV")
+    if not s:
+        return (0, 0, 0)
+    nums = [int(p) for p in re.findall(r"\d+", s.split("-")[0])]
+    if not nums:
+        return (0, 0, 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:4])
+
+
 def load_github_config() -> dict[str, Any]:
-    """Load reserved GitHub repository & update-check configuration."""
-    default_cfg = {
-        "repo_url": "",
-        "branch": "main",
-        "releases_api_url": "",
-        "issues_url": "",
-        "author": "Aeris",
+    """Return permanently locked official GitHub repository & update-check configuration."""
+    return {
+        "repo_url": OFFICIAL_GITHUB_REPO_URL,
+        "branch": OFFICIAL_GITHUB_BRANCH,
+        "releases_url": OFFICIAL_GITHUB_RELEASES_URL,
+        "releases_api_url": OFFICIAL_GITHUB_RELEASES_API_URL,
+        "issues_url": OFFICIAL_GITHUB_ISSUES_URL,
+        "author": "Aerisfengling",
         "license": "GPL-3.0",
+        "locked": True,
     }
-    if GITHUB_CONFIG_FILE.is_file():
-        try:
-            data = json.loads(GITHUB_CONFIG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                default_cfg.update(data)
-        except Exception:
-            pass
-    return default_cfg
 
 
-def save_github_config(updates: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_github_config()
-    repo_url = str(updates.get("repo_url") if "repo_url" in updates else cfg.get("repo_url") or "").strip().rstrip("/")
-    cfg["repo_url"] = repo_url
-    if "branch" in updates and str(updates["branch"]).strip():
-        cfg["branch"] = str(updates["branch"]).strip()
-    if "author" in updates:
-        cfg["author"] = str(updates["author"]).strip() or "Aeris"
+def save_github_config(updates: dict[str, Any] | None = None) -> dict[str, Any]:
+    """GitHub repository URL is permanently locked in v1.0.3+; modifications are disallowed."""
+    return load_github_config()
 
-    # Automatically derive standard GitHub API & Issues endpoints when a github.com/owner/repo URL is set!
-    m = re.match(r"^https?://github\.com/([^/\s]+)/([^/\s#?]+)", repo_url, re.IGNORECASE)
+
+def _probe_latest_tag_via_html_redirect() -> tuple[str, str]:
+    """Rate-limit-free fallback: follow `github.com/.../releases/latest` 302 redirect to `.../releases/tag/vX.Y.Z`."""
+    opener = urllib.request.build_opener()
+    req = urllib.request.Request(
+        OFFICIAL_GITHUB_RELEASES_LATEST_URL,
+        headers={"User-Agent": f"TrpgIsAllYouNeed-Updater/{APP_VERSION}"},
+    )
+    with opener.open(req, timeout=7) as resp:
+        final_url = str(resp.geturl() or "")
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url)
     if m:
-        owner, repo = m.group(1), m.group(2).removesuffix(".git")
-        cfg["repo_url"] = f"https://github.com/{owner}/{repo}"
-        cfg["releases_api_url"] = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-        cfg["issues_url"] = f"https://github.com/{owner}/{repo}/issues"
-    else:
-        cfg["releases_api_url"] = str(updates.get("releases_api_url") or "").strip()
-        cfg["issues_url"] = str(updates.get("issues_url") or (f"{repo_url}/issues" if repo_url else "")).strip()
-
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    GITHUB_CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    return cfg
+        raw_tag = urllib.request.unquote(m.group(1)).strip()
+        return raw_tag.lstrip("vV"), final_url
+    return "", OFFICIAL_GITHUB_RELEASES_URL
 
 
 def check_github_release_update() -> dict[str, Any]:
-    """Reserved GitHub Releases update-check interface: queries `releases/latest` when `repo_url` is configured."""
+    """Query official locked GitHub Releases (`REST API` primary + `302 redirect` rate-limit fallback)."""
     cfg = load_github_config()
-    api_url = cfg.get("releases_api_url") or ""
-    if not cfg.get("repo_url"):
-        return {
-            "ok": True,
-            "configured": False,
-            "current_version": APP_VERSION,
-            "message": "尚未绑定 GitHub 仓库地址（当前为本地预留状态，填入仓库 URL 保存后即可一键检查远程 Release 更新）。",
-        }
-    if not api_url:
-        return {
-            "ok": True,
-            "configured": True,
-            "current_version": APP_VERSION,
-            "has_update": False,
-            "message": f"已绑定自定义代码仓库：{cfg['repo_url']}（非标准 GitHub 域名，请直接前往仓库主页查看更新）。",
-        }
+    local_tup = parse_semver_tuple(APP_VERSION)
+    latest_tag = ""
+    release_title = ""
+    release_notes = ""
+    html_url = OFFICIAL_GITHUB_RELEASES_URL
+
     try:
         req = urllib.request.Request(
-            api_url,
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "TrpgIsAllYouNeed-Updater/0.4"},
+            OFFICIAL_GITHUB_RELEASES_API_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"TrpgIsAllYouNeed-Updater/{APP_VERSION}",
+            },
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
             rel = json.loads(resp.read().decode("utf-8"))
         latest_tag = str(rel.get("tag_name") or "").lstrip("vV").strip()
-        html_url = str(rel.get("html_url") or cfg["repo_url"])
-        has_upd = bool(latest_tag and latest_tag != APP_VERSION)
-        return {
-            "ok": True,
-            "configured": True,
-            "current_version": APP_VERSION,
-            "latest_version": latest_tag or APP_VERSION,
-            "has_update": has_upd,
-            "release_url": html_url,
-            "release_notes": str(rel.get("body") or "")[:600],
-            "message": f"发现新版本 v{latest_tag}！" if has_upd else f"当前 v{APP_VERSION} 已是最新版本。",
-        }
+        release_title = str(rel.get("name") or "").strip()
+        release_notes = str(rel.get("body") or "").strip()[:800]
+        html_url = str(rel.get("html_url") or OFFICIAL_GITHUB_RELEASES_URL)
     except urllib.error.HTTPError as he:
         if he.code == 404:
             return {
                 "ok": True,
                 "configured": True,
+                "locked": True,
                 "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
                 "has_update": False,
-                "message": "已连通 GitHub 仓库（该仓库暂未发布首个 Release 标签，当前 v0.4.0 为本地最新版）。",
+                "release_url": OFFICIAL_GITHUB_RELEASES_URL,
+                "message": f"已连通官方 GitHub 仓库（当前 v{APP_VERSION} 已是最新版本）。",
             }
-        return {"ok": False, "configured": True, "current_version": APP_VERSION, "error": f"GitHub API 返回 HTTP {he.code}"}
+        # Fallback to zero-rate-limit HTML redirect check (e.g. when shared IP hits GitHub API 403 rate limit)
+        try:
+            latest_tag, html_url = _probe_latest_tag_via_html_redirect()
+        except Exception:
+            return {
+                "ok": False,
+                "configured": True,
+                "locked": True,
+                "current_version": APP_VERSION,
+                "error": f"GitHub 接口响应异常 (HTTP {he.code})",
+            }
     except Exception as exc:
-        return {"ok": False, "configured": True, "current_version": APP_VERSION, "error": f"连接 GitHub 失败: {exc}"}
+        try:
+            latest_tag, html_url = _probe_latest_tag_via_html_redirect()
+        except Exception:
+            return {
+                "ok": False,
+                "configured": True,
+                "locked": True,
+                "current_version": APP_VERSION,
+                "error": f"连接 GitHub 检查更新失败: {exc}",
+            }
+
+    if not latest_tag:
+        return {
+            "ok": True,
+            "configured": True,
+            "locked": True,
+            "current_version": APP_VERSION,
+            "latest_version": APP_VERSION,
+            "has_update": False,
+            "release_url": OFFICIAL_GITHUB_RELEASES_URL,
+            "message": f"当前 v{APP_VERSION} 已是最新版本。",
+        }
+
+    remote_tup = parse_semver_tuple(latest_tag)
+    has_upd = remote_tup > local_tup
+    return {
+        "ok": True,
+        "configured": True,
+        "locked": True,
+        "current_version": APP_VERSION,
+        "latest_version": latest_tag,
+        "has_update": has_upd,
+        "release_title": release_title or f"{APP_NAME} v{latest_tag}",
+        "release_url": html_url,
+        "release_notes": release_notes,
+        "message": (
+            f"发现新版本 v{latest_tag}（当前版本 v{APP_VERSION}），可前往官方 GitHub 下载更新！"
+            if has_upd
+            else f"当前 v{APP_VERSION} 已是最新版本（GitHub 最新 Release: v{latest_tag}）。"
+        ),
+    }
