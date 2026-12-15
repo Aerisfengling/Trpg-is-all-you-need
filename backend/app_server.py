@@ -1,5 +1,5 @@
 """=============================================================================
-`Trpg is all your need` — 主服务入口 (`backend/app_server.py`)
+`Trpg is all you need` — 主服务入口 (`backend/app_server.py`)
 =============================================================================
 本入口仅负责：
   1. 初始化分级轮转日志 (`backend/logger_setup.py` -> `system_logs/trpg_studio.log`)

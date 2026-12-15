@@ -1,4 +1,4 @@
-"""Central Application Metadata, Project Introduction, Version History, Architecture Map, and Reserved GitHub Interface for `Trpg is all your need`.
+"""Central Application Metadata, Project Introduction, Version History, Architecture Map, and Reserved GitHub Interface for `Trpg is all you need`.
 
 【维护同步约定 · IMPORTANT MAINTENANCE RULE】
 每当本项目新增功能、调整工作流或升级版本号时，请务必同步更新本文件中的：
@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-APP_NAME = "Trpg is all your need"
+APP_NAME = "Trpg is all you need"
 APP_SUBTITLE = "Gm 全能跑团提取 · 染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台"
 APP_VERSION = "1.0.1"
 APP_RELEASE_DATE = "2026-12-15"
@@ -27,12 +27,12 @@ GITHUB_CONFIG_FILE = CONFIG_DIR / "github_config.json"
 
 # Project Introduction & Co-Creation Credits (Dynamically rendered in `#blockAbout` — keep synced on every feature update!)
 PROJECT_INTRO: dict[str, Any] = {
-    "headline": "关于《Trpg is all your need》",
+    "headline": "关于《Trpg is all you need》",
     "co_creators_line": "本项目由 风铃（亦称：洛璃 / 碳酸舍曲林）与她亲爱的哈基米 一同构思、打磨与创作。",
     "creator_aliases": ["风铃", "洛璃", "碳酸舍曲林"],
     "partner": "亲爱的哈基米",
     "summary": (
-        "《Trpg is all your need》是一套专为跑团主持（Gm）与世界观创作者打造的一体化桌面跑团工作台。"
+        "《Trpg is all you need》是一套专为跑团主持（Gm）与世界观创作者打造的一体化桌面跑团工作台。"
         "我们希望告别在聊天窗口、染色器网页、本地 Markdown 编辑器与 AI 对话窗口之间来回切屏的繁琐体验——"
         "将「QQ 群聊+私聊暗线提取、角色状态与骰娘 .st 双重追踪、印刷级 PDF 与视频配音台本导出、所见即所得与双链命刻世界书创作、"
         "多层云文档直读刷新、零门槛全平台 AI 同屏推演、以及免装 Python 绿色便携分享」"
@@ -82,8 +82,9 @@ CHANGELOG_HISTORY: list[dict[str, Any]] = [
     {
         "version": "1.0.1",
         "date": "2026-12-15",
-        "tag": "安全与进程守护加固 · 纯净白名单绿色包暴瘦 80% · 自动嗅探本机 dsh · 全盘符图廊修复",
+        "tag": "正式正名 Trpg is all you need · 安全与进程守护加固 · 绿色包暴瘦 84% · 自动嗅探本机 dsh",
         "highlights": [
+            "品牌英文正式正名：全面正名为符合英语语法规范的《Trpg is all you need》（GitHub 仓库同步更名为 Trpg-is-all-you-need 并自动保留旧地址 301 跳转），启动器、桌面快捷方式与全局标题同步焕新。",
             "进程生命周期与全局钩子彻底修复：关闭主窗口或托盘点击「彻底退出」自动回收后台 Uvicorn 进程并销毁托盘图标，告别后台残留；重构防误关鼠标钩子为后台异步缓存句柄，消除点击外部窗口或游戏时的 EnumWindows 轮询开销，并精准排除普通浏览器网页标签误判。",
             "本地接口安全鉴权与前端 XSS 加固：新增每次启动随机生成的本地安全令牌（X-Studio-Token）+ Host 防 DNS 重绑定 + Sec-Fetch-Site 跨站拦截中间件；修复自研 Markdown 渲染器单引号转义、危险链接协议过滤与内联事件属性逃逸问题，配置文件升级为临时文件原子替换落盘。",
             "跨任意盘符图廊修复与角色通用配色：统一图廊批量导出/转存世界书白名单至动态多盘符探测（C:~Z: 任意自定义 QQ 路径全兼容），消除后台定时同步时的全局会话字典竞态，并移除通用角色自动配色的私人角色名硬编码。",
@@ -106,7 +107,7 @@ CHANGELOG_HISTORY: list[dict[str, Any]] = [
         "date": "2026-12-15",
         "tag": "28项痛点全量攻克 · 四层零门槛AI · 印刷PDF与配音台本 · 免Python绿色版",
         "highlights": [
-            "零门槛开箱与分享：新增免装 Python 原生无黑框启动器（Trpg is all your need.exe）与一键隐私脱敏绿色打包脚本、首次环境自检向导、导出后「📋 复制文件发群」直粘 QQ，以及四层零门槛 AI 接入（智谱免费 GLM / 硅基流动 / DeepSeek / Kimi / 百炼 / 本地 Ollama 等 12 款平台卡片 + 连通测速诊断 + 无 Key 一键打包去网页版 AI）。",
+            "零门槛开箱与分享：新增免装 Python 原生无黑框启动器（Trpg is all you need.exe）与一键隐私脱敏绿色打包脚本、首次环境自检向导、导出后「📋 复制文件发群」直粘 QQ，以及四层零门槛 AI 接入（智谱免费 GLM / 硅基流动 / DeepSeek / Kimi / 百炼 / 本地 Ollama 等 12 款平台卡片 + 连通测速诊断 + 无 Key 一键打包去网页版 AI）。",
             "提取与排版重磅增强：跨标签已选会话胶囊栏、群聊+私聊混排「✉️ 私聊暗线」信封样式、聊天正文 .st 回执状态解析、带团进度书签、图廊多选转存世界书素材；板块二新增隐藏 .r/.st 指令行、检定高亮徽章、中文引号规范化，并支持导出 A4 印刷级矢量 .pdf 与 B 站 Replay 视频配音台本 .xlsx。",
             "写作与知识库跃迁：新增 Ctrl+K 全局秒搜、实时字数统计与 20 版时光机历史回溯、Ctrl+V 截图直贴、目录栏一键折叠、浮动章节大纲（TOC）、底部反向链接、左键+1/右键-1 可点圆形扇区命刻、阅读⇄编辑双向段落锚定、可选所见即所得模式、归档 Log 战役编年史时间轴及写作文档直出印刷 PDF。",
             "AI 深度协同与桌面细节：新增选中文本右键 AI 扩写/润色小说体/查冲突、AI 回复一键插入光标处、PDF 规则书引用页码徽章点击直跳对应页、云文档一键增量刷新与内嵌外链配图本地固化、左栏 Gm 即时暗骰器、Windows 原生暗色标题栏与右下角系统托盘驻留、四档正文字号、全量 .zip 备份恢复与自定义骰娘属性词。",
@@ -147,7 +148,7 @@ CHANGELOG_HISTORY: list[dict[str, Any]] = [
         "date": "2026-12-15",
         "tag": "品牌重塑与工程模块化",
         "highlights": [
-            "软件正式定名为「Trpg is all your need」，支持左上角一键点击/拖拽自定义图标，自动联动桌面快捷方式与 Windows 任务栏图标。",
+            "软件正式定名为「Trpg is all you need」，支持左上角一键点击/拖拽自定义图标，自动联动桌面快捷方式与 Windows 任务栏图标。",
             "左侧导航栏新增「ⓘ 关于与维护」面板：集成版本更新日志、GitHub 仓库与 Releases 检查更新预留接口、四板块代码架构索引与实时系统日志查看器。",
             "新增分级轮转系统日志（system_logs/trpg_studio.log & error.log），并将后端彻底按【板块一 / 板块二 / 板块三 / 板块四 / 关于维护】拆分为独立模块文件。",
         ],
@@ -291,7 +292,7 @@ def check_github_release_update() -> dict[str, Any]:
     try:
         req = urllib.request.Request(
             api_url,
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "TrpgIsAllYourNeed-Updater/0.4"},
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "TrpgIsAllYouNeed-Updater/0.4"},
         )
         with urllib.request.urlopen(req, timeout=6) as resp:
             rel = json.loads(resp.read().decode("utf-8"))

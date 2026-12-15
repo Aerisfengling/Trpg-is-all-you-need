@@ -68,9 +68,16 @@ def is_studio_window_title(title: str) -> bool:
         return False
     if "/" in low:
         return False
-    if low in ("trpg is all your need", "trpg is all you need"):
+    if low in ("trpg is all you need", "trpg is all your need"):
         return True
-    if low.startswith(("trpg is all your need ", "trpg is all your need—", "trpg is all your need -")):
+    if low.startswith((
+        "trpg is all you need ",
+        "trpg is all you need—",
+        "trpg is all you need -",
+        "trpg is all your need ",
+        "trpg is all your need—",
+        "trpg is all your need -",
+    )):
         return True
     if "艾尔伊斯 · 跑团创作工作台" in t or "艾尔伊斯 · KP全能跑团工作台" in t:
         return True
@@ -368,7 +375,7 @@ def show_tray_balloon(title: str, message: str) -> bool:
         nid.hWnd = wintypes.HWND(_TRAY_HWND)
         nid.uID = 1001
         nid.uFlags = 0x0010  # NIF_INFO
-        nid.szInfoTitle = (title or "Trpg is all your need")[:60]
+        nid.szInfoTitle = (title or "Trpg is all you need")[:60]
         nid.szInfo = (message or "")[:240]
         nid.dwInfoFlags = 0x0001 | 0x0020  # NIIF_INFO | NIIF_NOSOUND (quiet!)
         return bool(shell32.Shell_NotifyIconW(0x0001, ctypes.byref(nid)))  # NIM_MODIFY
@@ -420,7 +427,7 @@ def _run_win32_tray_loop() -> None:
                 return 0
             if ev == WM_RBUTTONUP:
                 hmenu = user32.CreatePopupMenu()
-                user32.AppendMenuW(hmenu, 0x0000, 2001, "打开 Trpg is all your need 主窗口")
+                user32.AppendMenuW(hmenu, 0x0000, 2001, "打开 Trpg is all you need 主窗口")
                 user32.AppendMenuW(hmenu, 0x0800, 0, None)
                 user32.AppendMenuW(hmenu, 0x0000, 2002, "彻底退出软件窗口")
                 pt = POINT()
@@ -443,7 +450,7 @@ def _run_win32_tray_loop() -> None:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     hinst = kernel32.GetModuleHandleW(None)
-    cls_name = "TrpgIsAllYourNeedTrayHost"
+    cls_name = "TrpgIsAllYouNeedTrayHost"
     wc = WNDCLASSW()
     wc.lpfnWndProc = _tray_wnd_proc
     wc.hInstance = hinst
@@ -467,7 +474,7 @@ def _run_win32_tray_loop() -> None:
     nid.uFlags = 0x0001 | 0x0002 | 0x0004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
     nid.uCallbackMessage = WM_TRAY
     nid.hIcon = hicon
-    nid.szTip = "Trpg is all your need · 跑团工作台（点击打开窗口）"
+    nid.szTip = "Trpg is all you need · 跑团工作台（点击打开窗口）"
     global _TRAY_ICON_ACTIVE
     shell32.Shell_NotifyIconW(0x0000, ctypes.byref(nid))  # NIM_ADD
     _TRAY_ICON_ACTIVE = True
@@ -479,7 +486,7 @@ def _run_win32_tray_loop() -> None:
 
 
 def _run_win32_mouse_close_guard_loop() -> None:
-    """Dedicated Win32 message loop that intercepts ONLY clicks on `HTCLOSE` (20) of `Trpg is all your need`."""
+    """Dedicated Win32 message loop that intercepts ONLY clicks on `HTCLOSE` (20) of `Trpg is all you need`."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -558,7 +565,7 @@ def _run_win32_mouse_close_guard_loop() -> None:
                                     if _MINIMIZE_TO_TRAY_ENABLED:
                                         _HIDDEN_STUDIO_HWNDS.add(root_int)
                                         user32.ShowWindowAsync(h_root, SW_HIDE)
-                                        show_tray_balloon("Trpg is all your need", "窗口已收起至右下角系统托盘，点击托盘图标即可恢复。")
+                                        show_tray_balloon("Trpg is all you need", "窗口已收起至右下角系统托盘，点击托盘图标即可恢复。")
                                     else:
                                         user32.ShowWindowAsync(h_root, SW_MINIMIZE)
                                     return 1

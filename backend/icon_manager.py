@@ -31,7 +31,7 @@ VENV_PYTHONW = WORKSPACE_ROOT / "qq-trpg-mcp" / ".venv" / "Scripts" / "pythonw.e
 VENV_PYTHON = WORKSPACE_ROOT / "qq-trpg-mcp" / ".venv" / "Scripts" / "python.exe"
 BOOTSTRAP_SCRIPT = WORKSPACE_ROOT / "run_trpg_studio.py"
 
-SHORTCUT_NAME = "Trpg is all your need.lnk"
+SHORTCUT_NAME = "Trpg is all you need.lnk"
 LEGACY_SHORTCUT_NAMES = ("艾尔伊斯·跑团工作台.lnk",)
 # Include 20x20 & 40x40 for 125% DPI Windows scaling, 24x24 & 48x48 for 150% DPI, 16x16 & 32x32 for 100% DPI
 ICO_SIZES = [(16, 16), (20, 20), (24, 24), (32, 32), (40, 40), (48, 48), (64, 64), (128, 128), (256, 256)]
@@ -191,7 +191,7 @@ def get_icon_meta() -> dict[str, Any]:
 
 def _resolve_shortcut_launcher() -> tuple[Path, str, Path]:
     """Return `(target_exe, arguments_str, working_dir)` working on both dev workspace and zero-Python portable PC."""
-    native_exe = STUDIO_ROOT / "Trpg is all your need.exe"
+    native_exe = STUDIO_ROOT / "Trpg is all you need.exe"
     if native_exe.is_file():
         return native_exe.resolve(), "", STUDIO_ROOT.resolve()
     portable_pyw = STUDIO_ROOT / "runtime" / "pythonw.exe"
@@ -235,7 +235,9 @@ def sync_windows_shortcuts(ico_path: Path) -> list[str]:
     icon_q = _ps_q(f"{ico_abs},0")
     sname_q = _ps_q(SHORTCUT_NAME)
 
+    ws_root_q = _ps_q(str(WORKSPACE_ROOT.resolve()))
     extra_ws_target = "" if is_portable else f"$targets += {ws_lnk_q}"
+    extra_ws_dir = "" if is_portable else f", {ws_root_q}"
 
     # Resolve real Desktop & Start Menu paths via PowerShell Environment::GetFolderPath (handles OneDrive & apostrophe usernames!)
     ps_script = f"""
@@ -243,13 +245,15 @@ $ErrorActionPreference = 'SilentlyContinue'
 $wsh = New-Object -ComObject WScript.Shell
 $desktop = [Environment]::GetFolderPath('Desktop')
 $programs = [Environment]::GetFolderPath('Programs')
-$dirs = @({studio_q})
+$dirs = @({studio_q}{extra_ws_dir})
 if ($desktop) {{ $dirs += $desktop }}
 if ($programs) {{ $dirs += $programs }}
 
 foreach ($d in $dirs) {{
-    $oldLnk = Join-Path $d '艾尔伊斯·跑团工作台.lnk'
-    if (Test-Path $oldLnk) {{ Remove-Item $oldLnk -Force }}
+    foreach ($legacyName in @('艾尔伊斯·跑团工作台.lnk', 'Trpg is all your need.lnk')) {{
+        $oldLnk = Join-Path $d $legacyName
+        if (Test-Path $oldLnk) {{ Remove-Item $oldLnk -Force }}
+    }}
 }}
 
 $targets = @()
@@ -264,7 +268,7 @@ foreach ($lnkPath in $targets) {{
     $sc.Arguments = {args_q}
     $sc.WorkingDirectory = {wdir_q}
     $sc.IconLocation = {icon_q}
-    $sc.Description = 'Trpg is all your need · 跑团创作工作台'
+    $sc.Description = 'Trpg is all you need · 跑团创作工作台'
     $sc.WindowStyle = 1
     $sc.Save()
     Write-Output $lnkPath
@@ -389,11 +393,17 @@ def sync_running_window_icon(ico_path: Path | None = None) -> int:
 
 
 def _try_rebuild_native_launcher_exe(ico_path: Path) -> bool:
-    """Re-embed updated custom `.ico` into `Trpg is all your need.exe` via built-in `.NET csc.exe` when available."""
+    """Re-embed updated custom `.ico` into `Trpg is all you need.exe` via built-in `.NET csc.exe` when available."""
     if os.name != "nt":
         return False
     cs_file = CONFIG_DIR / "launcher_win32.cs"
-    out_exe = STUDIO_ROOT / "Trpg is all your need.exe"
+    out_exe = STUDIO_ROOT / "Trpg is all you need.exe"
+    legacy_exe = STUDIO_ROOT / "Trpg is all your need.exe"
+    if legacy_exe.is_file():
+        try:
+            legacy_exe.unlink()
+        except OSError:
+            pass
     if not cs_file.is_file() or not ico_path.is_file():
         return False
     for csc in (

@@ -194,7 +194,7 @@ _DOMESTIC_OR_LOCAL_HOSTS = (
     "minimaxi.com",
 )
 
-SYSTEM_PROMPT_TEMPLATE = """你是内置在《Trpg is all your need》跑团创作工作台第四板块中的【跑团智囊与世界书创作副手】（当前驱动引擎：{engine_label}）。
+SYSTEM_PROMPT_TEMPLATE = """你是内置在《Trpg is all you need》跑团创作工作台第四板块中的【跑团智囊与世界书创作副手】（当前驱动引擎：{engine_label}）。
 当前用户是跑团主持人（Gm），正在使用本工作台提取 QQ 群聊与私聊记录、导入云端设定文档、管理多级世界书设定集与撰写模组战报。
 
 你的核心职责与注意事项：
@@ -803,7 +803,7 @@ class EmbeddedAntigravityBridge:
         chat_url = base_url.rstrip("/")
         if not chat_url.endswith("/chat/completions"):
             chat_url += "/chat/completions"
-        headers = {"Content-Type": "application/json", "User-Agent": "TrpgIsAllYourNeed/0.8"}
+        headers = {"Content-Type": "application/json", "User-Agent": "TrpgIsAllYouNeed/0.8"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         payload = {
@@ -940,7 +940,7 @@ class EmbeddedAntigravityBridge:
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
-                "User-Agent": "TrpgIsAllYourNeed/0.8",
+                "User-Agent": "TrpgIsAllYouNeed/0.8",
             }
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -1257,7 +1257,7 @@ class EmbeddedAntigravityBridge:
             combined_text = f"{sys_head}\n\n{hist_block}" + "\n".join(inline_parts) + img_section + f"\n{user_message}"
 
         create_req: dict[str, Any] = {
-            "title": "Trpg is all your need 内置讨论",
+            "title": "Trpg is all you need 内置讨论",
             "model": tier,
             "tags": ["trpg-studio-embedded"],
             "prompt": [{"text": combined_text}],
@@ -1275,7 +1275,7 @@ class EmbeddedAntigravityBridge:
             asyncio.to_thread(
                 self._ls_post,
                 "UpdateConversation",
-                {"conversationId": conv_id, "annotations": {"archived": True, "title": "🎲 Trpg is all your need 内置讨论"}},
+                {"conversationId": conv_id, "annotations": {"archived": True, "title": "🎲 Trpg is all you need 内置讨论"}},
                 10.0,
             )
         )

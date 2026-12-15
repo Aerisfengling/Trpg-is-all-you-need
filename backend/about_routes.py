@@ -336,7 +336,7 @@ async def api_app_backup_export(request: Request) -> Response:
         tmp_zip.unlink(missing_ok=True)
         raise
     ts = datetime.now().strftime("%Y%m%d_%H%M")
-    fname = f"Trpg_is_all_your_need_全量备份_{ts}.zip"
+    fname = f"Trpg_is_all_you_need_全量备份_{ts}.zip"
     quoted = urllib.parse.quote(fname)
     log.info("已生成全量工作台备份包(磁盘流式): %s (%.1f KB)", fname, zip_size / 1024)
     return FileResponse(

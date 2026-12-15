@@ -1,4 +1,4 @@
-"""Unified Rotating File & In-Memory Ring-Buffer Logger for `Trpg is all your need`.
+"""Unified Rotating File & In-Memory Ring-Buffer Logger for `Trpg is all you need`.
 
 Log Tags by Functional Block (for easy maintenance & filtering):
   - `studio.core`    -> [CORE]    App lifecycle, HTTP request middleware, uncaught errors

@@ -765,7 +765,7 @@ async def api_agy_export_web_prompt(request: Request) -> JSONResponse:
 
     parts = [
         "你是经验丰富的桌面角色扮演游戏（TRPG）主持（Gm）副手与世界观编辑。",
-        "请严格依据下方由《Trpg is all your need》工作台整理挂载的跑团参考资料回答最底部的问题（切勿编造未出现的事实）：",
+        "请严格依据下方由《Trpg is all you need》工作台整理挂载的跑团参考资料回答最底部的问题（切勿编造未出现的事实）：",
         "",
     ]
     if context_blocks:

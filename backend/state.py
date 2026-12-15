@@ -1,4 +1,4 @@
-"""Shared Application State, Workspace Paths, and Thread-Affine QQNT Engine for `Trpg is all your need`."""
+"""Shared Application State, Workspace Paths, and Thread-Affine QQNT Engine for `Trpg is all you need`."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ for _rb_rel, _rb_ic in BUILTIN_RULEBOOK_SUBFOLDERS:
     _rb_dir.mkdir(parents=True, exist_ok=True)
     _keep = _rb_dir / ".keep"
     if not _keep.is_file():
-        _keep.write_text("Permanent built-in rulebook folder for Trpg is all your need.\n", encoding="utf-8")
+        _keep.write_text("Permanent built-in rulebook folder for Trpg is all you need.\n", encoding="utf-8")
 (STUDIO_ROOT / "图标库").mkdir(parents=True, exist_ok=True)
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
