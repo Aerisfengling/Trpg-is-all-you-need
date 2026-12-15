@@ -1,0 +1,8 @@
+starlette>=0.40.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+Pillow>=10.3.0
+websockets>=12.0
+pycryptodome>=3.20.0
+apsw>=3.45.0
+pypdf>=4.2.0

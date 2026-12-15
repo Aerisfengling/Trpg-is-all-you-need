@@ -1,0 +1,65 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+runtime/
+.pytest_cache/
+
+# Local Windows shortcut (embeds local machine absolute paths)
+*.lnk
+
+# Private runtime configuration, DPAPI-encrypted API keys & browser profile
+config/ai_settings.json
+config/agy_settings.json
+config/ls_session_dpapi.json
+config/qq_chat_prefs.json
+config/group_profiles.json
+config/uploads_index.json
+config/studio_settings.json
+config/github_config.json
+config/writing_meta.json
+config/icon_meta.json
+config/app_icon.png
+config/app_icon.ico
+config/icons/
+config/app_window_profile/
+qq_mcp/server/keys_*.json
+qq_mcp/server/all_keys.json
+
+# Runtime system logs
+system_logs/
+logs/
+*.log
+
+# User personal workspace data (worldbooks, TRPG logs, assets, uploads, history)
+workspace/*
+!workspace/rulebooks/
+workspace/rulebooks/*
+!workspace/rulebooks/DND5/
+!workspace/rulebooks/COC7th/
+!workspace/rulebooks/无限/
+!workspace/rulebooks/FU/
+!workspace/rulebooks/匕首之心/
+!workspace/rulebooks/写作学习资源/
+workspace/rulebooks/DND5/*
+!workspace/rulebooks/DND5/.keep
+workspace/rulebooks/COC7th/*
+!workspace/rulebooks/COC7th/.keep
+workspace/rulebooks/无限/*
+!workspace/rulebooks/无限/.keep
+workspace/rulebooks/FU/*
+!workspace/rulebooks/FU/.keep
+workspace/rulebooks/匕首之心/*
+!workspace/rulebooks/匕首之心/.keep
+workspace/rulebooks/写作学习资源/*
+!workspace/rulebooks/写作学习资源/.keep
+
+# User personal uploaded icons (keep only the 16 built-in preset icons!)
+图标库/*
+!图标库/预设_*.png
+
+# Build outputs
+dist_portable/
+dist_github*/
