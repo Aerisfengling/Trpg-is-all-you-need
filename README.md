@@ -38,8 +38,8 @@
 
 ### 方式二：开发者从源码运行（Windows 10 / 11 + Python 3.11+）
 ```powershell
-git clone https://github.com/<your-username>/trpg-is-all-your-need.git
-cd trpg-is-all-your-need
+git clone https://github.com/Aerisfengling/Trpg-is-all-your-need.git
+cd Trpg-is-all-your-need
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 .\.venv\Scripts\python launch_studio.py
@@ -65,5 +65,16 @@ python build_portable_release.py --zip --source-repo
 
 ---
 
+## 🙏 致谢与第三方开源声明
+
+- **核心上游基础架构致谢**：本项目 `qq_mcp/server/` 模块中的 Windows QQNT (`9.9.x`) 零注入只读 SQLCipher 虚拟文件系统（`QQNTReadonlyVFS`）与本地内存密钥只读提取基础架构源自 **[Neko-Yukari/qq-readonly-mcp](https://github.com/Neko-Yukari/qq-readonly-mcp)**（`MIT License`）。在此基础上，本项目扩展了本地图片/表情包 `O(1)` 落盘路径解析与原图自动升级、海豹骰 `.log` 切片、防误删动作台词的场外过滤、实时群名片血条追踪，以及三库独立增量 WAL 热缓存引擎。
+- **开源运行库与跑团生态致谢**：感谢 `CPython`、`APSW` & `SQLite`、`PyCryptodome`、`Starlette`、`Uvicorn`、`Pillow`、`pypdf`、`python-multipart`、`websockets` 等开源基础设施，以及 **[海豹骰 (SealDice)](https://github.com/sealdice/sealdice-core)** 等中文跑团社区沉淀的通用 `.log` / `.st` 文本规范。
+- 完整的第三方组件版权与许可证全文请参阅 **[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)** 与 [`qq_mcp/LICENSE`](./qq_mcp/LICENSE)。
+
+---
+
 ## 📄 开源协议
-本项目基于 [MIT License](./LICENSE) 开源。
+
+Copyright (C) 2026 **风铃（亦称：洛璃 / 碳酸舍曲林）** & **亲爱的哈基米**
+
+本项目基于 **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)** 开源发布。任何基于本项目源码修改并重新分发的衍生软件，均须同样以 `GPL-3.0` 协议完整开放源代码并保留原作者署名与上游第三方开源声明（[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)）。

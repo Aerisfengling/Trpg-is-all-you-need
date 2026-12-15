@@ -213,7 +213,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
     shutil.copytree(STUDIO_ROOT / "static", pkg_dir / "static")
-    for root_fn in ("launch_studio.py", "启动跑团工作台.bat", "README.md", "LICENSE", "requirements.txt", "CHANGELOG.md", "ARCHITECTURE.md", ".gitignore"):
+    for root_fn in ("launch_studio.py", "启动跑团工作台.bat", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "CHANGELOG.md", "ARCHITECTURE.md", ".gitignore"):
         src_f = STUDIO_ROOT / root_fn
         if src_f.is_file():
             shutil.copy2(src_f, pkg_dir / root_fn)
@@ -224,6 +224,8 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
         pkg_dir / "qq_mcp" / "server",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "keys_*.json", "*.db", "*.log"),
     )
+    if (STUDIO_ROOT / "qq_mcp" / "LICENSE").is_file():
+        shutil.copy2(STUDIO_ROOT / "qq_mcp" / "LICENSE", pkg_dir / "qq_mcp" / "LICENSE")
 
     # 3. Prepare clean `config/` + neutral default emblem icon (unless `--keep-custom-icon` is explicitly passed)
     (pkg_dir / "config").mkdir(parents=True, exist_ok=True)
@@ -311,6 +313,7 @@ def build_clean_github_source_repo(out_repo_dir: Path) -> dict[str, object]:
         "build_portable_release.py",
         "README.md",
         "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
         "requirements.txt",
         "CHANGELOG.md",
         "ARCHITECTURE.md",
@@ -322,6 +325,8 @@ def build_clean_github_source_repo(out_repo_dir: Path) -> dict[str, object]:
 
     (out_repo_dir / "qq_mcp").mkdir(parents=True, exist_ok=True)
     (out_repo_dir / "qq_mcp" / "__init__.py").write_text("", encoding="utf-8")
+    if (STUDIO_ROOT / "qq_mcp" / "LICENSE").is_file():
+        shutil.copy2(STUDIO_ROOT / "qq_mcp" / "LICENSE", out_repo_dir / "qq_mcp" / "LICENSE")
     shutil.copytree(
         mcp_server_dir,
         out_repo_dir / "qq_mcp" / "server",
