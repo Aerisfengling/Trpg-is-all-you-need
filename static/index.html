@@ -1,0 +1,1272 @@
+<!DOCTYPE html>
+<!--
+===============================================================================
+  Trpg is all your need — 单窗口前端主视图 (static/index.html)
+  维护切分导航（严格对应后端五大模块）：
+    - [NAV RAIL]  左侧垂直导航栏（含左上角自定义软件图标入口）
+    - [SECTION 1] 板块一 (#block1)     -> 对应 backend/block1_qq_routes.py (QQ 群聊只读提取)
+    - [SECTION 2] 板块二 (#block2)     -> 对应 backend/block2_render_routes.py (角色染色与双版/动图导出)
+    - [SECTION 3] 板块三 (#block3)     -> 对应 backend/block3_writing_routes.py (多模块写作与多级世界书)
+    - [SECTION 5] 关于栏 (#blockAbout) -> 对应 backend/about_routes.py (GitHub预留接口/版本更新日志/系统日志)
+    - [SECTION 4] 板块四 (#rightStage) -> 对应 backend/block4_ai_routes.py (常驻右侧挂载Log栏与双引擎AI)
+===============================================================================
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trpg is all your need</title>
+  <link id="appFaviconIco" rel="icon" type="image/x-icon" href="/api/app/icon.ico" />
+  <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/api/app/icon.png" />
+  <link rel="apple-touch-icon" href="/api/app/icon.png" />
+  <link id="appWebManifest" rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-root">
+
+    <!-- 1. NTQQ Style Left Vertical Navigation Rail -->
+    <nav class="nav-rail">
+      <div class="rail-top">
+        <input type="file" id="appIconFileInput" accept="image/*,.ico" style="display:none;" onchange="handleAppIconUpload(this.files)" />
+        <input type="file" id="unifiedIconFileInput" accept="image/*,.ico" style="display:none;" onchange="onUnifiedIconFileChosen(this.files)" />
+        <div class="app-logo" id="appLogoBox" data-ctx-kind="app-logo" onclick="triggerIconUploadForTarget({type:'app', id:'app', label:'软件主图标（同步快捷方式与任务栏）'})" title="左键上传新图标（支持截取）· 右键可从「图标库」直接选用">
+          <img id="navAppIconImg" src="/api/app/icon.png" alt="软件图标" width="44" height="44" style="width:100%;height:100%;max-width:44px;max-height:44px;object-fit:cover;border-radius:12px;display:block;" />
+          <span class="app-logo-edit-badge">换图</span>
+        </div>
+
+        <button class="rail-btn active" data-block="block1" onclick="switchBlock('block1')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+          </svg>
+          <span>会话</span>
+        </button>
+
+        <button class="rail-btn" data-block="block2" onclick="switchBlock('block2')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>
+            <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>
+          </svg>
+          <span>染色</span>
+        </button>
+
+        <button class="rail-btn" data-block="block3" onclick="switchBlock('block3')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+          </svg>
+          <span>写作</span>
+        </button>
+
+        <button class="rail-btn" data-block="blockAbout" onclick="switchBlock('blockAbout')" title="关于 Trpg is all your need · 版本日志 · GitHub 接口与运行日志">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <span>关于</span>
+        </button>
+      </div>
+
+      <div class="rail-bottom">
+        <button class="rail-btn" id="railSearchBtn" onclick="openGlobalSearchModal()" title="全局全文与标题秒搜 (Ctrl + K)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <span>搜索</span>
+        </button>
+
+        <button class="rail-btn" id="railDiceBtn" onclick="toggleGmDicePopover(event)" title="Gm 桌面即时暗骰器（支持 d4~d100 / 匕首之心双d12 / 自定义表达式）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="3" ry="3"/>
+            <circle cx="8.5" cy="8.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor"/>
+            <circle cx="12" cy="12" r="1.2" fill="currentColor"/>
+            <circle cx="8.5" cy="15.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor"/>
+          </svg>
+          <span>暗骰</span>
+        </button>
+
+        <button class="rail-btn" id="railSettingsBtn" onclick="openStudioSettingsModal()" title="全局软件设置（自动保存 / 主题与字号 / 系统托盘 / 全量备份）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          <span>设置</span>
+        </button>
+
+        <button class="rail-btn" onclick="openExternalPath('logs')" title="在 Windows 资源管理器中打开导出目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>目录</span>
+        </button>
+
+        <button class="rail-btn" onclick="toggleRightPane()" title="展开或收起右侧反重力 AI 讨论栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>
+          </svg>
+          <span>AI栏</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- 2. Main Workspace Stage (Blocks 1, 2, 3) -->
+    <main class="main-stage">
+
+      <!-- ==================== [SECTION 1 · 板块一] QQ 群聊只读提取与基础导出 (对应 backend/block1_qq_routes.py) ==================== -->
+      <section id="block1" class="block-view active">
+        <aside class="sub-sidebar">
+          <div class="sub-header">
+            <div class="sub-title-row">
+              <span class="sub-title">QQ 会话</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" class="btn-ghost" style="height:24px;padding:0 6px;font-size:11.5px;" onclick="loadQQGroups(undefined, true)" title="刷新会话列表并重置头像/图片缓存">🔄 刷新</button>
+                <button type="button" class="btn-action" id="b1AutoSyncBtn" style="height:24px;padding:0 8px;font-size:11.5px;" onclick="openAutoSyncModal()" title="管理群聊与个人会话的定时自动同步（上限 48 小时）">⏱ 定时同步</button>
+                <span id="qqStatusPill" style="font-size:11.5px;color:var(--green);font-weight:600;cursor:pointer;" onclick="openEnvDoctorModal()" title="点击查看 QQNT 数据库连接状态或手动指定路径">连接中...</span>
+              </div>
+            </div>
+            <div class="segmented" style="width:100%;display:grid;grid-template-columns:1fr 1fr 1fr;margin-bottom:8px;">
+              <button type="button" class="seg-btn active" data-qtype="all" onclick="setB1ChatTypeFilter('all')">全部</button>
+              <button type="button" class="seg-btn" data-qtype="group" onclick="setB1ChatTypeFilter('group')">群聊</button>
+              <button type="button" class="seg-btn" data-qtype="private" onclick="setB1ChatTypeFilter('private')">个人</button>
+            </div>
+            <input type="text" id="groupSearchInput" class="search-pill" placeholder="搜索群聊、个人好友或 QQ 号（右键可置顶/定时同步）..." oninput="onGroupSearchInput()" />
+          </div>
+
+          <div class="group-scroll" id="qqGroupList">
+            <div style="padding:20px;color:var(--text-muted);text-align:center;">正在加载群列表...</div>
+          </div>
+
+          <div class="filter-footer">
+            <div class="time-pills" id="periodChips">
+              <button class="t-pill active" onclick="selectPeriod(this, '')">最近消息</button>
+              <button class="t-pill" onclick="selectPeriod(this, 'today')">今日</button>
+              <button class="t-pill" onclick="selectPeriod(this, '3d')">近3天</button>
+              <button class="t-pill" onclick="selectPeriod(this, '7d')">近7天</button>
+              <button class="t-pill" onclick="selectPeriod(this, '30d')">近30天</button>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+              <input type="text" id="b1StartTime" class="input-clean" style="height:30px;font-size:12px;" placeholder="起始 YYYY-MM-DD" />
+              <input type="text" id="b1EndTime" class="input-clean" style="height:30px;font-size:12px;" placeholder="截止 YYYY-MM-DD" />
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--text-secondary);">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="b1AutoSlice" /> 截取 <code>.log on~end</code>
+              </label>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <span>条数</span>
+                <input type="number" id="b1Limit" class="input-clean" value="800" min="50" max="5000" style="width:72px;height:28px;padding:0 7px;" />
+              </div>
+            </div>
+
+            <!-- Pain point #05: Cross-tab Selected Sessions Capsule Bar -->
+            <div id="b1SelectedCapsulesBar" class="selected-capsules-bar" style="display:none;"></div>
+
+            <button class="btn-cta" id="b1FetchBtn" onclick="fetchQQLog()">
+              提取选中会话记录
+            </button>
+          </div>
+        </aside>
+
+        <div class="stage-main">
+          <header class="stage-header">
+            <div class="stage-title-group">
+              <div class="stage-title" id="b1HeaderTitle">尚未提取群聊</div>
+              <div class="stage-subtitle" id="b1HeaderSub">从左侧勾选一个或多个跑团群，点击「提取群聊记录」</div>
+            </div>
+
+            <div class="segmented">
+              <button class="seg-btn active" id="b1SegChat" onclick="switchB1Tab('chat')">对话流</button>
+              <button class="seg-btn" id="b1SegStates" onclick="switchB1Tab('states')">角色血条</button>
+              <button class="seg-btn" id="b1SegImages" onclick="switchB1Tab('images')">图片 (<span id="b1ImgCount">0</span>)</button>
+              <button class="seg-btn" id="b1SegRaw" onclick="switchB1Tab('raw')">纯文本</button>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button class="btn-ghost" id="b1CopyExportBtn" style="display:none;color:var(--qq-blue);font-weight:600;" onclick="copyLastExportFileToClipboard()" title="将刚导出的文件放入系统剪贴板，切到 QQ 群直接 Ctrl+V 发送">📋 复制发群</button>
+              <button class="btn-ghost" onclick="exportBaseLog('txt')">导出 TXT</button>
+              <button class="btn-ghost" onclick="exportBaseLog('json')">导出 JSON</button>
+              <button class="btn-action accent" onclick="switchBlock('block2')">去染色导出 →</button>
+            </div>
+          </header>
+
+          <!-- Pain point #17: Sticky Session Progress Bookmark Banner -->
+          <div id="b1BookmarkBanner" class="bookmark-jump-banner" style="display:none;"></div>
+
+          <!-- Subview 1: NTQQ Light Chat Stream -->
+          <div class="ntqq-chat-canvas" id="b1PaneChat">
+            <div class="empty-placeholder">
+              <h3>洁净只读 · 实时群聊与图片提取</h3>
+              <p>从左侧勾选一个或多个跑团 QQ 群，点击左下角蓝色按钮即可零注入拉取群内聊天、合并转发内置对话、角色血条名片变动与高清原图。</p>
+            </div>
+          </div>
+
+          <!-- Subview 2: Character Real-time Status Cards -->
+          <div class="white-scroll-pane" id="b1PaneStates" style="display:none;">
+            <div id="b1StatesContent"></div>
+          </div>
+
+          <!-- Subview 3: Deduplicated Image Gallery (Pain point #13: Batch Select & Worldbook Asset Save) -->
+          <div class="white-scroll-pane" id="b1PaneImages" style="display:none;">
+            <div class="gallery-batch-bar" id="b1GalleryBatchBar" style="display:none;">
+              <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);">
+                <span>已选 <b id="b1GalSelCount">0</b> 张群图（右键单张图片也可直插当前文档）</span>
+                <button type="button" class="btn-ghost" style="height:26px;font-size:12px;" onclick="selectAllGalleryImages(true)">全选</button>
+                <button type="button" class="btn-ghost" style="height:26px;font-size:12px;" onclick="selectAllGalleryImages(false)">清空</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn-action" style="height:28px;font-size:12px;" onclick="batchGalleryAction('to_assets')">📁 存入世界书素材库</button>
+                <button type="button" class="btn-action accent" style="height:28px;font-size:12px;" onclick="batchGalleryAction('batch_export')">📦 批量导出图包</button>
+              </div>
+            </div>
+            <div class="gallery-grid" id="b1ImageGallery"></div>
+          </div>
+
+          <!-- Subview 4: Raw Text -->
+          <div class="white-scroll-pane" id="b1PaneRaw" style="display:none;">
+            <pre id="b1RawTranscriptBox" style="background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:18px;font-size:13px;white-space:pre-wrap;word-break:break-word;line-height:1.75;color:var(--text-primary);">尚未提取群聊记录。</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== [SECTION 2 · 板块二] 角色染色预览与多格式双版导出 (对应 backend/block2_render_routes.py) ==================== -->
+      <section id="block2" class="block-view">
+        <aside class="b2-sidebar">
+          <div class="setting-card">
+            <div class="card-label"><span>过滤与免删白名单</span></div>
+            <div class="segmented" style="width:100%;display:grid;grid-template-columns:1fr 1fr 1fr;margin-bottom:10px;">
+              <button class="seg-btn active" data-fmode="ic_only" onclick="setB2FilterMode('ic_only')">纯净剧情</button>
+              <button class="seg-btn" data-fmode="all" onclick="setB2FilterMode('all')">含场外</button>
+              <button class="seg-btn" data-fmode="media_only" onclick="setB2FilterMode('media_only')">仅看图</button>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:5px;">以下发言人的括号内容永不过滤：</div>
+            <input type="text" id="b2ExemptInput" class="input-clean" style="width:100%;" value="self, Aeris, 云岚, 怜醒" onchange="saveProfileAndRefresh()" />
+          </div>
+
+          <div class="setting-card">
+            <div class="card-label"><span>排版细节</span></div>
+            <select id="b2SpeakerStyle" class="input-clean" style="width:100%;margin-bottom:10px;" onchange="saveProfileAndRefresh()">
+              <option value="clean_name">显示干净角色名（隐藏血条后缀）</option>
+              <option value="full_card">显示完整实时群名片（带 HP/MP）</option>
+            </select>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2InjectStatus" checked onchange="saveProfileAndRefresh()" /> 插入血条变动提示条
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2HideRawCmds" onchange="saveProfileAndRefresh()" /> 隐藏 <code>.r/.st</code> 原始指令行（仅留结算）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2HideTimestamps" onchange="saveProfileAndRefresh()" /> 取消显示消息时间（纯净小说/剧本排版）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2DiceBadges" checked onchange="saveProfileAndRefresh()" /> 检定大成功/大失败高亮徽章
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2NormPunct" onchange="saveProfileAndRefresh()" /> 一键规范化中文引号（「」）与省略号
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2IncludeWhispers" checked onchange="saveProfileAndRefresh()" /> 包含个人「✉️ 私聊暗线」段落
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2ArchiveImgs" checked /> 导出时离线固化图片至本地
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;" title="导出 .html / .doc / .pdf 时自动将数 MB 的超清截图瘦身至高清阅读分辨率，同时 100% 保留 GIF 动图原画不失帧，大幅省内存防卡顿">
+              <input type="checkbox" id="b2CompressImgs" checked /> 大图智能瘦身（保留 GIF 动图原画）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
+              <input type="checkbox" id="b2DarkTheme" onchange="saveProfileAndRefresh()" /> 使用深色背景预览/导出 HTML
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="b2ExpandForwards" onchange="refreshB2Preview()" /> 默认展开所有合并转发内置对话
+            </label>
+          </div>
+
+          <div class="setting-card">
+            <div class="card-label"><span>角色专属配色</span><span style="font-size:11.5px;font-weight:400;color:var(--text-muted);">按群自动记忆</span></div>
+            <div class="color-list" id="b2ColorPickers">
+              <div style="font-size:12.5px;color:var(--text-muted);">提取群聊后自动生成角色色板</div>
+            </div>
+          </div>
+
+          <div class="setting-card">
+            <div class="card-label">
+              <span>导出正式跑团 Log</span>
+              <span style="font-size:11px;font-weight:500;color:var(--text-muted);">① 选格式 → ② 点导出</span>
+            </div>
+
+            <div class="export-fmt-grid" id="b2ExportFmtGrid" role="radiogroup" aria-label="选择导出格式">
+              <button type="button" class="export-fmt-option active" data-ekind="dual_md" onclick="selectB2ExportFormat('dual_md')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">双版本 .md</span>
+                  <span class="ef-sub">世界书 / AI 推荐</span>
+                </span>
+              </button>
+              <button type="button" class="export-fmt-option" data-ekind="rich_html" onclick="selectB2ExportFormat('rich_html')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">动图网页 .html</span>
+                  <span class="ef-sub">离线看 GIF 动图</span>
+                </span>
+              </button>
+              <button type="button" class="export-fmt-option" data-ekind="print_pdf" onclick="selectB2ExportFormat('print_pdf')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">印刷级 .pdf</span>
+                  <span class="ef-sub">手机 QQ 直读</span>
+                </span>
+              </button>
+              <button type="button" class="export-fmt-option" data-ekind="word_doc" onclick="selectB2ExportFormat('word_doc')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">Word 文档 .doc</span>
+                  <span class="ef-sub">Office 编辑打印</span>
+                </span>
+              </button>
+              <button type="button" class="export-fmt-option" data-ekind="replay_xlsx" onclick="selectB2ExportFormat('replay_xlsx')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">视频台本 .xlsx</span>
+                  <span class="ef-sub">B站配音分镜表</span>
+                </span>
+              </button>
+              <button type="button" class="export-fmt-option" data-ekind="sealdice_txt" onclick="selectB2ExportFormat('sealdice_txt')">
+                <span class="ef-radio"></span>
+                <span class="ef-body">
+                  <span class="ef-title">海豹标准 .txt</span>
+                  <span class="ef-sub">兼容外部染色器</span>
+                </span>
+              </button>
+            </div>
+
+            <div class="export-fmt-desc-box" id="b2ExportFmtDesc">
+              同时保存「有括号有图」与「无括号有图」两份 Markdown，可直接收入世界书或挂载右侧 AI 分析。
+            </div>
+
+            <input type="text" id="b2FileStem" class="input-clean" placeholder="自定义文件名前缀（可选，留空自动按群名+时间命名）" style="width:100%;margin:9px 0;" />
+
+            <button type="button" class="btn-cta" id="b2ConfirmExportBtn" style="width:100%;height:38px;font-size:13.5px;font-weight:700;" onclick="confirmB2SelectedExport()">
+              📥 确认导出：双版本 (.md)
+            </button>
+          </div>
+        </aside>
+
+        <div class="stage-main">
+          <header class="stage-header">
+            <div class="stage-title-group">
+              <div class="stage-title">染色排版预览</div>
+              <div class="stage-subtitle" id="b2StatsBadge">提取群聊后可在此实时预览角色配色与场外过滤效果</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button class="btn-action accent" id="b2CopyFileBtn" style="display:none;" onclick="copyLastExportFileToClipboard()" title="将刚导出的文件实体复制到 Windows 剪贴板，切到 QQ 群直接按 Ctrl+V 发送">📋 复制文件发群</button>
+              <button class="btn-ghost" onclick="openExternalPath('logs')">打开导出文件夹</button>
+              <button class="btn-action" id="b2OpenBrowserBtn" style="display:none;" onclick="openLastExportedInBrowser()">浏览器打开看动图</button>
+              <button class="btn-action accent" id="b2OpenInB3Btn" style="display:none;" onclick="openLastExportedInB3()">在写作区查看 →</button>
+            </div>
+          </header>
+          <iframe id="b2PreviewFrame" style="flex:1;width:100%;border:none;background:#ffffff;"></iframe>
+        </div>
+      </section>
+
+      <!-- ==================== [SECTION 3 · 板块三] 多模块写作与多级世界书管理 (对应 backend/block3_writing_routes.py) ==================== -->
+      <section id="block3" class="block-view">
+        <aside class="b3-sidebar" id="b3Sidebar">
+          <div style="padding:12px 10px 6px;display:flex;gap:5px;">
+            <button class="btn-cta" style="flex:1;height:34px;font-size:12.5px;padding:0 8px;" onclick="openCreateDocModal()">+ 新建文档</button>
+            <button class="btn-action" style="height:34px;font-size:12.5px;padding:0 9px;" title="在当前世界书或分类下创建新文件夹（支持多级目录）" onclick="openCreateFolderModal()">+ 文件夹</button>
+            <button class="btn-action" style="height:34px;font-size:12px;padding:0 8px;" title="将群名片实时血条同步生成状态表" onclick="syncPCStatesFromQQ()">血条</button>
+          </div>
+          <div style="padding:0 10px 6px;">
+            <button type="button" class="search-trigger-bar" onclick="openGlobalSearchModal()" title="跨栏目秒搜全部世界书、规则资料、草稿与归档 Log">
+              <span>🔍 搜索全部文档与设定...</span>
+              <kbd>Ctrl+K</kbd>
+            </button>
+          </div>
+
+          <div class="b3-nav-cats" id="b3ModuleTabs"></div>
+          <div class="b3-target-dir-bar" id="b3TargetDirBar">
+            <span class="b3-target-dir-path" id="b3TargetDirLabel">目录: 世界书与设定集</span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button class="f-mini-btn" id="b3ChronicleBtn" style="display:none;color:var(--qq-blue);font-weight:700;" onclick="toggleB3ChronicleView()" title="按战役时间轴浏览归档跑团 Log">🗓️ 时间轴</button>
+              <button class="f-mini-btn" id="b3ResetDirBtn" style="display:none;" onclick="resetB3TargetSubdir()" title="切回当前模块根目录">根目录</button>
+            </div>
+          </div>
+          <div class="b3-file-list" id="b3FileList"></div>
+        </aside>
+
+        <div class="stage-main">
+          <header class="stage-header b3-header">
+            <div class="b3-header-left">
+              <button type="button" class="btn-ghost" id="b3ToggleSidebarBtn" style="width:30px;height:32px;padding:0;justify-content:center;font-size:14px;flex-shrink:0;" onclick="toggleB3Sidebar()" title="折叠或展开左侧目录栏 (Ctrl + \)">«</button>
+              <input type="text" id="b3DocPathInput" class="input-clean b3-path-input" placeholder="分类/文档标题.md" />
+              <span id="b3SaveHint" class="b3-save-hint"></span>
+            </div>
+
+            <div class="b3-header-right">
+              <div class="segmented" id="b3ModeSegmented">
+                <button class="seg-btn active" data-vmode="preview" onclick="setB3ViewMode('preview')">阅读</button>
+                <button class="seg-btn" data-vmode="edit" onclick="setB3ViewMode('edit')">编辑</button>
+                <button class="seg-btn" data-vmode="split" onclick="setB3ViewMode('split')">双栏</button>
+              </div>
+              <button class="btn-action accent" id="b3SaveBtn" onclick="saveCurrentDoc()">保存</button>
+            </div>
+          </header>
+
+          <!-- Clean Secondary Bar: Left = Formatting (in Edit/Split) + Word Count; Right = Doc Tools (TOC / History / PDF / Ref / Delete) -->
+          <div class="writing-toolbar" id="b3FormatBar">
+            <div class="b3-toolbar-left">
+              <div id="b3EditToolsGroup" class="b3-edit-tools">
+                <button class="btn-ghost" onclick="insertMdSyntax('# ', '')">H1</button>
+                <button class="btn-ghost" onclick="insertMdSyntax('## ', '')">H2</button>
+                <button class="btn-ghost" onclick="insertMdSyntax('**', '**')"><b>B</b></button>
+                <button class="btn-ghost" onclick="insertMdSyntax('*', '*')"><i>I</i></button>
+                <button class="btn-ghost" onclick="insertMdSyntax('> ', '')">引用</button>
+                <button class="btn-ghost" onclick="insertMdSyntax('[[', ']]')">双链</button>
+                <button class="btn-ghost" onclick="insertClockTemplate()">命刻</button>
+                <button class="btn-ghost" id="b3WysiwygToggleBtn" onclick="toggleB3WysiwygMode()" title="切换纯文本 Markdown 源码或所见即所得可视化编辑">✨ 所见即所得</button>
+                <span class="b3-toolbar-divider"></span>
+              </div>
+              <span id="b3WordCountBadge" class="word-count-pill" title="当前文档总字数与预计阅读耗时">0 字</span>
+            </div>
+
+            <div class="b3-toolbar-right">
+              <button class="btn-ghost" id="b3TocToggleBtn" onclick="toggleB3TocOutline()" title="展开或收起右侧章节大纲目录">📑 目录</button>
+              <button class="btn-ghost" id="b3HistoryBtn" onclick="openDocHistoryModal()" title="时光机：查看并回溯最近 20 个历史保存快照">🕒 历史</button>
+              <button class="btn-ghost" id="b3ExportPdfBtn" onclick="exportCurrentDocPdf()" title="将当前设定集或团报导出为 A4 印刷级矢量 PDF">🖨️ 导出PDF</button>
+              <button class="btn-ghost" id="b3CopyPdfBtn" style="display:none;color:var(--qq-blue);font-weight:600;" onclick="copyLastExportFileToClipboard()" title="复制刚导出的 PDF 到系统剪贴板直接发群">📋 发群</button>
+              <button class="btn-ghost" onclick="toggleB3RefDrawer()" title="在右侧分屏对照当前提取的 QQ 群聊记录">对照群聊</button>
+              <button class="btn-ghost" onclick="deleteCurrentDoc()" style="color:var(--red);">删除</button>
+            </div>
+          </div>
+
+          <!-- Banner shown ONLY when inspecting a rich .doc / .html file so it never freezes <textarea> -->
+          <div class="writing-toolbar" id="b3RichDocBanner" style="display:none;background:var(--qq-blue-soft);">
+            <span style="font-size:13px;color:#005bb5;font-weight:600;">当前为彩色富文本 Log 预览（本画布已自动激活 GIF 动图播放与内置对话展开）</span>
+            <div style="display:flex;gap:6px;">
+              <button class="btn-action accent" style="height:28px;font-size:12px;" onclick="openDocInSystemBrowser(STATE.currentDocPath)">在系统浏览器全屏看动图</button>
+              <button class="btn-action" style="height:28px;font-size:12px;" onclick="openExternalPath(STATE.currentDocPath)">在文件夹中定位</button>
+            </div>
+          </div>
+
+          <div class="writing-body" style="position:relative;">
+            <textarea id="b3Editor" class="paper-editor" placeholder="在此撰写模组大纲、跑团战报或世界观设定（支持 Ctrl+V 直接粘贴剪贴板截图）..." oninput="onEditorInput()"></textarea>
+            <div id="b3WysiwygEditor" class="paper-editor wysiwyg-surface md-prose" contenteditable="true" style="display:none;overflow-y:auto;" oninput="onWysiwygInput()"></div>
+            <div id="b3Preview" class="paper-preview" onscroll="onB3PreviewScroll()">
+              <div class="paper-preview-inner md-prose" id="b3PreviewInner"></div>
+              <div class="paper-preview-inner backlinks-panel" id="b3BacklinksBox" style="display:none;"></div>
+            </div>
+            <!-- Pain point #16: Floating Chapter TOC Outline Sidebar -->
+            <aside id="b3TocPanel" class="b3-toc-panel" style="display:none;">
+              <div class="b3-toc-head">
+                <span>📑 章节目录</span>
+                <button type="button" class="f-mini-btn" onclick="toggleB3TocOutline()">×</button>
+              </div>
+              <div id="b3TocList" class="b3-toc-list"></div>
+            </aside>
+            <!-- Pain point #20: Campaign Chronicle Timeline View -->
+            <div id="b3ChroniclePane" class="white-scroll-pane" style="display:none;"></div>
+            <iframe id="b3RichDocFrame" style="display:none;flex:1;width:100%;height:100%;border:none;background:#ffffff;"></iframe>
+
+            <div id="b3RefDrawer" class="ref-log-drawer">
+              <div style="height:40px;padding:0 14px;border-bottom:1px solid var(--border);background:var(--bg-sidebar);display:flex;align-items:center;justify-content:space-between;font-size:12.5px;font-weight:700;">
+                <span>当前提取群聊对照</span>
+                <button class="btn-ghost" onclick="toggleB3RefDrawer()">关闭</button>
+              </div>
+              <iframe id="b3RefFrame" style="flex:1;border:none;width:100%;background:#ffffff;"></iframe>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== [SECTION 5 · 关于与维护栏] 版本记录、GitHub 预留接口、四板块架构与系统日志 (对应 backend/about_routes.py) ==================== -->
+      <section id="blockAbout" class="block-view">
+        <div class="stage-main" style="background:var(--bg-sidebar);overflow-y:auto;">
+          <div class="about-container">
+
+            <!-- 1. Brand Hero Card -->
+            <div class="about-hero-card">
+              <div style="display:flex;align-items:center;gap:18px;min-width:0;">
+                <img id="aboutHeroIcon" src="/api/app/icon.png" alt="App Icon" style="width:68px;height:68px;border-radius:16px;object-fit:cover;box-shadow:var(--shadow-md);flex-shrink:0;" />
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <h1 style="font-size:22px;font-weight:800;color:var(--text-primary);margin:0;" id="aboutAppName">Trpg is all your need</h1>
+                    <span class="ver-pill" id="aboutVerBadge">v0.4.0</span>
+                  </div>
+                  <p style="font-size:13.5px;color:var(--text-secondary);margin-top:5px;" id="aboutSubtitle">
+                    Gm 全能跑团提取 · 染色导出 · 多级世界书 · 双引擎 AI 创作工作台
+                  </p>
+                  <div class="about-env-row" id="aboutEnvPills"></div>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
+                <button class="btn-action" onclick="openEnvDoctorModal()">🩺 环境自检</button>
+                <button class="btn-action" onclick="downloadFullBackupZip()">📦 导出全量备份</button>
+                <button class="btn-action" onclick="openIconLibraryModal({type:'app', id:'app', label:'软件主图标（同步快捷方式与任务栏）'})">图标库 / 更换图标</button>
+                <button class="btn-action accent" onclick="checkGithubUpdate()">检查更新</button>
+              </div>
+            </div>
+
+            <!-- 1.5 Project Introduction & Co-Creation Story Card (Auto-synced with version_info.py) -->
+            <div class="about-card" id="aboutProjectIntroCard">
+              <div class="about-card-head">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <span class="about-card-title" id="aboutIntroHeadline">关于《Trpg is all your need》</span>
+                  <span class="intro-sync-pill" id="aboutIntroSyncBadge">功能说明已同步至最新版</span>
+                </div>
+              </div>
+              <div class="co-creator-banner" id="aboutCoCreatorBanner">
+                <div class="co-creator-main">
+                  <span>✨ 本项目由</span>
+                  <span class="creator-tag">风铃</span>
+                  <span class="creator-tag">洛璃</span>
+                  <span class="creator-tag">碳酸舍曲林</span>
+                  <span>与我亲爱的</span>
+                  <span class="creator-tag partner">哈基米</span>
+                  <span>一同创作</span>
+                </div>
+              </div>
+              <p class="about-intro-summary" id="aboutIntroSummary"></p>
+              <div class="about-feature-grid" id="aboutIntroFeatures"></div>
+              <div class="about-intro-foot" id="aboutIntroFoot"></div>
+            </div>
+
+            <!-- 2. Reserved GitHub Repository & Update Interface Card -->
+            <div class="about-card">
+              <div class="about-card-head">
+                <div>
+                  <span class="about-card-title">GitHub 开源仓库与更新预留接口</span>
+                  <span style="font-size:12px;color:var(--text-muted);margin-left:8px;">绑定仓库地址后自动激活 Releases 远程更新检测与 Issues 反馈入口</span>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn-ghost" id="aboutOpenRepoBtn" onclick="openGithubLink('repo')">打开 GitHub 仓库 ↗</button>
+                  <button class="btn-ghost" id="aboutOpenIssuesBtn" onclick="openGithubLink('issues')">Issues 反馈 ↗</button>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="text" id="aboutGithubUrlInput" class="input-clean" style="flex:1;min-width:260px;" placeholder="预留 GitHub 仓库地址，例如：https://github.com/你的用户名/trpg-is-all-your-need" />
+                <input type="text" id="aboutGithubBranchInput" class="input-clean" style="width:100px;" value="main" placeholder="分支 (main)" />
+                <button class="btn-cta" style="height:34px;font-size:13px;padding:0 16px;" onclick="saveGithubConfig()">保存仓库接口</button>
+              </div>
+              <div id="aboutUpdateResultBar" style="display:none;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:12.5px;background:var(--bg-subtle);color:var(--text-secondary);"></div>
+            </div>
+
+            <!-- 3. Sub-tabs: Changelog | 4-Block Architecture Map | System Maintenance Logs -->
+            <div class="about-card" style="padding-bottom:18px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
+                <div class="segmented">
+                  <button class="seg-btn active" data-atab="changelog" onclick="switchAboutSubTab('changelog')">版本更新日志</button>
+                  <button class="seg-btn" data-atab="syslog" onclick="switchAboutSubTab('syslog')">系统运行日志 (排错)</button>
+                  <button class="seg-btn" data-atab="arch" onclick="switchAboutSubTab('arch')">四大板块代码切分地图</button>
+                </div>
+                <div id="aboutSyslogControls" style="display:none;align-items:center;gap:6px;">
+                  <select id="syslogTagFilter" class="input-clean" style="height:30px;font-size:12px;" onchange="loadSystemLogs()">
+                    <option value="ALL">全部模块日志</option>
+                    <option value="BLOCK1">板块一 · 群聊提取</option>
+                    <option value="BLOCK2">板块二 · 染色导出</option>
+                    <option value="BLOCK3">板块三 · 写作与世界书</option>
+                    <option value="BLOCK4">板块四 · AI 双引擎</option>
+                    <option value="ABOUT">关于与图标维护</option>
+                    <option value="CORE">核心服务 (CORE)</option>
+                  </select>
+                  <select id="syslogLevelFilter" class="input-clean" style="height:30px;font-size:12px;" onchange="loadSystemLogs()">
+                    <option value="ALL">全部级别 (INFO+)</option>
+                    <option value="WARNING">仅警告 (WARNING)</option>
+                    <option value="ERROR">仅错误 (ERROR)</option>
+                  </select>
+                  <button class="btn-action" style="height:30px;font-size:12px;" onclick="loadSystemLogs()">刷新</button>
+                  <button class="btn-action" style="height:30px;font-size:12px;" onclick="openSystemLogsFolder()">打开日志目录</button>
+                </div>
+              </div>
+
+              <!-- Sub-pane A: Version Changelog Timeline -->
+              <div id="aboutPaneChangelog"></div>
+
+              <!-- Sub-pane B: Live Rotating System Logs Viewer -->
+              <div id="aboutPaneSyslog" style="display:none;">
+                <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;" id="syslogFilePathHint"></div>
+                <pre class="syslog-console" id="syslogConsoleBox">正在读取运行日志...</pre>
+              </div>
+
+              <!-- Sub-pane C: 4-Block Modular Code Architecture Map -->
+              <div id="aboutPaneArch" style="display:none;"></div>
+            </div>
+
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- Draggable Resizer -->
+    <div class="splitter" id="mainSplitter"></div>
+
+    <!-- ==================== [SECTION 4 · 板块四] 右侧常驻挂载库与双引擎 AI 讨论栏 (对应 backend/block4_ai_routes.py) ==================== -->
+    <aside class="ai-stage" id="rightStage">
+      <header class="ai-header">
+        <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+          <div class="engine-segmented" title="一键切换内置 AI 驱动引擎">
+            <button class="eng-tab active" id="engTabAgy" onclick="quickSwitchEngine('antigravity_desktop')">反重力</button>
+            <button class="eng-tab" id="engTabDsh" onclick="quickSwitchEngine('deepseek_harness')">DeepSeek</button>
+          </div>
+          <span id="agyKeyBadge" class="ai-status-dot" onclick="openAgySettingsModal()">检测中...</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+          <button class="btn-ghost" onclick="resetAgyChat()">新对话</button>
+          <button class="btn-ghost" onclick="openAgySettingsModal()">设置</button>
+        </div>
+      </header>
+
+      <!-- Compact Single-Line Context Toggle Pills -->
+      <div class="ai-ctx-bar">
+        <span class="ctx-pill on" id="pillQQLog" onclick="toggleCtxPill('qq')" title="开启或关闭向 AI 挂载下方选中的跑团 Log 记录">
+          ✓ 群聊记录
+        </span>
+        <span class="ctx-pill" id="pillQQImgs" onclick="toggleCtxPill('imgs')" title="附带群聊高清图片原图进行多模态看图">
+          + 群图识图
+        </span>
+        <span class="ctx-pill on" id="pillActiveMd" onclick="toggleCtxPill('md')" title="同步写作区当前打开的 Markdown 文档">
+          ✓ 当前文档
+        </span>
+        <span class="ctx-pill" id="pillLibrary" onclick="toggleLibraryDrawer()">
+          世界书 / 传规则书 <span id="libCountBadge"></span> ▾
+        </span>
+        <button type="button" class="ctx-pill cloud-import-btn" id="btnImportCloudDoc" onclick="openCloudDocModal()" title="直接粘贴腾讯多层智能文档、腾讯表格、飞书、金山WPS、语雀、Notion、海豹在线Log等分享信息导入">
+          导入云文档
+        </button>
+      </div>
+
+      <!-- Dedicated Log Mount Selection Bar (Choose WHICH Log record(s) to mount!) -->
+      <div class="ai-log-bar" id="b4LogMountBar">
+        <span class="ai-log-label">挂载Log</span>
+        <select id="b4PrimaryLogSelect" class="ai-log-select" onchange="onPrimaryLogSelectChange()">
+          <option value="active">当前实时提取的群聊记录（待提取）</option>
+        </select>
+        <select id="ctxQQLogVer" class="ai-log-ver" title="选择挂载无括号纯净剧情版或含括号完整版" onchange="updateComposerMountHint()">
+          <option value="clean">纯净版</option>
+          <option value="raw">含括号</option>
+        </select>
+        <button class="btn-ghost" id="b4MultiLogToggleBtn" style="height:26px;padding:0 7px;font-size:11.5px;flex-shrink:0;" onclick="toggleMultiLogDrawer()" title="同时勾选挂载多份历史跑团 Log 进行跨场次对比">+多份</button>
+      </div>
+
+      <!-- Expandable Multi-Log Comparison Picker -->
+      <div class="ai-multilog-drawer" id="b4MultiLogDrawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;color:var(--text-muted);">
+          <span>附加对比的额外 Log（可多选）：</span>
+          <button class="f-mini-btn" onclick="clearExtraMountedLogs()">清空附加</button>
+        </div>
+        <div id="b4MultiLogCheckList"></div>
+      </div>
+
+      <!-- Collapsible Drawer for Uploading PDFs/XLSX/Logs & Selecting Categorized Worldbooks -->
+      <div class="ai-library-drawer" id="b4LibraryDrawer">
+        <input type="file" id="b4FileInput" multiple accept=".pdf,.xlsx,.doc,.docx,.mht,.html,.md,.txt" style="display:none;" onchange="handleUploadFiles(this.files)" />
+        <div style="display:flex;gap:8px;align-items:stretch;margin-bottom:10px;">
+          <div class="dropzone-light" id="b4Dropzone" style="flex:1;margin-bottom:0;" onclick="document.getElementById('b4FileInput').click()">
+            点击或拖拽上传 <b>规则书 (.pdf)</b> · <b>角色卡 (.xlsx)</b> · <b>旧 Log (.doc/.txt)</b>
+          </div>
+          <button type="button" class="btn-action accent" style="height:auto;padding:0 12px;font-size:12.5px;white-space:nowrap;" onclick="openCloudDocModal()">
+            导入云文档
+          </button>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
+          <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">世界书与规则资料挂载（点击文件夹可收起/展开）：</span>
+          <button type="button" class="f-mini-btn" onclick="toggleCollapseAllB4LoreGroups()">全部收起/展开</button>
+        </div>
+        <div id="b4LoreQuickList"></div>
+        <div id="b4UploadedList" style="margin-top:6px;"></div>
+      </div>
+
+      <!-- Clean Chat Messages Area -->
+      <div class="ai-messages" id="b4ChatList">
+        <div class="bubble-ai">
+          <div class="md-prose">
+            <p>你好，Gm！我是直连本地反重力的跑团副手。</p>
+            <p style="color:var(--text-secondary);font-size:13.5px;margin-bottom:0;">
+              左侧提取完 QQ 群记录后，上方「✓ 挂载Log」会自动亮起同步；需要传 PDF 规则书、勾选世界书或直接读取腾讯多层智能文档/飞书/WPS分享链接，点上方「世界书 / 传规则书 ▾」或「导入云文档」即可。
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Modern Floating Composer -->
+      <div class="ai-composer-wrap">
+        <div class="prompt-suggestions">
+          <button class="sug-chip" onclick="fillQuickPrompt('请根据当前挂载的群聊记录与血条变动，整理一份结构清晰的本场跑团战报与高光纪要。')">生成本场战报</button>
+          <button class="sug-chip" onclick="fillQuickPrompt('请统计本场所有角色的血条/魔力/资源变化时间轴与战损结算。')">盘点血条战损</button>
+          <button class="sug-chip" onclick="fillQuickPrompt('请查看附带的群聊图片，结合前后对话识别地图、人物面板或立绘中的关键信息。')">识别群聊图片</button>
+          <button class="sug-chip" onclick="fillQuickPrompt('结合群聊剧情与世界观设定，梳理未回收伏笔与下一幕命刻推进建议。')">梳理伏笔与命刻</button>
+        </div>
+
+        <div class="composer-box">
+          <textarea id="b4ChatInput" placeholder="输入问题或创作指令（Enter 发送，Shift + Enter 换行）..."></textarea>
+          <div class="composer-actions">
+            <span id="composerMountHint" style="font-size:11.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52%;">已同步：当前文档</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              <button type="button" class="btn-action" style="height:30px;padding:0 10px;font-size:11.5px;" onclick="exportMountedPromptForWebAi()" title="零 API Key 模式：将当前勾选的群聊 Log、世界书与问题一键打包复制到剪贴板，可直接粘贴到免费网页版 DeepSeek / 豆包 / Kimi">📋 打包去网页AI</button>
+              <button class="btn-cta" id="b4SendBtn" style="height:32px;padding:0 16px;font-size:13px;border-radius:8px;" onclick="sendAgyMessage()">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- 4-Tier Zero-Barrier AI Connection Settings Modal (Domestic Free / API / Local Ollama & Antigravity) -->
+  <div class="modal-mask" id="agySettingsModal">
+    <div class="modal-panel" style="width:620px;max-height:90vh;overflow-y:auto;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;gap:8px;flex-wrap:wrap;">
+        <h3 style="font-size:17px;margin:0;">零门槛全平台 AI 连接向导</h3>
+        <button type="button" class="btn-ghost" style="font-size:12px;color:var(--qq-blue);" onclick="sniffLocalAiEnvironments(true)">🔍 重新扫描本机免 Key 服务</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;line-height:1.5;">
+        点选下方任意平台卡片即可<b>自动填好接口地址与推荐模型</b>（没有反重力客户端的朋友推荐选 <b>智谱 GLM 永久免费</b> 或 <b>DeepSeek / 硅基流动</b>，各平台密钥均通过 Windows DPAPI 本机独立加密保存）。
+      </p>
+
+      <div id="aiLocalDetectBanner" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:9px;background:var(--green-soft);color:var(--green);font-size:12px;font-weight:600;"></div>
+
+      <div class="ai-preset-grid" id="aiPresetCardsGrid"></div>
+
+      <div class="field-group" style="margin-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>当前驱动引擎</label>
+          <a id="cfgApplyKeyLink" href="https://open.bigmodel.cn/" target="_blank" style="font-size:12px;color:var(--qq-blue);font-weight:600;display:none;text-decoration:none;">🎁 点此去官网领免费额度 / 复制 API Key ↗</a>
+        </div>
+        <select id="cfgProvider" class="input-clean" onchange="onProviderChange()">
+          <option value="antigravity_desktop">反重力 Antigravity 本地直连（免 API Key）</option>
+          <option value="zhipu">智谱清言 GLM（glm-4-flash 永久免费 · 新手首选）</option>
+          <option value="siliconflow">硅基流动 SiliconFlow（注册送额度 · 含 DeepSeek/Qwen 免费模型）</option>
+          <option value="deepseek_api">DeepSeek 官方 API（纯 HTTP 直连 · 无需额外运行时）</option>
+          <option value="deepseek_harness">DeepSeek Harness 原生 Agent（内置 dsh v0.2.3）</option>
+          <option value="kimi">Kimi 月之暗面（擅长超长跑团 Log 阅读）</option>
+          <option value="qwen">阿里云百炼 · 通义千问 Qwen</option>
+          <option value="doubao">字节火山方舟 · 豆包 Doubao</option>
+          <option value="ollama_local">本地 Ollama 离线大模型（免 Key · 127.0.0.1:11434）</option>
+          <option value="lmstudio_local">本地 LM Studio 离线模型（免 Key · 127.0.0.1:1234）</option>
+          <option value="gemini">Google Gemini 官方 API</option>
+          <option value="openai_compat">自定义 OpenAI 兼容接口 / 聚合中转站</option>
+        </select>
+      </div>
+
+      <div id="dshExtraFields" style="display:none;background:var(--bg-subtle);padding:10px 12px;border-radius:10px;margin-bottom:12px;">
+        <div style="font-size:12px;color:#0066cc;font-weight:600;margin-bottom:8px;" id="dshRuntimeStatusLine">
+          ✓ 已内置官方 DeepSeek Harness Windows 原生运行时 (dsh v0.2.3)
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div>
+            <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:4px;">Harness Provider</label>
+            <select id="cfgDshProvider" class="input-clean" style="width:100%;height:32px;font-size:12.5px;">
+              <option value="deepseek-official">deepseek-official (官方)</option>
+              <option value="openai">openai (自定义兼容源)</option>
+            </select>
+          </div>
+          <div>
+            <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:4px;">推理强度 (Reasoning)</label>
+            <select id="cfgDshEffort" class="input-clean" style="width:100%;height:32px;font-size:12.5px;">
+              <option value="medium">medium（均衡）</option>
+              <option value="high">high（深度推演）</option>
+              <option value="max">max（满血长思考）</option>
+              <option value="low">low（快速响应）</option>
+              <option value="none">默认（按模型自动）</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label>模型档位 / 名称</label>
+        <div style="display:flex;gap:8px;">
+          <input type="text" id="cfgModel" class="input-clean" value="flash" style="flex:1;" />
+          <select id="cfgModelQuickSelect" class="input-clean" style="width:220px;" onchange="if(this.value) document.getElementById('cfgModel').value=this.value">
+            <option value="">快速选择推荐模型...</option>
+            <optgroup label="智谱 GLM（免费推荐）">
+              <option value="glm-4-flash">glm-4-flash（永久免费极速）</option>
+              <option value="glm-4-plus">glm-4-plus</option>
+            </optgroup>
+            <optgroup label="DeepSeek 官方 / 硅基流动">
+              <option value="deepseek-chat">deepseek-chat (V3)</option>
+              <option value="deepseek-reasoner">deepseek-reasoner (R1)</option>
+              <option value="deepseek-ai/DeepSeek-V3">deepseek-ai/DeepSeek-V3 (硅基)</option>
+              <option value="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct (硅基免费)</option>
+            </optgroup>
+            <optgroup label="反重力 Antigravity">
+              <option value="flash">flash（反重力极速响应）</option>
+              <option value="pro">pro（反重力深度长文推理）</option>
+            </optgroup>
+            <optgroup label="DeepSeek Harness">
+              <option value="deepseek-v4-flash">deepseek-v4-flash (Harness默认)</option>
+              <option value="deepseek-chat">deepseek-chat</option>
+              <option value="deepseek-reasoner">deepseek-reasoner</option>
+            </optgroup>
+            <optgroup label="Kimi / 通义千问 / Gemini">
+              <option value="kimi-k2-0711-preview">kimi-k2-0711-preview</option>
+              <option value="moonshot-v1-128k">moonshot-v1-128k</option>
+              <option value="qwen-plus">qwen-plus</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            </optgroup>
+          </select>
+        </div>
+      </div>
+
+      <div class="field-group" id="cfgApiKeyGroup">
+        <label>API Key（本机免 Key 模式留空即可；支持自动过滤复制多余空格与引号） <span id="cfgKeyMaskHint" style="color:var(--green);font-weight:600;"></span></label>
+        <input type="password" id="cfgApiKey" class="input-clean" placeholder="在此粘贴对应平台的 API Key（留空保持已保存密钥）" />
+      </div>
+
+      <div class="field-group">
+        <label>接口地址 Base URL（已随上方平台卡片自动填好，非自定义中转站无需改动）</label>
+        <input type="text" id="cfgBaseUrl" class="input-clean" placeholder="例如 https://open.bigmodel.cn/api/paas/v4" />
+      </div>
+
+      <div id="agyConnTestResult" style="display:none;margin-top:8px;padding:9px 12px;border-radius:9px;font-size:12.5px;line-height:1.55;"></div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:16px;flex-wrap:wrap;">
+        <button type="button" class="btn-action accent" id="btnTestAgyConn" onclick="testAgyConnectionNow()">⚡ 测试连接与延迟</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-action" onclick="closeAgySettingsModal()">取消</button>
+          <button type="button" class="btn-cta" style="height:36px;" onclick="saveAgySettings()">保存并启用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cloud Document Share Direct Import Modal (Block 4) -->
+  <div class="modal-mask" id="cloudDocModal">
+    <div class="modal-panel" style="width:540px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:17px;margin:0;">导入云文档（直接读取分享信息）</h3>
+        <span style="font-size:11.5px;color:#0066cc;background:var(--qq-blue-soft);padding:2px 9px;border-radius:99px;font-weight:600;">支持多层智能文档递归</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;line-height:1.55;">
+        直接粘贴 QQ / 微信复制出来的<b>整段分享信息</b>（无需手动删掉标题文案，也支持一次粘贴多条分享链接）：
+      </p>
+
+      <div class="cloud-platform-badges">
+        <span class="cp-badge">腾讯智能文档 (多层子页)</span>
+        <span class="cp-badge">腾讯在线表格 / 文档</span>
+        <span class="cp-badge">飞书文档 / 知识库</span>
+        <span class="cp-badge">金山 WPS 云文档</span>
+        <span class="cp-badge">语雀</span>
+        <span class="cp-badge">Notion / 石墨</span>
+        <span class="cp-badge">Google Docs / Sheets</span>
+        <span class="cp-badge">海豹在线跑团 Log</span>
+      </div>
+
+      <div class="field-group" style="margin-top:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label>分享信息 / 云文档链接</label>
+          <span id="cloudDetectHint" style="font-size:11.5px;color:var(--qq-blue);font-weight:600;"></span>
+        </div>
+        <textarea id="cloudShareInput" class="input-clean" style="height:106px;padding:10px 12px;resize:vertical;line-height:1.55;font-size:13px;" oninput="onCloudShareInputPreview()" placeholder="示例：直接Ctrl+V粘贴分享文案，例如：&#10;【腾讯文档】西征文档&#10;https://docs.qq.com/aio/DRk9UcWdWTHBrSHF5"></textarea>
+      </div>
+
+      <div style="background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;">
+          <input type="checkbox" id="cloudCrawlLayers" checked />
+          <span><b>递归读取所有多层嵌套子页面与内嵌表格</b>（针对腾讯智能文档 <code>/aio/</code> 及多页知识库）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;">
+          <input type="checkbox" id="cloudLocalizeImgs" checked />
+          <span><b>同时将云文档内嵌外链配图下载固化至本地</b>（防止原链接防盗链过期，断网依然可看）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-primary);cursor:pointer;">
+          <input type="checkbox" id="cloudSyncWorldbook" onchange="document.getElementById('cloudWbFolderRow').style.display=this.checked?'flex':'none'" />
+          <span>同时按云文档原有的<b>多层目录树结构</b>同步存入左侧【世界书】文件夹</span>
+        </label>
+        <div id="cloudWbFolderRow" style="display:none;align-items:center;gap:8px;padding-left:22px;">
+          <span style="font-size:12px;color:var(--text-secondary);white-space:nowrap;">世界书目录名：</span>
+          <input type="text" id="cloudWbFolderInput" class="input-clean" style="height:28px;font-size:12px;flex:1;" placeholder="留空则默认使用云文档标题建夹" />
+        </div>
+      </div>
+
+      <div id="cloudImportStatusBox" style="display:none;margin-top:12px;padding:9px 12px;border-radius:8px;font-size:12.5px;background:var(--qq-blue-soft);color:#005bb5;line-height:1.5;"></div>
+
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+        <button type="button" class="btn-action" id="cloudCancelBtn" onclick="closeCloudDocModal()">取消</button>
+        <button type="button" class="btn-cta" id="cloudSubmitBtn" style="height:36px;padding:0 18px;" onclick="submitCloudDocImport()">解析并挂载至 AI</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Folder / Create Worldbook Entry Modal (Clean non-blocking UI dialog) -->
+  <div class="modal-mask" id="wsCreateModal">
+    <div class="modal-panel" style="width:420px;">
+      <h3 id="wsCreateModalTitle" style="font-size:16.5px;margin-bottom:6px;">新建世界书文件夹</h3>
+      <p id="wsCreateModalDesc" style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px;"></p>
+      <div class="field-group">
+        <label id="wsCreateInputLabel">名称</label>
+        <input type="text" id="wsCreateInput" class="input-clean" placeholder="例如：西征·殇天环雨 或 西征·殇天环雨/神明与教会" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button class="btn-action" onclick="closeWsCreateModal()">取消</button>
+        <button class="btn-cta" id="wsCreateConfirmBtn" style="height:34px;" onclick="confirmWsCreateModal()">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Zoom Lightbox -->
+  <div class="modal-mask" id="imgLightbox" onclick="this.classList.remove('open')">
+    <img id="imgLightboxTarget" src="" style="max-width:90vw;max-height:88vh;border-radius:12px;box-shadow:var(--shadow-lg);background:#fff;" />
+  </div>
+
+  <!-- Icon Library Reuse & Upload Picker Modal (`图标库`) -->
+  <div class="modal-mask" id="iconLibraryModal">
+    <div class="modal-panel" style="width:540px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+        <h3 style="font-size:16.5px;margin:0;" id="iconLibModalTitle">图标库</h3>
+        <button type="button" class="btn-ghost" style="font-size:12px;color:var(--qq-blue);" onclick="openLocalIconLibraryFolder()">打开本地「图标库」文件夹 ↗</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px;" id="iconLibModalSubtitle">
+        点击下方「图标库」中已保存的图标即可一键套用，无需重复上传；也可上传新图片并自由截取。
+      </p>
+
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+        <button type="button" class="btn-cta" style="height:34px;font-size:13px;padding:0 15px;" onclick="triggerNewUploadFromLibraryModal()">+ 选择新图片上传</button>
+        <button type="button" class="btn-action" id="iconLibClearBtn" style="height:34px;font-size:12.5px;" onclick="clearCurrentTargetCustomIcon()">恢复默认图标</button>
+      </div>
+
+      <div class="icon-lib-grid" id="iconLibGrid"></div>
+
+      <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+        <button type="button" class="btn-action" onclick="closeIconLibraryModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 1 after selecting an icon image: Ask "是否截取？" (否 = White, 是 = Blue) -->
+  <div class="modal-mask" id="iconCropAskModal">
+    <div class="modal-panel" style="width:410px;text-align:center;">
+      <h3 style="font-size:17px;margin-bottom:6px;">是否截取图片区域？</h3>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px;line-height:1.55;" id="iconCropAskTargetHint">
+        选择「是」可框选截取想要的局部画面；选择「否」直接按原图上传并保存至图标库。
+      </p>
+      <div class="crop-ask-preview-wrap">
+        <img id="iconCropAskPreviewImg" src="" alt="待上传图片预览" />
+      </div>
+      <div style="display:flex;justify-content:center;gap:14px;margin-top:18px;">
+        <button type="button" class="btn-crop-ask-no" id="btnCropAskNo" onclick="onCropAskChoice(false)">否（直接上传）</button>
+        <button type="button" class="btn-crop-ask-yes" id="btnCropAskYes" onclick="onCropAskChoice(true)">是（截取图片）</button>
+      </div>
+      <div style="margin-top:10px;">
+        <button type="button" class="btn-ghost" style="font-size:12px;color:var(--text-muted);" onclick="cancelIconCropFlow()">取消本次选图</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 2 (when user clicks blue "是"): Interactive 1:1 Image Cropper Modal -->
+  <div class="modal-mask" id="iconCropEditorModal">
+    <div class="modal-panel" style="width:560px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:16.5px;margin:0;">截取图标画面</h3>
+        <span style="font-size:12px;color:var(--text-muted);">拖动蓝框移动位置 · 拖动四角缩放截取范围</span>
+      </div>
+      <div class="cropper-body-layout">
+        <div class="cropper-stage-wrap">
+          <canvas id="iconCropCanvas" width="340" height="340"></canvas>
+        </div>
+        <div class="cropper-side-preview">
+          <div style="font-size:12px;font-weight:700;color:var(--text-secondary);">实时效果预览</div>
+          <div class="crop-prev-item">
+            <canvas id="cropPreviewLarge" width="56" height="56"></canvas>
+            <span>主图标 / 栏目</span>
+          </div>
+          <div class="crop-prev-item">
+            <canvas id="cropPreviewSmall" width="24" height="24"></canvas>
+            <span>文件夹小图标</span>
+          </div>
+          <div style="width:100%;margin-top:6px;">
+            <label style="font-size:11.5px;color:var(--text-muted);display:block;margin-bottom:4px;">截取框大小</label>
+            <input type="range" id="cropSizeSlider" min="15" max="100" value="82" style="width:100%;" oninput="onCropSizeSliderInput(this.value)" />
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+        <button type="button" class="btn-crop-ask-no" style="min-width:88px;height:35px;" onclick="cancelIconCropFlow()">取消</button>
+        <button type="button" class="btn-crop-ask-yes" style="min-width:136px;height:35px;" onclick="confirmCroppedIconUpload()">确认截取并上传</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Studio Settings Modal (`⚙ 设置`: Theme, Font Scale, Auto-Save, Tray, Backup, Dice Keywords) -->
+  <div class="modal-mask" id="studioSettingsModal">
+    <div class="modal-panel" style="width:540px;max-height:90vh;overflow-y:auto;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:17px;margin:0;">全局工作台设置</h3>
+        <span class="ver-pill" style="font-size:11.5px;">偏好自动记忆</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px;">
+        个性化配置界面主题、正文字号、写作自动保存、右下角系统托盘与全量备份。
+      </p>
+
+      <div class="field-group">
+        <label>界面外观主题（黑夜模式同步原生暗色标题栏，暖色同步排版预览）</label>
+        <div class="theme-choice-grid" id="settingsThemeGrid">
+          <button type="button" class="theme-card active" data-tmode="light" onclick="selectStudioTheme('light')">
+            <span class="t-preview light-prev"></span>
+            <b>纯白默认</b>
+            <span>清爽明亮日间</span>
+          </button>
+          <button type="button" class="theme-card" data-tmode="dark" onclick="selectStudioTheme('dark')">
+            <span class="t-preview dark-prev"></span>
+            <b>黑夜模式</b>
+            <span>深邃护眼夜间</span>
+          </button>
+          <button type="button" class="theme-card" data-tmode="warm" onclick="selectStudioTheme('warm')">
+            <span class="t-preview warm-prev"></span>
+            <b>暖色模式</b>
+            <span>柔和羊皮纸感</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field-group" style="margin-top:12px;">
+        <label>正文与对话阅读字号（适配高分屏与长时间码字护眼）</label>
+        <div class="autosave-pills" id="settingsFontScalePills">
+          <button type="button" class="as-pill" data-fscale="compact" onclick="selectStudioFontScale('compact')">紧凑 13px</button>
+          <button type="button" class="as-pill active" data-fscale="normal" onclick="selectStudioFontScale('normal')">标准 14.5px</button>
+          <button type="button" class="as-pill" data-fscale="large" onclick="selectStudioFontScale('large')">大号 16.5px</button>
+          <button type="button" class="as-pill" data-fscale="xlarge" onclick="selectStudioFontScale('xlarge')">超大护眼 18.5px</button>
+        </div>
+      </div>
+
+      <div class="field-group" style="margin-top:12px;">
+        <label>写作编辑自动保存间隔</label>
+        <div class="autosave-pills" id="settingsAutoSavePills">
+          <button type="button" class="as-pill" data-asmin="1" onclick="selectAutoSaveMinutes(1)">1 分钟</button>
+          <button type="button" class="as-pill active" data-asmin="2" onclick="selectAutoSaveMinutes(2)">2 分钟</button>
+          <button type="button" class="as-pill" data-asmin="5" onclick="selectAutoSaveMinutes(5)">5 分钟</button>
+          <button type="button" class="as-pill" data-asmin="10" onclick="selectAutoSaveMinutes(10)">10 分钟</button>
+          <button type="button" class="as-pill" data-asmin="0" onclick="selectAutoSaveMinutes(0)">不保存</button>
+        </div>
+      </div>
+
+      <div class="field-group" style="margin-top:12px;background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:11px 13px;gap:8px;">
+        <label style="display:flex;align-items:center;gap:9px;cursor:pointer;margin:0;color:var(--text-primary);font-size:13px;">
+          <input type="checkbox" id="cfgCloseToMinimize" onchange="saveStudioSettingsImmediate()" />
+          <span><b>点击右上角关闭窗口按钮（×）时缩放保护，而不是关闭软件</b></span>
+        </label>
+        <label style="display:flex;align-items:center;gap:9px;cursor:pointer;margin:0;padding-left:22px;color:var(--text-secondary);font-size:12.5px;">
+          <input type="checkbox" id="cfgMinimizeToTray" onchange="saveStudioSettingsImmediate()" />
+          <span>收纳至<b>右下角 Windows 系统托盘</b>（不占底部任务栏槽位，单击托盘图标恢复）</span>
+        </label>
+        <div style="font-size:11.5px;color:var(--text-muted);padding-left:22px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>后台定时同步完成时将在托盘静默提示。</span>
+          <button type="button" class="btn-ghost" style="color:var(--red);font-size:11.5px;height:24px;padding:0 8px;" onclick="forceExitStudioWindow()">彻底退出窗口</button>
+        </div>
+      </div>
+
+      <!-- Pain point #21: 1-Click Full Workspace & Config Backup / Restore -->
+      <div class="field-group" style="margin-top:12px;background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:11px 13px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:var(--text-primary);">全量世界书与配置迁移备份 (.zip)</div>
+            <div style="font-size:11.5px;color:var(--text-muted);">打包全部世界书、归档 Log、角色配色与图标库（自动剔除本机加密 API Key 保障隐私）</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <input type="file" id="backupRestoreInput" accept=".zip" style="display:none;" onchange="handleRestoreBackupZip(this.files)" />
+            <button type="button" class="btn-action" style="height:30px;font-size:12px;" onclick="downloadFullBackupZip()">📦 导出备份</button>
+            <button type="button" class="btn-action" style="height:30px;font-size:12px;" onclick="document.getElementById('backupRestoreInput').click()">📥 导入恢复</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pain point #30: Custom Stat & Dice Rule Keywords -->
+      <details style="margin-top:10px;background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:9px 13px;">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text-secondary);">⚙️ 高级：自定义私设规则状态属性词与骰点判定词</summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+          <div>
+            <label style="font-size:11.5px;color:var(--text-muted);display:block;margin-bottom:3px;">群名片 & <code>.st</code> 追踪的状态属性词（逗号分隔，如灵力、污染度、理智）：</label>
+            <input type="text" id="cfgStatKeywords" class="input-clean" style="width:100%;height:30px;font-size:12px;" />
+          </div>
+          <div>
+            <label style="font-size:11.5px;color:var(--text-muted);display:block;margin-bottom:3px;">检定高亮关键词（逗号分隔，如大成功、大失败、极难成功、希望、恐惧）：</label>
+            <input type="text" id="cfgDiceKeywords" class="input-clean" style="width:100%;height:30px;font-size:12px;" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <button type="button" class="btn-ghost" style="height:26px;font-size:11.5px;" onclick="resetCustomRuleKeywords()">恢复默认词库</button>
+            <button type="button" class="btn-action accent" style="height:28px;font-size:12px;" onclick="saveStudioSettingsImmediate(true)">保存词库</button>
+          </div>
+        </div>
+      </details>
+
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+        <button type="button" class="btn-cta" style="height:35px;padding:0 20px;" onclick="closeStudioSettingsModal()">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- QQ Group / Personal Chat Scheduled Auto-Sync Modal (Max 48 Hours) -->
+  <div class="modal-mask" id="autoSyncModal">
+    <div class="modal-panel" style="width:520px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:17px;margin:0;">聊天记录定时自动同步</h3>
+        <span class="ver-pill" style="font-size:11.5px;">上限 48 小时</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px;">
+        后台将按设定周期自动零注入提取该群聊或个人会话最新消息与血条状态，落盘保存在 <code>logs/定时同步/</code> 目录中。
+      </p>
+
+      <div style="background:var(--bg-sidebar);border:1px solid var(--border);border-radius:11px;padding:12px 14px;margin-bottom:14px;">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label>目标群聊或个人会话</label>
+          <select id="autoSyncTargetSelect" class="input-clean"></select>
+        </div>
+        <div class="field-group" style="margin-bottom:8px;">
+          <label>自动同步周期（1 分钟 ～ 48 小时）</label>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="number" id="autoSyncValInput" class="input-clean" value="30" min="1" max="2880" style="width:110px;" />
+            <select id="autoSyncUnitSelect" class="input-clean" style="width:96px;">
+              <option value="minutes">分钟</option>
+              <option value="hours">小时</option>
+            </select>
+            <button type="button" class="btn-cta" id="autoSyncSaveBtn" style="height:34px;flex:1;font-size:13px;" onclick="saveAutoSyncSchedule()">开启 / 更新定时同步</button>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;">
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(10,'minutes')">10分钟</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(30,'minutes')">30分钟</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(1,'hours')">1小时</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(3,'hours')">3小时</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(12,'hours')">12小时</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(24,'hours')">24小时</button>
+          <button type="button" class="t-pill" onclick="fillAutoSyncPreset(48,'hours')">48小时(上限)</button>
+        </div>
+      </div>
+
+      <div style="font-size:12.5px;font-weight:700;color:var(--text-secondary);margin-bottom:6px;">当前运行中的定时同步任务：</div>
+      <div id="autoSyncActiveList" style="max-height:185px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;"></div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;">
+        <button type="button" class="btn-ghost" style="font-size:12px;" onclick="openExternalPath('logs/定时同步')">打开定时同步目录 ↗</button>
+        <button type="button" class="btn-action" onclick="closeAutoSyncModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pain point #06: Global Ctrl+K / Ctrl+P Fuzzy Full-Text Search Modal -->
+  <div class="modal-mask" id="globalSearchModal" onclick="if(event.target===this)closeGlobalSearchModal()">
+    <div class="modal-panel" style="width:600px;padding:16px 18px;">
+      <div style="display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border);padding-bottom:10px;">
+        <span style="font-size:16px;">🔍</span>
+        <input type="text" id="globalSearchInput" class="input-clean" style="flex:1;border:none;font-size:14.5px;height:34px;box-shadow:none;" placeholder="输入关键词跨栏目秒搜标题、设定正文、规则资料与归档 Log (↑↓ 选择 · Enter 跳转)..." oninput="onGlobalSearchInput()" />
+        <span id="globalSearchElapsed" style="font-size:11.5px;color:var(--text-muted);white-space:nowrap;"></span>
+        <button type="button" class="btn-ghost" onclick="closeGlobalSearchModal()">ESC</button>
+      </div>
+      <div id="globalSearchResults" class="global-search-results">
+        <div style="padding:26px;text-align:center;color:var(--text-muted);font-size:13px;">输入任意角色名、地点、伏笔或规则词条，即时全文检索</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pain point #02: Local Time-Machine Version History Modal -->
+  <div class="modal-mask" id="docHistoryModal" onclick="if(event.target===this)closeDocHistoryModal()">
+    <div class="modal-panel" style="width:680px;max-height:86vh;display:flex;flex-direction:column;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <h3 style="font-size:16.5px;margin:0;">🕒 时光机 · 文档历史版本快照</h3>
+        <span id="docHistoryPathLabel" style="font-size:12px;color:var(--text-muted);"></span>
+      </div>
+      <div style="display:grid;grid-template-columns:230px 1fr;gap:12px;min-height:320px;max-height:62vh;overflow:hidden;">
+        <div id="docHistoryList" style="overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:6px;background:var(--bg-sidebar);"></div>
+        <pre id="docHistoryPreview" style="overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-canvas);font-size:12.5px;white-space:pre-wrap;word-break:break-word;line-height:1.65;color:var(--text-primary);margin:0;">点击左侧任一时间点查看当时保存的完整内容</pre>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button type="button" class="btn-action" onclick="closeDocHistoryModal()">关闭</button>
+        <button type="button" class="btn-cta" id="docHistoryRestoreBtn" style="height:34px;" disabled onclick="restoreSelectedHistorySnapshot()">一键恢复此版本</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pain point #07: Selection AI Inline Polish / Expand / Conflict Check Modal -->
+  <div class="modal-mask" id="aiInlinePolishModal">
+    <div class="modal-panel" style="width:580px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:16.5px;margin:0;" id="aiPolishTitle">✨ AI 选区创作助手</h3>
+        <span id="aiPolishStatus" style="font-size:12px;color:var(--qq-blue);font-weight:600;">准备中...</span>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">原文选区：</div>
+      <div id="aiPolishOrigBox" style="max-height:80px;overflow-y:auto;padding:8px 10px;border-radius:8px;background:var(--bg-sidebar);border:1px solid var(--border);font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;white-space:pre-wrap;"></div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">AI 生成结果（可直接微调后一键替换）：</div>
+      <textarea id="aiPolishResultBox" class="input-clean" style="width:100%;height:175px;padding:10px 12px;line-height:1.65;font-size:13.5px;resize:vertical;"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button type="button" class="btn-action" onclick="closeAiInlinePolishModal()">取消</button>
+        <button type="button" class="btn-action" id="aiPolishInsertBelowBtn" onclick="applyAiInlinePolish('below')">插入到原文下方</button>
+        <button type="button" class="btn-cta" id="aiPolishReplaceBtn" style="height:34px;" onclick="applyAiInlinePolish('replace')">一键替换选中文本</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pain point #01: First-Run Environment Doctor & Custom QQNT DB Path Wizard -->
+  <div class="modal-mask" id="envDoctorModal" onclick="if(event.target===this)closeEnvDoctorModal()">
+    <div class="modal-panel" style="width:530px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <h3 style="font-size:17px;margin:0;">🩺 运行环境与开箱自检向导</h3>
+        <span class="ver-pill" style="font-size:11.5px;">免 Python 绿色就绪</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px;">
+        自动检测本机 QQNT 数据库路径、AI 连通状态与桌面快捷方式（即使尚未登录 QQ，写作世界书、规则库、云文档导入与 AI 副手也 100% 正常可用）。
+      </p>
+      <div id="envDoctorStatusCards" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+      <div class="field-group" style="background:var(--bg-sidebar);border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+        <label>自定义 QQNT 聊天数据库目录（改过 QQ 文件保存位置时填写，如 <code>D:\QQFiles\nt_qq_xxx\nt_db</code>）</label>
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <input type="text" id="envCustomQqDbInput" class="input-clean" style="flex:1;height:32px;font-size:12.5px;" placeholder="留空则自动扫描默认位置..." />
+          <button type="button" class="btn-action accent" style="height:32px;font-size:12.5px;" onclick="saveCustomQqDbPath()">重新扫描连接</button>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;flex-wrap:wrap;gap:8px;">
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn-action" style="height:32px;font-size:12.5px;" onclick="createDesktopShortcutNow()">🖥️ 生成桌面快捷方式</button>
+          <button type="button" class="btn-action" style="height:32px;font-size:12.5px;" onclick="closeEnvDoctorModal();openAgySettingsModal();">🤖 配置免费 AI</button>
+        </div>
+        <button type="button" class="btn-cta" style="height:34px;padding:0 18px;" onclick="closeEnvDoctorModal()">开始使用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pain point #26: Freely Draggable Floating GM Instant Secret Dice Roller Window -->
+  <div class="gm-dice-popover" id="gmDicePopover" style="display:none;">
+    <div class="gm-dice-titlebar" id="gmDiceDragHandle" title="按住此处可任意拖动暗骰悬浮窗位置">
+      <div style="display:flex;align-items:center;gap:6px;pointer-events:none;">
+        <span class="gm-dice-grip">⠿</span>
+        <b style="font-size:13.5px;color:var(--text-primary);">🎲 Gm 即时暗骰器</b>
+      </div>
+      <div style="display:flex;align-items:center;gap:2px;" onpointerdown="event.stopPropagation()">
+        <button type="button" class="f-mini-btn" id="gmDiceFoldBtn" onclick="toggleFoldGmDiceWindow()" title="折叠/展开为迷你悬浮条">—</button>
+        <button type="button" class="f-mini-btn" onclick="resetGmDiceWindowPos()" title="重置回左下默认位置">⟲</button>
+        <button type="button" class="f-mini-btn" onclick="toggleGmDicePopover()" title="关闭暗骰窗">×</button>
+      </div>
+    </div>
+    <div id="gmDiceBodyWrap">
+      <div class="dice-quick-grid">
+        <button type="button" class="dice-btn" onclick="rollQuickGmDice('1d4')">d4</button>
+        <button type="button" class="dice-btn" onclick="rollQuickGmDice('1d6')">d6</button>
+        <button type="button" class="dice-btn" onclick="rollQuickGmDice('1d8')">d8</button>
+        <button type="button" class="dice-btn" onclick="rollQuickGmDice('1d10')">d10</button>
+        <button type="button" class="dice-btn" onclick="rollQuickGmDice('1d12')">d12</button>
+        <button type="button" class="dice-btn accent" onclick="rollQuickGmDice('1d20')">d20</button>
+        <button type="button" class="dice-btn accent" onclick="rollQuickGmDice('1d100')">d100</button>
+        <button type="button" class="dice-btn dh-btn" onclick="rollDaggerheartDualD12()" title="匕首之心 Daggerheart：希望 d12 vs 恐惧 d12">希望/恐惧</button>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:8px;">
+        <input type="text" id="gmCustomDiceExpr" class="input-clean" style="flex:1;height:30px;font-size:12.5px;" placeholder="自定义如 3d6+4 / 2d10-1" onkeydown="if(event.key==='Enter')rollCustomGmDice()" />
+        <button type="button" class="btn-cta" style="height:30px;padding:0 12px;font-size:12.5px;" onclick="rollCustomGmDice()">掷骰</button>
+      </div>
+      <div id="gmDiceLatestBanner" class="dice-latest-banner">点击上方骰子即时暗投</div>
+      <div id="gmDiceHistoryList" class="dice-history-list"></div>
+      <div style="display:flex;justify-content:space-between;margin-top:6px;">
+        <button type="button" class="btn-ghost" style="height:24px;font-size:11.5px;" onclick="clearGmDiceHistory()">清空记录</button>
+        <button type="button" class="btn-ghost" style="height:24px;font-size:11.5px;color:var(--qq-blue);" onclick="insertLatestDiceToEditor()">⤓ 插入写作文档</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Software-Native Custom Right-Click Context Menu (Replaces browser default context menu!) -->
+  <div class="app-context-menu" id="appContextMenu"></div>
+
+  <div class="toast-light" id="toastBox"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
