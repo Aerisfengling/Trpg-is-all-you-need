@@ -11,6 +11,21 @@
 ===============================================================================
 */
 
+const _STUDIO_CSRF_TOKEN = (document.querySelector('meta[name="studio-token"]')?.getAttribute("content") || "").trim();
+if (_STUDIO_CSRF_TOKEN && typeof window.fetch === "function") {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    const urlStr = typeof input === "string" ? input : (input && input.url ? String(input.url) : "");
+    if (urlStr.startsWith("/api/") || urlStr.startsWith(window.location.origin + "/api/")) {
+      init = Object.assign({}, init);
+      const hdrs = new Headers(init.headers || {});
+      if (!hdrs.has("X-Studio-Token")) hdrs.set("X-Studio-Token", _STUDIO_CSRF_TOKEN);
+      init.headers = hdrs;
+    }
+    return _origFetch(input, init);
+  };
+}
+
 const AVATAR_COLORS = [
   "#0099ff", "#3b82f6", "#6366f1", "#8b5cf6", "#ec4899",
   "#f43f5e", "#f97316", "#10b981", "#14b8a6", "#0ea5e9"
@@ -102,7 +117,25 @@ function escHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function unescHtml(s) {
+  return String(s ?? "")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&");
+}
+
+function sanitizeLinkHref(rawEscapedUrl) {
+  const raw = unescHtml(rawEscapedUrl).trim();
+  const compact = raw.replace(/[\x00-\x20]+/g, "").toLowerCase();
+  if (compact.startsWith("javascript:") || compact.startsWith("vbscript:")) return "#";
+  if (compact.startsWith("data:") && !compact.startsWith("data:image/")) return "#";
+  return raw;
 }
 
 function pickAvatarColor(seedStr) {
@@ -174,16 +207,19 @@ function renderInlineMd(line) {
   s = s.replace(/(?:\[|【)PDF\s*[:：]\s*([^\]】#]+?)\s*#(?:p|page=?)(\d+)\s*(?:\]|】)/gi, (_m, pdfName, pageStr) => {
     const cleanName = pdfName.trim();
     const pNum = parseInt(pageStr, 10) || 1;
-    const escJsName = cleanName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    return `<span class="pdf-cite-chip" onclick="jumpToPdfCitation('${escJsName}', ${pNum})" title="点击在左侧阅读器直接翻到《${cleanName}》第 ${pNum} 页">📘 ${cleanName} · P.${pNum}</span>`;
+    return `<span class="pdf-cite-chip" data-pdf-name="${cleanName}" data-pdf-page="${pNum}" onclick="jumpToPdfCitation(this.dataset.pdfName, Number(this.dataset.pdfPage))" title="点击在左侧阅读器直接翻到《${cleanName}》第 ${pNum} 页">📘 ${cleanName} · P.${pNum}</span>`;
   });
   s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt, url) => {
-    const realSrc = resolveMdImageUrl(url.replace(/&amp;/g, "&"));
-    return `<img src="${escHtml(realSrc)}" alt="${alt}" data-md-src="${escHtml(url)}" onclick="openLightbox('${escHtml(realSrc)}')" style="cursor:zoom-in;max-height:340px;" loading="lazy" />`;
+    const realSrc = resolveMdImageUrl(unescHtml(url));
+    const escSrc = escHtml(realSrc);
+    return `<img src="${escSrc}" alt="${alt}" data-md-src="${url}" data-lb-src="${escSrc}" onclick="openLightbox(this.dataset.lbSrc)" style="cursor:zoom-in;max-height:340px;" loading="lazy" />`;
   });
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, `<a href="$2" target="_blank" style="color:var(--qq-blue);">$1</a>`);
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
+    const safeHref = escHtml(sanitizeLinkHref(url));
+    return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:var(--qq-blue);">${label}</a>`;
+  });
   s = s.replace(/\[\[([^\]]+)\]\]/g, (_m, target) => {
-    return `<span class="wiki-chip" onclick="jumpToWikiEntry('${target.replace(/'/g, "\\'")}')">${target}</span>`;
+    return `<span class="wiki-chip" data-wiki-target="${target}" onclick="jumpToWikiEntry(this.dataset.wikiTarget)">${target}</span>`;
   });
   s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -769,7 +805,7 @@ function renderNtForwardCard(fwd) {
         const simgs = (sm.images || []).map(im => {
           if (!im.local_path) return `<div style="font-size:11.5px;color:var(--text-muted);">[未缓存原图]</div>`;
           const ssrc = `/api/local-image?path=${encodeURIComponent(im.local_path)}`;
-          return `<img src="${ssrc}" loading="lazy" onclick="openLightbox('${ssrc}')" style="max-width:260px;margin-top:5px;border-radius:8px;cursor:zoom-in;" />`;
+          return `<img src="${escHtml(ssrc)}" data-lb-src="${escHtml(ssrc)}" loading="lazy" onclick="openLightbox(this.dataset.lbSrc)" style="max-width:260px;margin-top:5px;border-radius:8px;cursor:zoom-in;" />`;
         }).join("");
         const nested = sm.forward ? renderNtForwardCard(sm.forward) : "";
         return `
@@ -944,7 +980,7 @@ function applyFetchedSession(d, toastIt) {
     const imgsHtml = (m.images || []).map(im => {
       if (!im.local_path) return `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">[本地未缓存原图]</div>`;
       const src = `/api/local-image?path=${encodeURIComponent(im.local_path)}`;
-      return `<img src="${src}" loading="lazy" decoding="async" onclick="openLightbox('${src}')" />`;
+      return `<img src="${escHtml(src)}" data-lb-src="${escHtml(src)}" loading="lazy" decoding="async" onclick="openLightbox(this.dataset.lbSrc)" />`;
     }).join("");
     const fwdHtml = hasFwd ? renderNtForwardCard(m.forward) : "";
     const whisperTag = isWhisper
@@ -1105,9 +1141,9 @@ function renderB1GalleryGrid() {
         ${hasLocal ? `data-ctx-kind="b1-gallery-img" data-local-path="${escHtml(lp)}" data-sender="${escHtml(im.first_sender || "群图")}"` : ""}>
         ${hasLocal ? `
           <label class="gal-select-box" onclick="event.stopPropagation()">
-            <input type="checkbox" ${isSel ? "checked" : ""} onchange="toggleSelectGalleryImg('${escLp}', this.checked)" />
+            <input type="checkbox" ${isSel ? "checked" : ""} data-local-path="${escHtml(lp)}" onchange="toggleSelectGalleryImg(this.dataset.localPath, this.checked)" />
           </label>
-          <img src="${src}" loading="lazy" onclick="openLightbox('${src}')" />`
+          <img src="${escHtml(src)}" data-lb-src="${escHtml(src)}" loading="lazy" onclick="openLightbox(this.dataset.lbSrc)" />`
           : `<div style="height:140px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12px;background:var(--bg-subtle);">未缓存原图</div>`}
         <div class="gal-meta">
           <div style="font-weight:600;color:var(--text-primary);">${escHtml(im.first_sender)}${im.is_gif ? '<span class="gif-tag">GIF动图</span>' : ""}</div>
@@ -1557,7 +1593,7 @@ function renderB3Sidebar() {
         data-file-rel="${escHtml(f.rel_path)}"
         data-file-name="${escHtml(f.name)}"
         style="padding-left:${padLeft}px;"
-        onclick="openWorkspaceDoc('${f.rel_path.replace(/'/g, "\\'")}')">
+        onclick="openWorkspaceDoc(this.dataset.fileRel)">
         <div class="f-title">${escHtml(f.name)}</div>
         <div class="f-meta">${escHtml(f.mtime)} · ${(f.size / 1024).toFixed(1)} KB</div>
       </div>`;
@@ -1580,7 +1616,7 @@ function renderB3Sidebar() {
         data-folder-icon="${escHtml(fd.icon || "")}"
         title="${escHtml(fd.sub_dir)}（右键新建文档、子文件夹、换图标或重命名）"
         style="padding-left:${padLeft}px;"
-        onclick="onFolderRowClick('${escRel}')">
+        onclick="onFolderRowClick(this.dataset.folderRel)">
         <div class="folder-row-left">
           <span style="font-size:11px;color:var(--text-muted);width:10px;flex-shrink:0;">${arrow}</span>
           ${folderIconHtml}
@@ -1703,9 +1739,8 @@ async function loadDocBacklinks(relPath) {
     box.innerHTML = `
       <div style="font-size:12.5px;font-weight:700;color:var(--text-secondary);">🔗 提及本词条的反向链接 (${links.length})</div>
       ${links.map(bl => {
-        const escRel = bl.rel_path.replace(/'/g, "\\'");
         return `
-          <div class="backlink-card" onclick="openWorkspaceDoc('${escRel}', { jumpToLine: ${bl.line_no || 1} })">
+          <div class="backlink-card" data-doc-rel="${escHtml(bl.rel_path)}" data-jump-line="${bl.line_no || 1}" onclick="openWorkspaceDoc(this.dataset.docRel, { jumpToLine: Number(this.dataset.jumpLine) })">
             <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;">
               <b style="color:var(--qq-blue);">${bl.is_wikilink ? "[[双链]] " : ""}${escHtml(bl.name)}</b>
               <span style="font-size:11px;color:var(--text-muted);">${escHtml(bl.category_label)} · 第 ${bl.line_no || 1} 行</span>
@@ -2527,9 +2562,8 @@ async function toggleB3ChronicleView() {
             <span class="ver-pill" style="font-size:11px;">${c.count} 份记录 · 最近 ${escHtml(c.latest_date)}</span>
           </div>
           ${(c.items || []).map(it => {
-            const escRel = it.rel_path.replace(/'/g, "\\'");
             return `
-              <div class="chronicle-node" onclick="openWorkspaceDoc('${escRel}')">
+              <div class="chronicle-node" data-doc-rel="${escHtml(it.rel_path)}" onclick="openWorkspaceDoc(this.dataset.docRel)">
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span style="font-family:Consolas,monospace;font-size:12px;color:var(--qq-blue);font-weight:700;">${escHtml(it.date)}</span>
                   <b style="font-size:13.5px;color:var(--text-primary);">${escHtml(it.name)}</b>
@@ -2938,20 +2972,20 @@ function renderB4LoreQuickList() {
       return `
         <div class="lib-check-row" style="padding:3px 2px;">
           <label>
-            <input type="checkbox" ${ck ? "checked" : ""} onchange="toggleWorkspaceCtx('${f.rel_path.replace(/'/g, "\\'")}', this.checked)" />
+            <input type="checkbox" ${ck ? "checked" : ""} data-doc-rel="${escHtml(f.rel_path)}" onchange="toggleWorkspaceCtx(this.dataset.docRel, this.checked)" />
             <span>${escHtml(f.name)}</span>
           </label>
         </div>`;
     }).join("");
     return `
       <div class="lore-folder-group">
-        <div class="lore-folder-head" style="cursor:pointer;user-select:none;" onclick="toggleB4LoreGroupCollapse('${escKey}')" title="点击收起或展开此文件夹">
+        <div class="lore-folder-head" style="cursor:pointer;user-select:none;" data-lore-group="${escHtml(gTitle)}" onclick="toggleB4LoreGroupCollapse(this.dataset.loreGroup)" title="点击收起或展开此文件夹">
           <span style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
             <span style="font-size:11px;color:var(--text-muted);width:10px;display:inline-block;">${arrow}</span>
             <span>${escHtml(gTitle)} (${checkedCnt ? `${checkedCnt}/` : ""}${gFiles.length})</span>
           </span>
           <label onclick="event.stopPropagation()" style="font-weight:500;color:var(--qq-blue);cursor:pointer;display:flex;align-items:center;gap:4px;flex-shrink:0;">
-            <input type="checkbox" ${allChecked ? "checked" : ""} onchange='toggleWholeLoreFolder(${pathsJson}, this.checked)' />
+            <input type="checkbox" ${allChecked ? "checked" : ""} data-paths="${pathsJson}" onchange="toggleWholeLoreFolder(JSON.parse(this.dataset.paths), this.checked)" />
             <span>整夹挂载</span>
           </label>
         </div>
@@ -4277,10 +4311,9 @@ async function refreshIconLibraryGrid() {
       return;
     }
     grid.innerHTML = icons.map(ic => {
-      const escFn = ic.file_name.replace(/'/g, "\\'");
       return `
-        <div class="icon-lib-tile" title="点击直接应用：${escHtml(ic.label)}" onclick="applyIconFromLibrary('${escFn}')">
-          <button type="button" class="icon-lib-del" title="从图标库删除此图标" onclick="event.stopPropagation(); deleteIconFromLibrary('${escFn}')">×</button>
+        <div class="icon-lib-tile" data-icon-fn="${escHtml(ic.file_name)}" title="点击直接应用：${escHtml(ic.label)}" onclick="applyIconFromLibrary(this.dataset.iconFn)">
+          <button type="button" class="icon-lib-del" data-icon-fn="${escHtml(ic.file_name)}" title="从图标库删除此图标" onclick="event.stopPropagation(); deleteIconFromLibrary(this.dataset.iconFn)">×</button>
           <img src="${escHtml(ic.url)}" alt="${escHtml(ic.label)}" />
           <span class="icon-lib-tile-name">${escHtml(ic.label)}</span>
         </div>
