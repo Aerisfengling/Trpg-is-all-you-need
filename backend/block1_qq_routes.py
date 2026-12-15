@@ -196,6 +196,7 @@ def analyze_messages_into_session(
     chat_name: str,
     period_label: str,
     auto_slice_log: bool,
+    update_active_session: bool = True,
 ) -> dict[str, Any]:
     """Run status-bar tracking, auto-slicing, image/GIF deduplication, and transcript building on raw QQ messages."""
     all_msgs.sort(key=lambda m: (int(m["create_time"]), str(m["msg_id"])))
@@ -436,7 +437,8 @@ def analyze_messages_into_session(
         "raw_transcript": "\n".join(raw_lines),
         "clean_transcript": "\n".join(clean_lines),
     }
-    ACTIVE_SESSION.update(snap_dict)
+    if update_active_session:
+        ACTIVE_SESSION.update(snap_dict)
     dup_keys = [
         k for k, v in EXTRACTED_SESSIONS_HISTORY.items()
         if v.get("chat_id") == chat_id and v.get("period_label") == period_label
@@ -446,7 +448,7 @@ def analyze_messages_into_session(
     EXTRACTED_SESSIONS_HISTORY[sess_id] = dict(snap_dict)
     while len(EXTRACTED_SESSIONS_HISTORY) > 12:
         EXTRACTED_SESSIONS_HISTORY.pop(next(iter(EXTRACTED_SESSIONS_HISTORY)), None)
-    return ACTIVE_SESSION
+    return snap_dict
 
 
 def _allowed_local_image_roots() -> list[Path]:
@@ -793,21 +795,16 @@ def _sync_single_chat_now_blocking(chat_id: str, chat_name_hint: str = "", limit
     c_id = str(res.get("chat_id") or chat_id)
     msgs = list(res.get("messages") or [])
 
-    # Preserve ACTIVE_SESSION if user is actively viewing a different chat, unless ACTIVE_SESSION is empty or same chat
+    # Never clobber ACTIVE_SESSION in-place if user is actively viewing a different chat (eliminates cross-thread race!)
     update_active = (not ACTIVE_SESSION["loaded"]) or (str(ACTIVE_SESSION.get("chat_id")) == c_id)
-    prev_active = dict(ACTIVE_SESSION) if not update_active else None
-
-    snap = analyze_messages_into_session(
+    synced_copy = analyze_messages_into_session(
         msgs,
         chat_id=c_id,
         chat_name=c_name,
         period_label=f"定时同步({len(msgs)}条)",
         auto_slice_log=False,
+        update_active_session=update_active,
     )
-    synced_copy = dict(snap)
-    if prev_active is not None:
-        ACTIVE_SESSION.clear()
-        ACTIVE_SESSION.update(prev_active)
 
     sync_dir = WORKSPACE_DIR / "logs" / "定时同步"
     sync_dir.mkdir(parents=True, exist_ok=True)
@@ -1135,11 +1132,14 @@ async def api_qq_gallery_action(request: Request) -> JSONResponse:
     if not isinstance(raw_paths, list) or not raw_paths:
         return JSONResponse({"ok": False, "error": "请至少选择一张群聊图片"}, status_code=400)
 
-    allowed_roots = [str(WORKSPACE_DIR.resolve()).lower(), r"f:\qq", r"c:\users"]
+    allowed_roots = _allowed_local_image_roots()
     valid_files: list[Path] = []
     for rp in raw_paths:
-        p = Path(str(rp or "")).resolve()
-        if p.is_file() and any(str(p).lower().startswith(r) for r in allowed_roots):
+        try:
+            p = Path(str(rp or "")).resolve()
+        except OSError:
+            continue
+        if p.is_file() and any(p.is_relative_to(r) for r in allowed_roots):
             valid_files.append(p)
     if not valid_files:
         return JSONResponse({"ok": False, "error": "未找到有效的本地缓存原图文件"}, status_code=404)

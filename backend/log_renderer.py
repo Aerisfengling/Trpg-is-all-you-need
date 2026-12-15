@@ -18,16 +18,16 @@ from typing import Any, BinaryIO, Iterator, TextIO
 from urllib.parse import quote
 
 DEFAULT_PALETTE = [
-    "#2563eb",  # 宝石蓝 (白若离 / 洛璃 / 奈瓦拉)
-    "#059669",  # 翡翠绿 (风铃 / 艾露娜)
-    "#db2777",  # 樱桃粉 (诺诺莉亚 / 小亚)
-    "#7c3aed",  # 鸢尾紫 (蕾魅雅)
-    "#ea580c",  # 琥珀橘 (佩特拉)
-    "#0891b2",  # 深海青 (玛噜 / 铃岚)
-    "#dc2626",  # 绯红 (邵 / 宿敌)
-    "#b45309",  # 暖金棕 (卡特 / 骰娘)
+    "#2563eb",  # 宝石蓝
+    "#059669",  # 翡翠绿
+    "#db2777",  # 樱桃粉
+    "#7c3aed",  # 鸢尾紫
+    "#ea580c",  # 琥珀橘
+    "#0891b2",  # 深海青
+    "#dc2626",  # 绯红
+    "#b45309",  # 暖金棕
     "#9333ea",  # 幻紫
-    "#475569",  # 石墨灰 (言无矣 / 旁白)
+    "#475569",  # 石墨灰
 ]
 
 _STUDIO_ROOT = Path(__file__).resolve().parent.parent
@@ -218,25 +218,16 @@ def normalize_chinese_punctuation(txt: str) -> str:
 
 
 def assign_speaker_colors(speakers: list[str], saved_colors: dict[str, str]) -> dict[str, str]:
-    """Assign deterministic, saved per-character hex colors."""
+    """Assign deterministic per-character hex colors while honoring per-group saved preferences."""
     out = dict(saved_colors)
     idx = 0
     for spk in speakers:
         if spk not in out or not out[spk]:
-            if any(k in spk for k in ("云岚", "怜醒", "骰")):
+            up = spk.upper()
+            if any(k in spk for k in ("骰", "Dice", "dice")):
                 out[spk] = "#b45309"
-            elif any(k in spk for k in ("Aeris", "洛璃", "莉莉耶芙")):
-                out[spk] = "#1e293b"
-            elif "风铃" in spk or "艾露娜" in spk or "雪" in spk:
-                out[spk] = "#059669"
-            elif "诺诺" in spk or "亚尔缇娜" in spk:
-                out[spk] = "#db2777"
-            elif "蕾魅雅" in spk:
-                out[spk] = "#7c3aed"
-            elif "佩特拉" in spk:
-                out[spk] = "#ea580c"
-            elif "奈瓦拉" in spk or "玛噜" in spk:
-                out[spk] = "#0284c7"
+            elif up in ("GM", "KP", "DM") or any(k in spk for k in ("旁白", "主持", "[GM]", "【GM】", "[KP]", "【KP】")):
+                out[spk] = "#334155"
             else:
                 out[spk] = DEFAULT_PALETTE[idx % len(DEFAULT_PALETTE)]
                 idx += 1

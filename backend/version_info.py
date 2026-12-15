@@ -18,7 +18,7 @@ from typing import Any
 
 APP_NAME = "Trpg is all your need"
 APP_SUBTITLE = "Gm 全能跑团提取 · 染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_RELEASE_DATE = "2026-12-15"
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
@@ -73,12 +73,23 @@ OPEN_SOURCE_CREDITS: dict[str, Any] = {
             "scope": "提供 qq_mcp/server/ 底层的 Windows QQNT 9.9.x 零注入只读 SQLCipher 虚拟文件系统（QQNTReadonlyVFS）与本地内存密钥只读提取基础架构；本项目在此基础上扩展了图片/表情包 O(1) 路径解析与原图升级、海豹 .log 切片、防误删场外过滤、群名片实时血条追踪与三库独立增量 WAL 热缓存引擎。",
         },
     ],
-    "runtime_libs": "CPython 3.13 (PSF-2.0) · APSW & SQLite (Permissive / Public Domain) · PyCryptodome (BSD-2-Clause) · Starlette & Uvicorn & websockets & pypdf (BSD-3-Clause) · Pillow (MIT-CMU) · python-multipart (Apache-2.0)",
+    "runtime_libs": "CPython 3.11+/3.14 (PSF-2.0) · APSW & SQLite (Permissive / Public Domain) · PyCryptodome (BSD-2-Clause) · Starlette & Uvicorn & websockets & pypdf (BSD-3-Clause) · Pillow (MIT-CMU) · python-multipart (Apache-2.0) · deepseek-harness-sdk & Pydantic (MIT)",
     "ecosystem_note": "感谢 海豹骰 (SealDice) 等中文跑团开源社区沉淀的 .log / .st 通用跑团日志文本约定（详见根目录 THIRD_PARTY_NOTICES.md）。",
 }
 
 # Structured Changelog (newest first — automatically displayed in the `ⓘ 关于` panel)
 CHANGELOG_HISTORY: list[dict[str, Any]] = [
+    {
+        "version": "1.0.1",
+        "date": "2026-12-15",
+        "tag": "安全与进程守护加固 · 纯净白名单绿色包暴瘦 80% · 自动嗅探本机 dsh · 全盘符图廊修复",
+        "highlights": [
+            "进程生命周期与全局钩子彻底修复：关闭主窗口或托盘点击「彻底退出」自动回收后台 Uvicorn 进程并销毁托盘图标，告别后台残留；重构防误关鼠标钩子为后台异步缓存句柄，消除点击外部窗口或游戏时的 EnumWindows 轮询开销，并精准排除普通浏览器网页标签误判。",
+            "本地接口安全鉴权与前端 XSS 加固：新增每次启动随机生成的本地安全令牌（X-Studio-Token）+ Host 防 DNS 重绑定 + Sec-Fetch-Site 跨站拦截中间件；修复自研 Markdown 渲染器单引号转义、危险链接协议过滤与内联事件属性逃逸问题，配置文件升级为临时文件原子替换落盘。",
+            "跨任意盘符图廊修复与角色通用配色：统一图廊批量导出/转存世界书白名单至动态多盘符探测（C:~Z: 任意自定义 QQ 路径全兼容），消除后台定时同步时的全局会话字典竞态，并移除通用角色自动配色的私人角色名硬编码。",
+            "GPL-3.0 纯净白名单打包与本机 dsh 自动识别：绿色便携包剔除近 300MB 冗余/非纯开源运行时载荷与本地 editable 路径残留（安装包体积直降约 80%），同时完整保留自动扫描驱动用户本机已安装 dsh（PATH / npm / Python / ~/.dsh）及未装 dsh 时无缝回退官方 API 直连的能力。",
+        ],
+    },
     {
         "version": "1.0.0",
         "date": "2026-12-15",

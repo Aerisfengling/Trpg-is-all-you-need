@@ -370,13 +370,10 @@ def sync_running_window_icon(ico_path: Path | None = None) -> int:
         buf = ctypes.create_unicode_buffer(ln + 1)
         user32.GetWindowTextW(hwnd, buf, ln + 1)
         title = buf.value
-        # Match ONLY our standalone Studio window (`Trpg is all your need` or legacy unrefreshed window), never Antigravity IDE or Explorer
-        is_studio_title = (
-            "trpg is all your need" in title.lower()
-            or "艾尔伊斯 · 跑团创作工作台" in title
-            or "艾尔伊斯 · KP全能跑团工作台" in title
-        )
-        if is_studio_title and "Antigravity" not in title:
+        # Match ONLY our standalone `--app` Studio window, never regular browser tabs (e.g. GitHub repo pages) or IDEs
+        from backend.window_guard import is_studio_window_title
+
+        if is_studio_window_title(title):
             cbuf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(hwnd, cbuf, 128)
             if cbuf.value == "Chrome_WidgetWin_1":

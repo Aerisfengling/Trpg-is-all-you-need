@@ -141,8 +141,16 @@ def load_json_file(path: Path, default: Any) -> Any:
 
 
 def save_json_file(path: Path, data: Any) -> None:
+    """Atomically write JSON config via sibling temp file + `os.replace` to prevent 0-byte corruption."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_p = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        tmp_p.write_text(payload, encoding="utf-8")
+        os.replace(tmp_p, path)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        path.write_text(payload, encoding="utf-8")
 
 
 def safe_workspace_path(rel_path: str) -> Path:

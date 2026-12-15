@@ -7,6 +7,8 @@ import base64
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -53,14 +55,14 @@ AI_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     },
     "deepseek_harness": {
         "label": "DeepSeek Harness 原生 Agent",
-        "tag": "内置 dsh 引擎",
+        "tag": "自动识别本机 dsh",
         "base_url": "",
         "default_model": "deepseek-v4-flash",
         "models": ["deepseek-v4-flash", "deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
         "needs_key": True,
         "is_domestic": True,
         "key_url": "https://platform.deepseek.com/api_keys",
-        "guide": "内置官方 dsh Agent 运行时，填入 DeepSeek 官方 API Key 或本地登录 ~/.dsh 即可。",
+        "guide": "自动识别本机已安装的 dsh 运行时（支持复用 ~/.dsh 登录态）；若本机未装 dsh，填好密钥后会自动回退直连 DeepSeek 官方 API。",
     },
     "deepseek_api": {
         "label": "DeepSeek 官方开放平台",
@@ -198,7 +200,7 @@ SYSTEM_PROMPT_TEMPLATE = """你是内置在《Trpg is all your need》跑团创�
 你的核心职责与注意事项：
 1. **直接回答，无需寒暄客套**：上下文中已由跑团工作台自动同步挂载了用户选择的 Log 记录、实时角色血条/资源变动、左侧正在编辑的 Markdown 世界书文档或外部规则书/人物卡。除非挂载资料中缺少信息，否则**优先直接基于已挂载文本作答**，以保证最快响应速度。
 2. **PDF 规则书页码锚点引用约定（重要）**：当引用上下文中带有 `## [第 N 页]` 标记的 PDF 规则书条文时，请在引用处用标准角标格式注明出处：`[PDF:文件名.pdf#pN]`（例如 `[PDF:DND5核心规则.pdf#p142]`），工作台会自动将该角标渲染为可点击直跳 PDF 第 N 页的交互按钮！
-3. **多模态原图识别**：若上下文附带了本地 QQ 群图片路径（如 `F:/qq/...`）且用户要求看图/识图，可结合图片或前后语境分析画面细节。
+3. **多模态原图识别**：若上下文附带了本地 QQ 群图片缓存路径且用户要求看图/识图，可结合图片或前后语境分析画面细节。
 4. **辅助世界书与模组创作**：你输出的团报、战损统计、世界书词条、NPC 设定或规则裁定应结构清晰，方便用户一键点击【插入光标处】、【追加到当前文档】或【存为新文档】。
 5. **内容整洁约定**：若群聊或旧日志中偶有成人暴露或过度血腥描写，直接以一句中性因果概括跳过敏感细节。
 """
@@ -247,18 +249,139 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _probe_dsh_runtime() -> tuple[bool, str]:
-    """Check whether official `deepseek-harness-sdk` + native runtime binary are installed."""
+def _discover_host_dsh_binary() -> tuple[str | None, str]:
+    """Discover an already-installed DeepSeek Harness (`dsh`) runtime on the host machine.
+
+    Searches in order:
+      1. `DSH_BIN` environment variable;
+      2. Current Python environment's `deepseek_harness_runtime` (dev venv);
+      3. `dsh` / `dsh.exe` / `dsh.cmd` on system `PATH` or standard npm / uv / user bin directories;
+      4. Host Python installations (`%LOCALAPPDATA%\\Programs\\Python`, `%APPDATA%\\Python`, `uv\\tools`, Conda, `py.exe -0p`)
+         that have `deepseek_harness_runtime` installed.
+    Returns `(executable_path, version_or_source_tag)` or `(None, "")`.
+    """
+    # 1. Explicit env override
+    env_bin = (os.environ.get("DSH_BIN") or "").strip().strip("\"'")
+    if env_bin and Path(env_bin).is_file():
+        return str(Path(env_bin).resolve()), "env:DSH_BIN"
+
+    # 2. Current Python environment (when developer installed `deepseek-harness-runtime-bin` in venv)
     try:
-        import deepseek_harness  # noqa: F401
         from deepseek_harness_runtime import resolve_bundled_launch_args
 
         args = resolve_bundled_launch_args()
         if args and Path(args[0]).is_file():
-            return True, "0.2.3-alpha.3"
-        return True, "installed"
+            return str(Path(args[0]).resolve()), "0.2.3"
+    except Exception:
+        pass
+
+    # 3. System PATH & common standalone CLI locations (`dsh.exe`, npm `dsh.cmd`, `~/.dsh/bin`, `~/.local/bin`)
+    for cmd_name in ("dsh.exe", "dsh", "dsh.cmd"):
+        found = shutil.which(cmd_name)
+        if found and Path(found).is_file():
+            return str(Path(found).resolve()), "system-path"
+
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+    localapp = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+
+    direct_candidates = [
+        home / ".dsh" / "bin" / "dsh.exe",
+        home / ".local" / "bin" / "dsh.exe",
+        home / "scoop" / "shims" / "dsh.exe",
+        home / "scoop" / "shims" / "dsh.cmd",
+        appdata / "npm" / "dsh.cmd",
+        localapp / "Programs" / "dsh" / "dsh.exe",
+        localapp / "Programs" / "deepseek-harness" / "dsh.exe",
+        localapp / "deepseek-harness" / "dsh.exe",
+        Path(r"C:\Program Files\DeepSeek Harness\dsh.exe"),
+        Path(r"C:\Program Files\dsh\dsh.exe"),
+        _STUDIO_ROOT / ".venv" / "Scripts" / "dsh.exe",
+        _STUDIO_ROOT.parent / ".venv" / "Scripts" / "dsh.exe",
+        _STUDIO_ROOT.parent / "qq-trpg-mcp" / ".venv" / "Scripts" / "dsh.exe",
+    ]
+    for dc in direct_candidates:
+        if dc.is_file():
+            return str(dc.resolve()), "host-cli"
+
+    # 4. Scan host Python / uv / pipx / Conda installations for `deepseek_harness_runtime` binary wheel
+    rt_rel = Path("Lib") / "site-packages" / "deepseek_harness_runtime" / "runtime" / "deepseek-harness-sdk-runtime-win-x64.exe"
+    search_roots = [
+        localapp / "Programs" / "Python",
+        localapp / "uv" / "tools",
+        localapp / "pipx" / "venvs",
+        home / "pipx" / "venvs",
+        home / "miniconda3",
+        home / "anaconda3",
+        Path(r"C:\Python311"),
+        Path(r"C:\Python312"),
+        Path(r"C:\Python313"),
+        Path(r"C:\Python314"),
+    ]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        direct_rt = root / rt_rel
+        if direct_rt.is_file():
+            return str(direct_rt.resolve()), "host-python"
+        try:
+            for sub in root.iterdir():
+                if sub.is_dir():
+                    cand_rt = sub / rt_rel
+                    if cand_rt.is_file():
+                        return str(cand_rt.resolve()), "host-python"
+        except OSError:
+            pass
+
+    # User-scheme pip (`%APPDATA%\Python\Python3*\site-packages\...`)
+    user_py_root = appdata / "Python"
+    if user_py_root.is_dir():
+        try:
+            for sub in user_py_root.iterdir():
+                cand_rt = sub / "site-packages" / "deepseek_harness_runtime" / "runtime" / "deepseek-harness-sdk-runtime-win-x64.exe"
+                if cand_rt.is_file():
+                    return str(cand_rt.resolve()), "host-user-python"
+        except OSError:
+            pass
+
+    # Query Windows Python Launcher `py.exe -0p` or `where.exe python` for custom-drive Python/venv installs
+    if os.name == "nt":
+        for probe_cmd in (["py.exe", "-0p"], ["where.exe", "python"]):
+            try:
+                res = subprocess.run(
+                    probe_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    creationflags=0x08000000,
+                )
+                for ln in (res.stdout or "").splitlines():
+                    m_path = re.search(r"([A-Za-z]:\\[^\r\n]+?python(?:w)?\.exe)", ln, re.IGNORECASE)
+                    if m_path:
+                        py_dir = Path(m_path.group(1)).resolve().parent
+                        for base_cand in (py_dir, py_dir.parent):
+                            cand_rt = base_cand / rt_rel
+                            if cand_rt.is_file():
+                                return str(cand_rt.resolve()), "host-python"
+                            cand_scr = base_cand / "Scripts" / "dsh.exe"
+                            if cand_scr.is_file():
+                                return str(cand_scr.resolve()), "host-scripts"
+            except Exception:
+                pass
+
+    return None, ""
+
+
+def _probe_dsh_runtime() -> tuple[bool, str]:
+    """Check whether `deepseek_harness` SDK client and an installed host `dsh` runtime binary are available."""
+    try:
+        import deepseek_harness  # noqa: F401
     except Exception:
         return False, ""
+    dsh_bin, ver = _discover_host_dsh_binary()
+    if dsh_bin:
+        return True, ver or "installed"
+    return False, ""
 
 
 class EmbeddedAntigravityBridge:
@@ -281,8 +404,6 @@ class EmbeddedAntigravityBridge:
         self.dsh_isolated_home = config_dir / "dsh_home"
         self.qq_search_callback = qq_search_callback
 
-        self._agent_cm: Any = None
-        self._agent: Any = None
         self._dsh_harness: Any = None
         self._dsh_session_id: str = ""
 
@@ -873,14 +994,6 @@ class EmbeddedAntigravityBridge:
 
     # ---------------- Runtime Lifecycles ----------------
     async def _close_all_runtimes_unlocked(self) -> None:
-        if self._agent_cm is not None:
-            try:
-                await self._agent_cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self._agent_cm = None
-        self._agent = None
-
         if self._dsh_harness is not None:
             h_old = self._dsh_harness
             self._dsh_harness = None
@@ -906,7 +1019,7 @@ class EmbeddedAntigravityBridge:
             tools.append(search_qq_group_history)
         return tools
 
-    # ---------------- Engine 2: Official DeepSeek Harness (`deepseek_harness` SDK) ----------------
+    # ---------------- Engine 2: Official DeepSeek Harness (`deepseek_harness` SDK driving host `dsh`) ----------------
     def _ensure_dsh_harness_sync(self, cfg: dict[str, Any]) -> tuple[Any, str]:
         from deepseek_harness import DeepSeekHarness
 
@@ -914,6 +1027,13 @@ class EmbeddedAntigravityBridge:
             if not self._dsh_session_id:
                 self._dsh_session_id = f"trpg-{uuid.uuid4().hex[:10]}"
             return self._dsh_harness, self._dsh_session_id
+
+        dsh_bin, _dsh_ver = _discover_host_dsh_binary()
+        if not dsh_bin:
+            raise FileNotFoundError(
+                "未在本机检测到已安装的 DeepSeek Harness (dsh) 运行时。"
+                "若你的电脑尚未安装 dsh，可在右上角【设置】切换至【DeepSeek 官方开放平台】直连卡片，或在本机执行 pip install deepseek-harness-sdk 后即可自动识别。"
+            )
 
         api_key = self._resolve_api_key(cfg, "deepseek_harness")
         dsh_base_url = str(cfg.get("dsh_base_url") or "").strip() or None
@@ -926,7 +1046,7 @@ class EmbeddedAntigravityBridge:
 
         if not api_key and not self._has_user_dsh_login() and not dsh_base_url:
             raise ValueError(
-                "已切换至 DeepSeek Harness 原生引擎（内置 dsh v0.2.3 运行时已就绪），但当前尚未配置 DeepSeek API Key。"
+                "已检测到本机 DeepSeek Harness (dsh) 运行时，但当前尚未配置 DeepSeek API Key。"
                 "请点击右上角【设置】粘贴你的 DeepSeek API Key（使用 Windows DPAPI 本机加密保存），或在本地登录 ~/.dsh。"
             )
 
@@ -936,8 +1056,10 @@ class EmbeddedAntigravityBridge:
         if effort == "none":
             effort = None
 
+        resolved_dsh_home = str(dsh_home_path.resolve())
         env_extra = {
-            "DSH_PERMISSION_MODE": "danger-full-access",  # allow local read/write inside Studio workspace without blocking on interactive TTY prompt
+            "DSH_HOME": resolved_dsh_home,
+            "DSH_PERMISSION_MODE": "danger-full-access",
             "DSH_TELEMETRY_MODE": "DISABLED",
         }
         if api_key:
@@ -947,8 +1069,16 @@ class EmbeddedAntigravityBridge:
             env_extra["DEEPSEEK_BASE_URL"] = dsh_base_url
             env_extra["OPENAI_BASE_URL"] = dsh_base_url
 
+        # Support both native `.exe` binaries (`dsh_bin=...`) and Windows npm `.cmd`/`.bat` shims (`_launch_args=...`)
+        launch_override: tuple[str, ...] | None = None
+        bin_arg: str | None = dsh_bin
+        if os.name == "nt" and dsh_bin.lower().endswith((".cmd", ".bat")):
+            bin_arg = None
+            launch_override = ("cmd.exe", "/d", "/s", "/c", dsh_bin, "--profile", "sdk")
+
         harness = DeepSeekHarness(
-            dsh_home=str(dsh_home_path.resolve()),
+            dsh_bin=bin_arg,
+            dsh_home=resolved_dsh_home,
             cwd=str(self.workspace_dir.resolve()),
             provider=dsh_provider,
             model=dsh_model,
@@ -957,6 +1087,7 @@ class EmbeddedAntigravityBridge:
             base_url=dsh_base_url,
             env=env_extra,
             approval_requests=False,
+            _launch_args=launch_override,
         )
         harness.start()
         self._dsh_harness = harness
@@ -1058,85 +1189,6 @@ class EmbeddedAntigravityBridge:
                 yield item
         finally:
             await fut
-
-    # ---------------- Engine 3: Standalone `google.antigravity.Agent` SDK ----------------
-    async def _ensure_sdk_agent(self, cfg: dict[str, Any]) -> Any:
-        if self._agent is not None:
-            return self._agent
-
-        from google.antigravity import (
-            Agent,
-            CapabilitiesConfig,
-            GeminiAPIEndpoint,
-            LocalAgentConfig,
-            LocalOpenAIAgentConfig,
-            ModelTarget,
-            ModelType,
-        )
-
-        provider = cfg.get("provider", "gemini")
-        model_name = cfg.get("model") or "gemini-2.5-flash"
-        base_url = str(cfg.get("base_url") or "").strip()
-        api_key = self._resolve_api_key(cfg, provider)
-
-        workspaces = [str(self.workspace_dir.resolve())]
-        qq_root = Path(r"F:\qq")
-        if qq_root.exists():
-            workspaces.append(str(qq_root))
-
-        sys_inst = SYSTEM_PROMPT_TEMPLATE.format(
-            engine_label="Antigravity SDK",
-            workspace_dir=self.workspace_dir.as_posix(),
-        )
-        save_dir = str((self.config_dir / "agy_sessions").resolve())
-        Path(save_dir).mkdir(parents=True, exist_ok=True)
-        custom_tools = self._build_custom_tools()
-
-        if provider == "openai_compat":
-            if not base_url:
-                raise ValueError("使用 OpenAI 兼容模式时，请在右上角【设置】填写 Base URL（如 https://api.deepseek.com/v1）。")
-            env_map = dict(os.environ)
-            if api_key:
-                env_map["OPENAI_API_KEY"] = api_key
-            agent_cfg: Any = LocalOpenAIAgentConfig(
-                model=model_name,
-                base_url=base_url,
-                system_instructions=sys_inst,
-                workspaces=workspaces,
-                save_dir=save_dir,
-                env=env_map,
-                tools=custom_tools or None,
-            )
-        else:
-            if not api_key and not base_url:
-                raise ValueError(
-                    "当前未填入外部 API Key，且未检测到本地反重力客户端直连会话。请点击右上角【设置】填入 API Key 或切换引擎。"
-                )
-            if base_url:
-                ep = GeminiAPIEndpoint(api_key=api_key or None, base_url=base_url)
-                target = ModelTarget(name=model_name, types=[ModelType.TEXT], endpoint=ep)
-                agent_cfg = LocalAgentConfig(
-                    system_instructions=sys_inst,
-                    capabilities=CapabilitiesConfig(),
-                    models=[target],
-                    workspaces=workspaces,
-                    save_dir=save_dir,
-                    tools=custom_tools or None,
-                )
-            else:
-                agent_cfg = LocalAgentConfig(
-                    system_instructions=sys_inst,
-                    capabilities=CapabilitiesConfig(),
-                    model=model_name,
-                    api_key=api_key,
-                    workspaces=workspaces,
-                    save_dir=save_dir,
-                    tools=custom_tools or None,
-                )
-
-        self._agent_cm = Agent(agent_cfg)
-        self._agent = await self._agent_cm.__aenter__()
-        return self._agent
 
     # ---------------- Engine 1: Zero-Key Local Antigravity Desktop Streaming ----------------
     async def _stream_via_desktop_ls(
@@ -1424,8 +1476,30 @@ class EmbeddedAntigravityBridge:
                 yield {"type": "done", "full_text": final_text}
                 return
 
-            # Path 2: Official DeepSeek Harness (`deepseek_harness` SDK + bundled native dsh runtime)
+            # Path 2: Official DeepSeek Harness (`deepseek_harness` SDK driving host-installed `dsh`, with HTTP fallback)
             if provider == "deepseek_harness":
+                dsh_ok, _ = _probe_dsh_runtime()
+                if not dsh_ok and self._resolve_api_key(cfg, "deepseek_harness"):
+                    yield {"type": "status", "text": "本机未安装外部 dsh 运行时，已自动回退使用 DeepSeek 官方开放平台直连..."}
+                    fb_model = str(cfg.get("dsh_model") or "deepseek-chat")
+                    if fb_model not in ("deepseek-chat", "deepseek-reasoner"):
+                        fb_model = "deepseek-chat"
+                    fb_cfg = {**cfg, "provider": "deepseek_api", "model": fb_model}
+                    collected_tokens = []
+                    collected_thoughts = []
+                    async for ev in self._stream_via_direct_http_api(full_prompt, fb_cfg, valid_imgs):
+                        if ev["type"] == "token":
+                            collected_tokens.append(ev["text"])
+                        elif ev["type"] == "thought":
+                            collected_thoughts.append(ev["text"])
+                        elif ev["type"] == "error":
+                            self.history.append({"role": "assistant", "text": f"⚠️ {ev['message']}", "error": True})
+                        yield ev
+                    final_text = "".join(collected_tokens).strip()
+                    if final_text:
+                        self.history.append({"role": "assistant", "engine": "deepseek_api", "text": final_text, "thoughts": "".join(collected_thoughts), "tools": []})
+                    yield {"type": "done", "full_text": final_text}
+                    return
                 collected_tokens = []
                 collected_thoughts = []
                 collected_tools = []

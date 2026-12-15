@@ -37,9 +37,44 @@ _CLOSE_TO_MINIMIZE_ENABLED = False
 _MINIMIZE_TO_TRAY_ENABLED = False
 _HOOK_THREAD_STARTED = False
 _TRAY_THREAD_STARTED = False
+_TRAY_ICON_ACTIVE = False
 _TRAY_HWND: int = 0
 _HIDDEN_STUDIO_HWNDS: set[int] = set()
+_CACHED_STUDIO_HWNDS: set[int] = set()
+_HOOK_REF_THREAD_STARTED = False
+_SHUTTING_DOWN = False
 _HOOK_LOCK = threading.Lock()
+
+_BROWSER_SUFFIX_TOKENS = (
+    "- google chrome",
+    "- microsoft",
+    "edge",
+    "- mozilla firefox",
+    "- brave",
+    "- opera",
+    "- vivaldi",
+    "github",
+    "antigravity",
+)
+
+
+def is_studio_window_title(title: str) -> bool:
+    """Strictly match ONLY our standalone `--app` Studio window, NEVER regular browser tabs (e.g. GitHub repo pages)."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    low = t.lower().replace("\u200b", "")
+    if any(tok in low for tok in _BROWSER_SUFFIX_TOKENS):
+        return False
+    if "/" in low:
+        return False
+    if low in ("trpg is all your need", "trpg is all you need"):
+        return True
+    if low.startswith(("trpg is all your need ", "trpg is all your need—", "trpg is all your need -")):
+        return True
+    if "艾尔伊斯 · 跑团创作工作台" in t or "艾尔伊斯 · KP全能跑团工作台" in t:
+        return True
+    return False
 
 
 def load_studio_settings() -> dict[str, Any]:
@@ -140,7 +175,13 @@ def find_studio_hwnds(include_hidden: bool = False) -> list[int]:
         return []
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    found: list[int] = list(_HIDDEN_STUDIO_HWNDS) if include_hidden else []
+    if include_hidden:
+        # Prune any stale HWNDs that were already destroyed
+        alive_hidden = {h for h in list(_HIDDEN_STUDIO_HWNDS) if user32.IsWindow(wintypes.HWND(h))}
+        _HIDDEN_STUDIO_HWNDS.intersection_update(alive_hidden)
+        found: list[int] = list(alive_hidden)
+    else:
+        found = []
 
     def _cb(hwnd: int, _lp: int) -> bool:
         if not include_hidden and not user32.IsWindowVisible(hwnd):
@@ -151,7 +192,7 @@ def find_studio_hwnds(include_hidden: bool = False) -> list[int]:
         buf = ctypes.create_unicode_buffer(ln + 1)
         user32.GetWindowTextW(hwnd, buf, ln + 1)
         title = buf.value
-        if "trpg is all your need" in title.lower() and "Antigravity" not in title:
+        if is_studio_window_title(title):
             cbuf = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(hwnd, cbuf, 64)
             if cbuf.value == "Chrome_WidgetWin_1" and int(hwnd) not in found:
@@ -218,29 +259,63 @@ def minimize_studio_window() -> int:
     return cnt
 
 
-def force_close_studio_window() -> int:
-    global _CLOSE_TO_MINIMIZE_ENABLED
+def remove_tray_icon() -> bool:
+    """Remove system tray icon cleanly via `NIM_DELETE` so no ghost icon lingers after exit."""
+    global _TRAY_ICON_ACTIVE
+    if os.name != "nt" or not _TRAY_HWND:
+        return False
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = wintypes.HWND(_TRAY_HWND)
+        nid.uID = 1001
+        ok = bool(shell32.Shell_NotifyIconW(0x0002, ctypes.byref(nid)))  # NIM_DELETE
+        _TRAY_ICON_ACTIVE = False
+        return ok
+    except Exception:
+        return False
+
+
+def force_close_studio_window(terminate_backend: bool = True, exit_delay_sec: float = 0.35) -> int:
+    """Close all Studio `--app` windows, remove tray icon, and terminate the background Uvicorn process cleanly."""
+    global _CLOSE_TO_MINIMIZE_ENABLED, _MINIMIZE_TO_TRAY_ENABLED, _SHUTTING_DOWN
     if os.name != "nt":
+        if terminate_backend:
+            threading.Thread(target=lambda: (time.sleep(exit_delay_sec), os._exit(0)), daemon=True).start()
         return 0
-    prev = _CLOSE_TO_MINIMIZE_ENABLED
     _CLOSE_TO_MINIMIZE_ENABLED = False
+    if terminate_backend:
+        _MINIMIZE_TO_TRAY_ENABLED = False
+        _SHUTTING_DOWN = True
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     WM_CLOSE = 0x0010
     cnt = 0
-    try:
-        for hwnd in find_studio_hwnds(include_hidden=True):
-            user32.ShowWindow(wintypes.HWND(hwnd), 5)
-            user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
-            _HIDDEN_STUDIO_HWNDS.discard(hwnd)
-            cnt += 1
-    finally:
-        def _restore() -> None:
-            global _CLOSE_TO_MINIMIZE_ENABLED
-            time.sleep(1.0)
-            _CLOSE_TO_MINIMIZE_ENABLED = prev
+    for hwnd in find_studio_hwnds(include_hidden=True):
+        user32.ShowWindow(wintypes.HWND(hwnd), 5)
+        user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
+        _HIDDEN_STUDIO_HWNDS.discard(hwnd)
+        cnt += 1
+    if terminate_backend:
+        remove_tray_icon()
+        tok_f = CONFIG_DIR / ".runtime_token"
+        tok_f.unlink(missing_ok=True)
 
-        threading.Thread(target=_restore, daemon=True).start()
+        def _terminate_proc() -> None:
+            time.sleep(max(0.05, exit_delay_sec))
+            remove_tray_icon()
+            os._exit(0)
+
+        threading.Thread(target=_terminate_proc, name="studio_shutdown", daemon=True).start()
     return cnt
+
+
+def is_shutting_down() -> bool:
+    return _SHUTTING_DOWN
+
+
+def has_tray_or_hidden_state() -> bool:
+    return bool(_MINIMIZE_TO_TRAY_ENABLED and _HIDDEN_STUDIO_HWNDS)
 
 
 # ---------------- #01: Copy Exported File Entity to Windows System Clipboard (`CF_HDROP`) ----------------
@@ -393,7 +468,9 @@ def _run_win32_tray_loop() -> None:
     nid.uCallbackMessage = WM_TRAY
     nid.hIcon = hicon
     nid.szTip = "Trpg is all your need · 跑团工作台（点击打开窗口）"
+    global _TRAY_ICON_ACTIVE
     shell32.Shell_NotifyIconW(0x0000, ctypes.byref(nid))  # NIM_ADD
+    _TRAY_ICON_ACTIVE = True
 
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
@@ -446,21 +523,11 @@ def _run_win32_mouse_close_guard_loop() -> None:
     kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
     swallow_next_up = False
-    cached_hwnds: set[int] = set()
-    last_refresh = 0.0
-
-    def _is_our_studio_hwnd(hwnd_val: int) -> bool:
-        nonlocal cached_hwnds, last_refresh
-        now = time.monotonic()
-        if now - last_refresh > 2.5 or hwnd_val not in cached_hwnds:
-            cached_hwnds = set(find_studio_hwnds())
-            last_refresh = now
-        return hwnd_val in cached_hwnds
 
     @HOOKPROC
     def _low_level_mouse_proc(nCode: int, wParam: int, lParam: int) -> int:
         nonlocal swallow_next_up
-        if nCode >= 0 and _CLOSE_TO_MINIMIZE_ENABLED:
+        if nCode >= 0 and _CLOSE_TO_MINIMIZE_ENABLED and _CACHED_STUDIO_HWNDS:
             if wParam == WM_LBUTTONUP and swallow_next_up:
                 swallow_next_up = False
                 return 1
@@ -471,7 +538,7 @@ def _run_win32_mouse_close_guard_loop() -> None:
                 if h_hit:
                     h_root = user32.GetAncestor(h_hit, GA_ROOT)
                     root_int = int(ctypes.cast(h_root, ctypes.c_void_p).value or 0)
-                    if root_int and _is_our_studio_hwnd(root_int):
+                    if root_int and root_int in _CACHED_STUDIO_HWNDS:
                         rc = RECT()
                         if user32.GetWindowRect(h_root, ctypes.byref(rc)):
                             if (rc.right - 110) <= px <= (rc.right + 4) and (rc.top - 4) <= py <= (rc.top + 64):
@@ -508,16 +575,40 @@ def _run_win32_mouse_close_guard_loop() -> None:
         user32.DispatchMessageW(ctypes.byref(msg))
 
 
+def _refresh_cached_hwnds_loop() -> None:
+    """Refresh `_CACHED_STUDIO_HWNDS` out-of-band every 1.5s so `WH_MOUSE_LL` NEVER calls `EnumWindows` on mouse clicks."""
+    global _CACHED_STUDIO_HWNDS
+    while not _SHUTTING_DOWN:
+        if _CLOSE_TO_MINIMIZE_ENABLED:
+            try:
+                _CACHED_STUDIO_HWNDS = set(find_studio_hwnds(include_hidden=False))
+            except Exception:
+                pass
+        else:
+            _CACHED_STUDIO_HWNDS = set()
+        time.sleep(1.5)
+
+
 def apply_close_and_tray_guards(close_to_min: bool, min_to_tray: bool) -> None:
-    global _CLOSE_TO_MINIMIZE_ENABLED, _MINIMIZE_TO_TRAY_ENABLED, _HOOK_THREAD_STARTED, _TRAY_THREAD_STARTED
+    global _CLOSE_TO_MINIMIZE_ENABLED, _MINIMIZE_TO_TRAY_ENABLED, _HOOK_THREAD_STARTED, _TRAY_THREAD_STARTED, _HOOK_REF_THREAD_STARTED, _CACHED_STUDIO_HWNDS
     _CLOSE_TO_MINIMIZE_ENABLED = bool(close_to_min)
     _MINIMIZE_TO_TRAY_ENABLED = bool(min_to_tray)
     if os.name != "nt":
         return
     with _HOOK_LOCK:
-        if _CLOSE_TO_MINIMIZE_ENABLED and not _HOOK_THREAD_STARTED:
-            _HOOK_THREAD_STARTED = True
-            threading.Thread(target=_run_win32_mouse_close_guard_loop, name="studio_close_guard", daemon=True).start()
+        if _CLOSE_TO_MINIMIZE_ENABLED:
+            try:
+                _CACHED_STUDIO_HWNDS = set(find_studio_hwnds(include_hidden=False))
+            except Exception:
+                pass
+            if not _HOOK_REF_THREAD_STARTED:
+                _HOOK_REF_THREAD_STARTED = True
+                threading.Thread(target=_refresh_cached_hwnds_loop, name="studio_hwnd_cache", daemon=True).start()
+            if not _HOOK_THREAD_STARTED:
+                _HOOK_THREAD_STARTED = True
+                threading.Thread(target=_run_win32_mouse_close_guard_loop, name="studio_close_guard", daemon=True).start()
+        else:
+            _CACHED_STUDIO_HWNDS = set()
         if _MINIMIZE_TO_TRAY_ENABLED and not _TRAY_THREAD_STARTED:
             _TRAY_THREAD_STARTED = True
             threading.Thread(target=_run_win32_tray_loop, name="studio_tray_host", daemon=True).start()
