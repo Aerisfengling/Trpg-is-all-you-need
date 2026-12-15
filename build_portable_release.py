@@ -266,7 +266,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
     )
     shutil.copytree(STUDIO_ROOT / "static", pkg_dir / "static")
-    for root_fn in ("launch_studio.py", "启动跑团工作台.bat", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "CHANGELOG.md", "ARCHITECTURE.md", ".gitignore"):
+    for root_fn in ("launch_studio.py", "启动跑团工作台.bat", "用默认浏览器打开.bat", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "CHANGELOG.md", "ARCHITECTURE.md", ".gitignore"):
         src_f = STUDIO_ROOT / root_fn
         if src_f.is_file():
             shutil.copy2(src_f, pkg_dir / root_fn)
@@ -363,6 +363,7 @@ def build_clean_github_source_repo(out_repo_dir: Path) -> dict[str, object]:
     for root_fn in (
         "launch_studio.py",
         "启动跑团工作台.bat",
+        "用默认浏览器打开.bat",
         "build_portable_release.py",
         "README.md",
         "LICENSE",

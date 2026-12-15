@@ -1,4 +1,4 @@
-"""Standalone App-Window Launcher for `Trpg is all you need` (Supports both `.bat` and windowless `.lnk` shortcut launch)."""
+"""Standalone App-Window Launcher for `Trpg is all you need` (Supports `.exe`, `.bat`, `--browser` mode, and automatic crash fallback)."""
 
 from __future__ import annotations
 
@@ -17,9 +17,51 @@ if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
 
 SERVER_SCRIPT = STUDIO_DIR / "backend" / "app_server.py"
-WINDOW_PROFILE_DIR = STUDIO_DIR / "config" / "app_window_profile"
 PORT = 17860
 URL = f"http://127.0.0.1:{PORT}"
+
+
+def _is_pure_ascii(text: str) -> bool:
+    return all(ord(ch) < 128 for ch in text)
+
+
+def _resolve_window_profile_dir() -> Path:
+    """Prefer a pure-ASCII writable profile dir so Chromium `--app` never breaks on Chinese paths or OneDrive folders."""
+    candidates: list[Path] = []
+    local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app_data and _is_pure_ascii(local_app_data):
+        candidates.append(Path(local_app_data) / "TrpgIsAllYouNeed" / "app_profile")
+    public_root = Path(r"C:\Users\Public")
+    if os.name == "nt" and public_root.is_dir():
+        candidates.append(public_root / "TrpgIsAllYouNeed" / "app_profile")
+    candidates.append(STUDIO_DIR / "config" / "app_window_profile")
+
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return cand
+        except Exception:
+            continue
+    return STUDIO_DIR / "config" / "app_window_profile"
+
+
+WINDOW_PROFILE_DIR = _resolve_window_profile_dir()
+
+
+def _log_launcher(level: str, msg: str) -> None:
+    try:
+        from backend.logger_setup import get_block_logger
+
+        lg = get_block_logger("core")
+        if level == "warning":
+            lg.warning(msg)
+        else:
+            lg.info(msg)
+    except Exception:
+        pass
 
 
 def _is_windowless() -> bool:
@@ -65,44 +107,111 @@ def _find_app_browser() -> str | None:
     return None
 
 
-def _sync_taskbar_icon_with_retry() -> None:
+def _has_visible_studio_window() -> bool:
+    try:
+        from backend.window_guard import find_studio_hwnds
+
+        return len(find_studio_hwnds(include_hidden=False)) > 0
+    except Exception:
+        return False
+
+
+def _sync_taskbar_icon_once() -> int:
     try:
         from backend.icon_manager import get_icon_meta, sync_running_window_icon
 
         meta = get_icon_meta()
-        ico_p = Path(meta["ico_path"])
-        for _ in range(18):
-            cnt = sync_running_window_icon(ico_p)
-            if cnt > 0:
-                # Re-assert after Chrome finishes initial favicon load so straight-alpha Win32 HICON always wins
-                for delay in (0.8, 1.8):
-                    time.sleep(delay)
-                    sync_running_window_icon(ico_p)
-                break
-            time.sleep(0.3)
+        return sync_running_window_icon(Path(meta["ico_path"]))
     except Exception:
-        pass
+        return 0
 
 
-def open_standalone_window(url: str) -> None:
+def _build_standalone_browser_args(browser: str, url: str, profile_dir: Path) -> list[str]:
+    """Build crash-resistant, proxy-immune Chromium `--app` flags for Windows 10/11 compatibility."""
+    return [
+        browser,
+        f"--app={url}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-proxy-server",
+        "--disable-gpu-compositing",
+        "--disable-features=RendererCodeIntegrity,msEdgeSidebarV2",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-mode",
+        "--window-size=1560,940",
+    ]
+
+
+def open_in_default_browser(url: str, reason: str = "") -> None:
+    if reason:
+        _log_launcher("warning", f"回退至系统默认浏览器打开 ({url})：{reason}")
+        _safe_print(f"[工作台] {reason}，已自动改用系统默认浏览器打开：{url}")
+    else:
+        _log_launcher("info", f"默认浏览器模式打开工作台: {url}")
+        _safe_print(f"[工作台] 已使用系统默认浏览器打开工作台：{url}")
+    webbrowser.open(url)
+
+
+def open_standalone_window(url: str, *, force_browser: bool = False) -> None:
+    if force_browser:
+        open_in_default_browser(url)
+        return
+
     browser = _find_app_browser()
-    if browser:
-        WINDOW_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(
-            [
-                browser,
-                f"--app={url}",
-                f"--user-data-dir={WINDOW_PROFILE_DIR}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--window-size=1560,940",
-            ],
+    if not browser:
+        open_in_default_browser(url, reason="未检测到本机 Chrome/Edge 独立窗口引擎")
+        return
+
+    profile_dir = _resolve_window_profile_dir()
+    args = _build_standalone_browser_args(browser, url, profile_dir)
+    _log_launcher("info", f"启动独立软件窗口: browser={Path(browser).name}, profile={profile_dir}")
+    try:
+        browser_proc = subprocess.Popen(
+            args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        _sync_taskbar_icon_with_retry()
-    else:
-        webbrowser.open(url)
+    except Exception as exc:
+        open_in_default_browser(url, reason=f"拉起独立窗口失败 ({exc})")
+        return
+
+    # Monitor initial startup (~5s): sync taskbar icon AND auto-fallback if the Chromium `--app` window crashes early
+    synced = False
+    for _ in range(18):
+        rc = browser_proc.poll()
+        if rc is not None:
+            # Give Chromium a brief moment in case it handed off to an already-running instance on the same profile
+            time.sleep(0.8)
+            if not _has_visible_studio_window():
+                open_in_default_browser(
+                    url,
+                    reason=f"独立窗口启动后异常退出 (exit={rc})",
+                )
+                return
+            synced = _sync_taskbar_icon_once() > 0
+            break
+
+        cnt = _sync_taskbar_icon_once()
+        if cnt > 0:
+            synced = True
+            # Re-assert straight-alpha Win32 HICON after initial favicon load & watch for early 3s crash
+            for delay in (0.8, 1.8):
+                time.sleep(delay)
+                rc_mid = browser_proc.poll()
+                if rc_mid is not None and rc_mid != 0 and not _has_visible_studio_window():
+                    open_in_default_browser(
+                        url,
+                        reason=f"独立窗口在启动后闪退 (exit={rc_mid})",
+                    )
+                    return
+                _sync_taskbar_icon_once()
+            break
+        time.sleep(0.3)
+
+    if not synced and browser_proc.poll() is not None and not _has_visible_studio_window():
+        open_in_default_browser(url, reason="独立窗口未能正常显示")
 
 
 def _try_restore_existing_tray_window() -> bool:
@@ -129,15 +238,22 @@ def _try_restore_existing_tray_window() -> bool:
         return False
 
 
+def _want_browser_mode(argv: list[str]) -> bool:
+    env_flag = (os.environ.get("TRPG_OPEN_IN_BROWSER") or "").strip().lower() in {"1", "true", "yes"}
+    cli_flag = any(a in {"--browser", "--default-browser", "-b"} for a in argv)
+    return env_flag or cli_flag
+
+
 def main() -> None:
+    force_browser = _want_browser_mode(sys.argv[1:])
     _set_console_title("Trpg is all you need (后台服务运行中)")
 
     if _port_open(PORT):
-        if _try_restore_existing_tray_window():
+        if not force_browser and _try_restore_existing_tray_window():
             _safe_print(f"[工作台] 已从系统托盘/最小化状态唤醒主窗口 ({URL})")
             return
-        _safe_print(f"[工作台] 检测到后台服务已在运行 ({URL})，正在弹出独立软件窗口...")
-        open_standalone_window(URL)
+        _safe_print(f"[工作台] 检测到后台服务已在运行 ({URL})，正在打开工作台...")
+        open_standalone_window(URL, force_browser=force_browser)
         return
 
     _safe_print("[工作台] 正在启动本地服务 (只读 QQNT 引擎 + 双引擎 AI 助手)...")
@@ -166,14 +282,17 @@ def main() -> None:
             input("按回车键退出...")
         sys.exit(1)
 
-    _safe_print(f"[工作台] 服务已就绪！已为你弹出独立单窗口程序 ({URL})")
-    open_standalone_window(URL)
+    if force_browser:
+        _safe_print(f"[工作台] 服务已就绪！正在用系统默认浏览器打开 ({URL})")
+    else:
+        _safe_print(f"[工作台] 服务已就绪！已为你弹出独立单窗口程序 ({URL})")
+    open_standalone_window(URL, force_browser=force_browser)
 
     if _is_windowless():
-        # In windowless .lnk shortcut mode, let the background server keep running cleanly without tying up a launcher process
+        # In windowless .exe/.lnk shortcut mode, let the background server keep running cleanly without tying up a launcher process
         return
 
-    _safe_print("[提示] 请将本黑色后台小窗最小化即可（关闭本黑框将退出工作台后台）。")
+    _safe_print(f"[提示] 如独立窗口显示异常，可直接在任意浏览器访问 {URL}；请将本黑色后台小窗最小化（关闭本黑框将退出后台）。")
     try:
         proc.wait()
     except KeyboardInterrupt:

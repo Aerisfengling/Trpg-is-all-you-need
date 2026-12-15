@@ -1,4 +1,4 @@
-# 🎲 Trpg is all you need (`v1.0.1`)
+# 🎲 Trpg is all you need (`v1.0.3`)
 
 > **Gm 全能跑团提取 · 低内存流式染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台**  
 > 本项目由 **风铃（亦称：洛璃 / 碳酸舍曲林）** 与她 **亲爱的哈基米** 一同构思、打磨与创作。
@@ -33,8 +33,8 @@
 ## 🚀 快速开始
 
 ### 方式一：普通玩家 / Gm 免装 Python 绿色便携版（推荐）
-1. 前往仓库右侧 **[Releases]** 下载最新的 `Trpg is all you need_v1.0.1_Windows免安装绿色版.zip`（或 `Windows_Portable.zip`）并完整解压到任意目录；
-2. 双击目录中的 **`Trpg is all you need.exe`** 即可无黑框打开独立工作台窗口（无需安装 Python 或任何运行库！）。
+1. 前往仓库右侧 **[Releases](https://github.com/Aerisfengling/Trpg-is-all-you-need/releases)** 下载最新的 `Trpg-is-all-you-need_v1.0.3_Windows_Portable.zip`（或中文同名免安装绿色版 `.zip`）并完整解压到任意目录；
+2. 双击目录中的 **`Trpg is all you need.exe`** 即可无黑框打开独立工作台窗口（若个别电脑显卡/杀软限制独立窗口，将自动回退或双击 **`用默认浏览器打开.bat`** 在常用浏览器中使用；软件支持启动及每 24 小时自动检测 GitHub 新版本提醒）。
 
 ### 方式二：开发者从源码运行（Windows 10 / 11 + Python 3.11+）
 ```powershell

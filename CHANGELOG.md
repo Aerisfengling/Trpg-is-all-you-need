@@ -1,5 +1,16 @@
 # Trpg is all you need — 版本更新日志 (Changelog)
 
+## v1.0.3 (2026-12-15) — 官方 GitHub 仓库链接永久固定锁定、启动及每 24h 自动更新检测弹窗 & 三端融合收口
+- **官方 GitHub 仓库地址永久绑定与只读锁定**：将「ⓘ 关于」面板的仓库接口永久固定为 `https://github.com/Aerisfengling/Trpg-is-all-you-need`（`main` 分支）并彻底锁定为只读展示（前端移除修改输入框与保存按钮，后端 `POST /api/app/about` 返回 `403` 拒绝篡改），开箱即享一键打开仓库、Releases 下载页与 Issues 反馈。
+- **每次启动及每 24 小时自动检测新版本并弹窗询问**：工作台每次启动后及后台运行每满 24 小时自动静默检查 GitHub 最新 Release（采用 `REST API` + `releases/latest` 302 重定向双通道，完全免疫 GitHub 未登录 IP 速率限制与降级误报），检测到更高版本时自动弹出「发现新版本可更新（否 / 是）」询问窗口。
+- **单版本「否」免打扰记忆机制**：当用户在自动更新弹窗中点击一次 **「否（本版本不再提醒）」** 后，系统将持久化记录该远程版本号，在 GitHub 检测到**更高的新版本**发布之前不再重复弹出自动提醒（仍可随时在「ⓘ 关于」页手动点击「立即检查更新」）。
+- **全项目正名与双版本防崩溃/瘦身完整合流**：统一清理 `launch_studio.py` 残留旧拼写，将 `v1.0.1` 纯净白名单 ~29MB 绿色包瘦身/安全加固与 `v1.0.2` 独立窗口防白屏/3 秒闪退自动回退默认浏览器修复完整融合发布。
+
+## v1.0.2 (2026-12-15) — 根治独立窗口白屏/闪退重开循环、新增默认浏览器启动入口 & 窄屏左栏布局修复
+- **独立软件窗口防白屏与 3 秒闪退自愈兜底**：重构 `launch_studio.py`，将独立窗口 Chromium `--user-data-dir` 迁移至纯 ASCII 路径（优先 `%LOCALAPPDATA%\TrpgIsAllYouNeed\app_profile`，中文用户名自动回退 `C:\Users\Public\TrpgIsAllYouNeed\app_profile`），附加 `--no-proxy-server`、`--disable-gpu-compositing`、`--disable-features=RendererCodeIntegrity,msEdgeSidebarV2`、`--disable-extensions`、`--disable-sync`、`--disable-background-mode`；启动初期自动监测浏览器进程存活，一旦异常退出自动回退系统默认浏览器打开 `http://127.0.0.1:17860`。
+- **新增「用默认浏览器打开.bat」与启动诊断日志**：支持 `launch_studio.py --browser` 与环境变量 `TRPG_OPEN_IN_BROWSER=1`，同步打包进绿色便携版；在 `backend/app_server.py` 与 `launch_studio.py` 补全窗口模式与前端命中加载日志，便于快速定位环境问题。
+- **小屏 / 150% DPI 缩放左栏排版修复**：拆分板块一左栏顶部「QQ 会话 + 状态徽章」与「🔄 刷新 / ⏱ 定时同步」两行清爽布局并禁止折行，修复起始/截止日期输入框在 280px 侧栏内右侧被裁切的问题。
+
 ## v1.0.1 (2026-12-15) — 品牌正式正名 `Trpg is all you need`、安全与进程加固、绿色包瘦身 84% & 本机 `dsh` 自动嗅探
 - **英文品牌正式正名**：全面正名为标准英语表达 **`Trpg is all you need`**（GitHub 仓库同步更名为 `Trpg-is-all-you-need`，自动保留旧链接永久跳转，原生 `.exe` 启动器与快捷方式自动迁移替换）。
 - **进程退出守护与全局鼠标钩子优化**：修复无黑框模式下关闭主窗口或点击托盘「彻底退出」后后台 `pythonw.exe` 仍常驻的缺陷（自动清理 `NIM_DELETE` 托盘图标并优雅退出后台服务释放端口）；将 `WH_MOUSE_LL` 防误关钩子的窗口句柄刷新移至独立后台协程，点击其他软件或游戏实现 `O(1)` 零枚举透传，并严格排除普通浏览器（如打开 GitHub 网页时）的标题误判。
