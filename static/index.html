@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!--
 ===============================================================================
-  Trpg is all your need — 单窗口前端主视图 (static/index.html)
+  Trpg is all you need — 单窗口前端主视图 (static/index.html)
   维护切分导航（严格对应后端五大模块）：
     - [NAV RAIL]  左侧垂直导航栏（含左上角自定义软件图标入口）
     - [SECTION 1] 板块一 (#block1)     -> 对应 backend/block1_qq_routes.py (QQ 群聊只读提取)
@@ -15,7 +15,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Trpg is all your need</title>
+  <title>Trpg is all you need</title>
   <link id="appFaviconIco" rel="icon" type="image/x-icon" href="/api/app/icon.ico" />
   <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/api/app/icon.png" />
   <link rel="apple-touch-icon" href="/api/app/icon.png" />
@@ -57,7 +57,7 @@
           <span>写作</span>
         </button>
 
-        <button class="rail-btn" data-block="blockAbout" onclick="switchBlock('blockAbout')" title="关于 Trpg is all your need · 版本日志 · GitHub 接口与运行日志">
+        <button class="rail-btn" data-block="blockAbout" onclick="switchBlock('blockAbout')" title="关于 Trpg is all you need · 版本日志 · GitHub 接口与运行日志">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"/>
             <line x1="12" y1="16" x2="12" y2="12"/>
@@ -490,7 +490,7 @@
                 <img id="aboutHeroIcon" src="/api/app/icon.png" alt="App Icon" style="width:68px;height:68px;border-radius:16px;object-fit:cover;box-shadow:var(--shadow-md);flex-shrink:0;" />
                 <div style="min-width:0;">
                   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                    <h1 style="font-size:22px;font-weight:800;color:var(--text-primary);margin:0;" id="aboutAppName">Trpg is all your need</h1>
+                    <h1 style="font-size:22px;font-weight:800;color:var(--text-primary);margin:0;" id="aboutAppName">Trpg is all you need</h1>
                     <span class="ver-pill" id="aboutVerBadge">v0.4.0</span>
                   </div>
                   <p style="font-size:13.5px;color:var(--text-secondary);margin-top:5px;" id="aboutSubtitle">
@@ -511,7 +511,7 @@
             <div class="about-card" id="aboutProjectIntroCard">
               <div class="about-card-head">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <span class="about-card-title" id="aboutIntroHeadline">关于《Trpg is all your need》</span>
+                  <span class="about-card-title" id="aboutIntroHeadline">关于《Trpg is all you need》</span>
                   <span class="intro-sync-pill" id="aboutIntroSyncBadge">功能说明已同步至最新版</span>
                 </div>
               </div>
@@ -555,7 +555,7 @@
                 </div>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input type="text" id="aboutGithubUrlInput" class="input-clean" style="flex:1;min-width:260px;" placeholder="预留 GitHub 仓库地址，例如：https://github.com/你的用户名/trpg-is-all-your-need" />
+                <input type="text" id="aboutGithubUrlInput" class="input-clean" style="flex:1;min-width:260px;" placeholder="预留 GitHub 仓库地址，例如：https://github.com/你的用户名/trpg-is-all-you-need" />
                 <input type="text" id="aboutGithubBranchInput" class="input-clean" style="width:100px;" value="main" placeholder="分支 (main)" />
                 <button class="btn-cta" style="height:34px;font-size:13px;padding:0 16px;" onclick="saveGithubConfig()">保存仓库接口</button>
               </div>

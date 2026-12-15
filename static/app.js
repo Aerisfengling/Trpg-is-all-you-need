@@ -1,6 +1,6 @@
 /*
 ===============================================================================
-  Trpg is all your need — 单窗口前端总控脚本 (static/app.js)
+  Trpg is all you need — 单窗口前端总控脚本 (static/app.js)
   维护切分导航（严格对应后端五大模块）：
     - [SECTION 0] 全局状态 STATE、通用工具、Markdown 安全渲染器、分栏拖拽导航
     - [SECTION 1] 板块一：QQ 群列表、NTQQ 聊天流、合并转发内置对话卡片、角色血条、图片库
@@ -4830,11 +4830,11 @@ function runCtxMenuAction(idx) {
       },
       {
         icon: "ⓘ",
-        label: "关于《Trpg is all your need》",
+        label: "关于《Trpg is all you need》",
         onClick: () => switchBlock("blockAbout"),
       },
     );
-    showAppContextMenu(e.clientX, e.clientY, "Trpg is all your need", globalItems);
+    showAppContextMenu(e.clientX, e.clientY, "Trpg is all you need", globalItems);
   });
 })();
 
@@ -4847,7 +4847,7 @@ async function loadAboutPanel() {
     if (!d.ok) return;
     _ABOUT_DATA = d;
 
-    document.getElementById("aboutAppName").textContent = d.app_name || "Trpg is all your need";
+    document.getElementById("aboutAppName").textContent = d.app_name || "Trpg is all you need";
     document.getElementById("aboutVerBadge").textContent = `v${d.version}`;
     document.getElementById("aboutSubtitle").textContent = d.app_subtitle || "";
 
@@ -5331,7 +5331,7 @@ async function saveCustomQqDbPath() {
 async function createDesktopShortcutNow() {
   const r = await fetch("/api/app/create-shortcut", { method: "POST" });
   const d = await r.json();
-  if (d.ok) showToast("🖥️ 已在桌面生成《Trpg is all your need》带专属图标的快捷方式！");
+  if (d.ok) showToast("🖥️ 已在桌面生成《Trpg is all you need》带专属图标的快捷方式！");
   else showToast("生成快捷方式失败：" + (d.error || ""));
 }
 
