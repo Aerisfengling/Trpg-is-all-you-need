@@ -118,11 +118,11 @@
           <div class="sub-header">
             <div class="sub-title-row">
               <span class="sub-title">QQ 会话</span>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <button type="button" class="btn-ghost" style="height:24px;padding:0 6px;font-size:11.5px;" onclick="loadQQGroups(undefined, true)" title="刷新会话列表并重置头像/图片缓存">🔄 刷新</button>
-                <button type="button" class="btn-action" id="b1AutoSyncBtn" style="height:24px;padding:0 8px;font-size:11.5px;" onclick="openAutoSyncModal()" title="管理群聊与个人会话的定时自动同步（上限 48 小时）">⏱ 定时同步</button>
-                <span id="qqStatusPill" style="font-size:11.5px;color:var(--green);font-weight:600;cursor:pointer;" onclick="openEnvDoctorModal()" title="点击查看 QQNT 数据库连接状态或手动指定路径">连接中...</span>
-              </div>
+              <span id="qqStatusPill" class="qq-status-pill" onclick="openEnvDoctorModal()" title="点击查看 QQNT 数据库连接状态或手动指定路径">连接中...</span>
+            </div>
+            <div class="sub-action-row">
+              <button type="button" class="btn-ghost" style="flex:1;height:26px;padding:0 8px;font-size:11.5px;white-space:nowrap;" onclick="loadQQGroups(undefined, true)" title="刷新会话列表并重置头像/图片缓存">🔄 刷新</button>
+              <button type="button" class="btn-action" id="b1AutoSyncBtn" style="flex:1.25;height:26px;padding:0 8px;font-size:11.5px;white-space:nowrap;" onclick="openAutoSyncModal()" title="管理群聊与个人会话的定时自动同步（上限 48 小时）">⏱ 定时同步</button>
             </div>
             <div class="segmented" style="width:100%;display:grid;grid-template-columns:1fr 1fr 1fr;margin-bottom:8px;">
               <button type="button" class="seg-btn active" data-qtype="all" onclick="setB1ChatTypeFilter('all')">全部</button>
@@ -145,9 +145,9 @@
               <button class="t-pill" onclick="selectPeriod(this, '30d')">近30天</button>
             </div>
 
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-              <input type="text" id="b1StartTime" class="input-clean" style="height:30px;font-size:12px;" placeholder="起始 YYYY-MM-DD" />
-              <input type="text" id="b1EndTime" class="input-clean" style="height:30px;font-size:12px;" placeholder="截止 YYYY-MM-DD" />
+            <div class="b1-date-grid">
+              <input type="text" id="b1StartTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="起始 YYYY-MM-DD" />
+              <input type="text" id="b1EndTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="截止 YYYY-MM-DD" />
             </div>
 
             <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--text-secondary);">
@@ -542,22 +542,25 @@
               <div id="aboutCreditsBody" style="font-size:13px;line-height:1.68;color:var(--text-secondary);"></div>
             </div>
 
-            <!-- 2. Reserved GitHub Repository & Update Interface Card -->
+            <!-- 2. Permanently Locked Official GitHub Repository & Auto-Update Interface Card -->
             <div class="about-card">
               <div class="about-card-head">
-                <div>
-                  <span class="about-card-title">GitHub 开源仓库与更新预留接口</span>
-                  <span style="font-size:12px;color:var(--text-muted);margin-left:8px;">绑定仓库地址后自动激活 Releases 远程更新检测与 Issues 反馈入口</span>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="about-card-title">官方 GitHub 开源仓库与自动更新</span>
+                  <span class="env-chip ok" style="font-size:11.5px;">🔒 官方链接永久绑定 · 启动 & 每 24h 自动检测新版本</span>
                 </div>
-                <div style="display:flex;gap:6px;">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button class="btn-ghost" id="aboutOpenRepoBtn" onclick="openGithubLink('repo')">打开 GitHub 仓库 ↗</button>
+                  <button class="btn-ghost" id="aboutOpenReleasesBtn" onclick="openGithubLink('releases')">Releases 下载页 ↗</button>
                   <button class="btn-ghost" id="aboutOpenIssuesBtn" onclick="openGithubLink('issues')">Issues 反馈 ↗</button>
                 </div>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input type="text" id="aboutGithubUrlInput" class="input-clean" style="flex:1;min-width:260px;" placeholder="预留 GitHub 仓库地址，例如：https://github.com/你的用户名/trpg-is-all-you-need" />
-                <input type="text" id="aboutGithubBranchInput" class="input-clean" style="width:100px;" value="main" placeholder="分支 (main)" />
-                <button class="btn-cta" style="height:34px;font-size:13px;padding:0 16px;" onclick="saveGithubConfig()">保存仓库接口</button>
+                <div id="aboutGithubLockedUrlBox" style="flex:1;min-width:260px;height:36px;padding:0 13px;border-radius:9px;background:var(--bg-subtle);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;color:var(--text-primary);user-select:all;">
+                  <span id="aboutGithubUrlDisplay" style="font-weight:600;color:var(--qq-blue);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">https://github.com/Aerisfengling/Trpg-is-all-you-need</span>
+                  <span style="font-size:11.5px;color:var(--text-muted);flex-shrink:0;user-select:none;">分支: <b id="aboutGithubBranchDisplay">main</b> · 永久只读</span>
+                </div>
+                <button class="btn-cta" style="height:36px;font-size:13px;padding:0 16px;" onclick="checkGithubUpdate(true)">立即检查更新</button>
               </div>
               <div id="aboutUpdateResultBar" style="display:none;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:12.5px;background:var(--bg-subtle);color:var(--text-secondary);"></div>
             </div>
@@ -1232,6 +1235,27 @@
           <button type="button" class="btn-action" style="height:32px;font-size:12.5px;" onclick="closeEnvDoctorModal();openAgySettingsModal();">🤖 配置免费 AI</button>
         </div>
         <button type="button" class="btn-cta" style="height:34px;padding:0 18px;" onclick="closeEnvDoctorModal()">开始使用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Startup & 24-Hour Automatic GitHub Version Update Prompt Modal (`否` = White, `是` = Blue) -->
+  <div class="modal-mask" id="githubUpdatePromptModal">
+    <div class="modal-panel" style="width:460px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+        <h3 style="font-size:17px;margin:0;">🎉 发现新版本可更新</h3>
+        <span class="ver-pill" id="updModalVerBadge">v1.0.3</span>
+      </div>
+      <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px;line-height:1.6;" id="updModalHeadline">
+        检测到官方 GitHub 仓库发布了新版本，是否现在前往下载更新？
+      </p>
+      <div id="updModalNotesBox" style="max-height:180px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--bg-sidebar);border:1px solid var(--border);font-size:12.5px;color:var(--text-primary);line-height:1.65;white-space:pre-wrap;margin-bottom:10px;"></div>
+      <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;margin-bottom:14px;">
+        提示：点击「否」后，在检测到更高的新版本发布之前将不再自动弹窗提醒（你仍可随时在左侧「ⓘ 关于」页面手动检查更新）。
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:12px;">
+        <button type="button" class="btn-crop-ask-no" id="btnUpdPromptNo" onclick="onGithubUpdatePromptChoice(false)">否（本版本不再提醒）</button>
+        <button type="button" class="btn-crop-ask-yes" id="btnUpdPromptYes" onclick="onGithubUpdatePromptChoice(true)">是（前往下载更新）</button>
       </div>
     </div>
   </div>

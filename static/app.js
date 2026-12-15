@@ -4866,8 +4866,10 @@ async function loadAboutPanel() {
     document.getElementById("aboutEnvPills").innerHTML = pills.join("");
 
     const gh = d.github || {};
-    document.getElementById("aboutGithubUrlInput").value = gh.repo_url || "";
-    document.getElementById("aboutGithubBranchInput").value = gh.branch || "main";
+    const urlDisp = document.getElementById("aboutGithubUrlDisplay");
+    if (urlDisp) urlDisp.textContent = gh.repo_url || "https://github.com/Aerisfengling/Trpg-is-all-you-need";
+    const brDisp = document.getElementById("aboutGithubBranchDisplay");
+    if (brDisp) brDisp.textContent = gh.branch || "main";
 
     // Render Project Introduction & Co-Creation Credits (Auto-synced from backend/version_info.py)
     const intro = d.project_intro || {};
@@ -4961,51 +4963,146 @@ function switchAboutSubTab(tabId) {
   if (tabId === "syslog") loadSystemLogs();
 }
 
+const OFFICIAL_GITHUB_REPO_URL = "https://github.com/Aerisfengling/Trpg-is-all-you-need";
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+let _PENDING_UPDATE_INFO = null;
+let _LAST_AUTO_UPDATE_CHECK_MS = 0;
+
 async function saveGithubConfig() {
-  const repoUrl = document.getElementById("aboutGithubUrlInput").value.trim();
-  const branch = document.getElementById("aboutGithubBranchInput").value.trim() || "main";
-  const r = await fetch("/api/app/about", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo_url: repoUrl, branch }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    if (_ABOUT_DATA) _ABOUT_DATA.github = d.github;
-    showToast(repoUrl ? "已保存 GitHub 仓库绑定接口" : "已清空 GitHub 仓库地址（恢复本地预留状态）");
-  }
+  showToast("官方 GitHub 仓库链接已永久固定，不支持修改");
 }
 
 function openGithubLink(which) {
   const gh = (_ABOUT_DATA && _ABOUT_DATA.github) || {};
-  const url = which === "issues" ? (gh.issues_url || gh.repo_url) : gh.repo_url;
-  if (!url) {
-    showToast("当前为预留接口，请先在下方输入框填入你的 GitHub 仓库地址并保存");
-    document.getElementById("aboutGithubUrlInput").focus();
-    return;
-  }
-  window.open(url, "_blank");
+  const base = gh.repo_url || OFFICIAL_GITHUB_REPO_URL;
+  let url = base;
+  if (which === "issues") url = gh.issues_url || `${base}/issues`;
+  else if (which === "releases") url = gh.releases_url || `${base}/releases`;
+  window.open(url, "_blank", "noopener");
 }
 
-async function checkGithubUpdate() {
+function _parseSemverArr(v) {
+  const clean = String(v || "").trim().replace(/^[vV]/, "").split("-")[0];
+  const nums = (clean.match(/\d+/g) || []).map(n => parseInt(n, 10));
+  while (nums.length < 3) nums.push(0);
+  return nums.slice(0, 4);
+}
+
+function _isVersionGreater(vA, vB) {
+  const a = _parseSemverArr(vA);
+  const b = _parseSemverArr(vB);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const na = a[i] || 0, nb = b[i] || 0;
+    if (na !== nb) return na > nb;
+  }
+  return false;
+}
+
+function openGithubUpdatePromptModal(upd) {
+  if (!upd || !upd.has_update) return;
+  _PENDING_UPDATE_INFO = upd;
+  const latest = String(upd.latest_version || "").replace(/^[vV]/, "");
+  const cur = String(upd.current_version || "").replace(/^[vV]/, "");
+  const badge = document.getElementById("updModalVerBadge");
+  if (badge) badge.textContent = `v${cur} → v${latest}`;
+  const head = document.getElementById("updModalHeadline");
+  if (head) {
+    head.textContent = upd.release_title
+      ? `发现新版本：${upd.release_title}，是否现在前往 GitHub 下载更新？`
+      : `检测到官方 GitHub 发布了新版本 v${latest}（当前 v${cur}），是否前往下载更新？`;
+  }
+  const notesBox = document.getElementById("updModalNotesBox");
+  if (notesBox) {
+    const rawNotes = String(upd.release_notes || "").trim();
+    notesBox.textContent = rawNotes || `最新版本 v${latest} 已在官方 GitHub Releases 发布，包含最新功能优化与问题修复。`;
+  }
+  const modal = document.getElementById("githubUpdatePromptModal");
+  if (modal) modal.classList.add("open");
+}
+
+async function onGithubUpdatePromptChoice(acceptUpdate) {
+  const modal = document.getElementById("githubUpdatePromptModal");
+  if (modal) modal.classList.remove("open");
+  const info = _PENDING_UPDATE_INFO;
+  _PENDING_UPDATE_INFO = null;
+  if (!info) return;
+  const latest = String(info.latest_version || "").replace(/^[vV]/, "");
+
+  if (acceptUpdate) {
+    const targetUrl = info.release_url || `${OFFICIAL_GITHUB_REPO_URL}/releases/latest`;
+    window.open(targetUrl, "_blank", "noopener");
+    return;
+  }
+
+  // User clicked "否": remember this exact version so we won't auto-popup again until an even newer version (> latest) is released!
+  if (latest) {
+    try { localStorage.setItem("trpg_dismissed_update_ver", latest); } catch (_e) {}
+    try {
+      await fetch("/api/app/dismiss-update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: latest }),
+      });
+    } catch (_e) {}
+    showToast(`已记住选择：在高于 v${latest} 的新版本发布前不再自动弹窗`);
+  }
+}
+
+async function runAutoGithubUpdateCheck(source = "startup") {
+  _LAST_AUTO_UPDATE_CHECK_MS = Date.now();
+  try {
+    const r = await fetch("/api/app/check-update?auto=1");
+    const d = await r.json();
+    if (!d || !d.ok || !d.has_update) return;
+    const latest = String(d.latest_version || "").replace(/^[vV]/, "");
+    let localDismissed = "";
+    try { localDismissed = (localStorage.getItem("trpg_dismissed_update_ver") || "").replace(/^[vV]/, ""); } catch (_e) {}
+    const serverDismissed = String(d.dismissed_update_version || "").replace(/^[vV]/, "");
+
+    // Suppress automatic popup if either server settings or localStorage recorded "否" for >= this version
+    if (localDismissed && !_isVersionGreater(latest, localDismissed)) return;
+    if (serverDismissed && !_isVersionGreater(latest, serverDismissed)) return;
+    if (d.should_popup === false) return;
+
+    openGithubUpdatePromptModal(d);
+  } catch (_e) {
+    // Silent on offline / network unavailable during background auto-check
+  }
+}
+
+async function checkGithubUpdate(fromManualBtn = true) {
   const bar = document.getElementById("aboutUpdateResultBar");
-  bar.style.display = "block";
-  bar.textContent = "正在通过预留接口检查远程版本状态...";
+  if (bar) {
+    bar.style.display = "block";
+    bar.style.color = "var(--text-secondary)";
+    bar.textContent = "正在连接官方 GitHub 仓库检查最新版本...";
+  }
   try {
     const r = await fetch("/api/app/check-update");
     const d = await r.json();
     if (!d.ok) {
-      bar.style.color = "var(--red)";
-      bar.textContent = d.error || "检查更新失败";
+      if (bar) {
+        bar.style.color = "var(--red)";
+        bar.textContent = d.error || "检查更新失败";
+      } else {
+        showToast(d.error || "检查更新失败");
+      }
       return;
     }
-    bar.style.color = d.has_update ? "var(--qq-blue)" : "var(--text-secondary)";
-    bar.innerHTML = escHtml(d.message || "") + (
-      d.release_url ? ` <a href="${escHtml(d.release_url)}" target="_blank" style="color:var(--qq-blue);font-weight:600;margin-left:8px;">查看 Release 详情 ↗</a>` : ""
-    );
+    if (bar) {
+      bar.style.color = d.has_update ? "var(--qq-blue)" : "var(--text-secondary)";
+      bar.innerHTML = escHtml(d.message || "") + (
+        d.release_url ? ` <a href="${escHtml(d.release_url)}" target="_blank" rel="noopener" style="color:var(--qq-blue);font-weight:600;margin-left:8px;">查看 Release 详情 ↗</a>` : ""
+      );
+    }
+    if (d.has_update && fromManualBtn) {
+      openGithubUpdatePromptModal(d);
+    }
   } catch (e) {
-    bar.style.color = "var(--red)";
-    bar.textContent = "检查失败：" + e.message;
+    if (bar) {
+      bar.style.color = "var(--red)";
+      bar.textContent = "检查失败：" + e.message;
+    }
   }
 }
 
@@ -5587,4 +5684,12 @@ window.addEventListener("DOMContentLoaded", async () => {
     loadAgyConfig(),
   ]);
   renderCtxPills();
+
+  // Check GitHub release update automatically on every startup (~1.2s non-blocking delay) and every 24 hours!
+  setTimeout(() => { runAutoGithubUpdateCheck("startup"); }, 1200);
+  setInterval(() => {
+    if (Date.now() - _LAST_AUTO_UPDATE_CHECK_MS >= AUTO_UPDATE_INTERVAL_MS) {
+      runAutoGithubUpdateCheck("24h_timer");
+    }
+  }, 15 * 60 * 1000);
 });
