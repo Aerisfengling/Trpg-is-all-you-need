@@ -59,6 +59,24 @@ PROJECT_INTRO: dict[str, Any] = {
     "sync_note": "本介绍随版本迭代持续动态同步更新，记录每一次灵感与功能的生长。",
 }
 
+# Formal Open-Source License & Upstream Third-Party Attribution (Displayed in `#blockAbout`)
+OPEN_SOURCE_CREDITS: dict[str, Any] = {
+    "license_spdx": "GPL-3.0",
+    "license_name": "GNU General Public License v3.0 (GPL-3.0)",
+    "copyright": "Copyright (C) 2026 风铃（洛璃 / 碳酸舍曲林） & 亲爱的哈基米",
+    "license_summary": "您可以自由使用、研究、分享和修改本软件；任何修改并重新分发的衍生软件必须同样采用 GPL-3.0 协议开放完整源码并保留署名与第三方开源声明。",
+    "upstream_projects": [
+        {
+            "name": "Neko-Yukari/qq-readonly-mcp",
+            "license": "MIT License",
+            "url": "https://github.com/Neko-Yukari/qq-readonly-mcp",
+            "scope": "提供 qq_mcp/server/ 底层的 Windows QQNT 9.9.x 零注入只读 SQLCipher 虚拟文件系统（QQNTReadonlyVFS）与本地内存密钥只读提取基础架构；本项目在此基础上扩展了图片/表情包 O(1) 路径解析与原图升级、海豹 .log 切片、防误删场外过滤、群名片实时血条追踪与三库独立增量 WAL 热缓存引擎。",
+        },
+    ],
+    "runtime_libs": "CPython 3.13 (PSF-2.0) · APSW & SQLite (Permissive / Public Domain) · PyCryptodome (BSD-2-Clause) · Starlette & Uvicorn & websockets & pypdf (BSD-3-Clause) · Pillow (MIT-CMU) · python-multipart (Apache-2.0)",
+    "ecosystem_note": "感谢 海豹骰 (SealDice) 等中文跑团开源社区沉淀的 .log / .st 通用跑团日志文本约定（详见根目录 THIRD_PARTY_NOTICES.md）。",
+}
+
 # Structured Changelog (newest first — automatically displayed in the `ⓘ 关于` panel)
 CHANGELOG_HISTORY: list[dict[str, Any]] = [
     {
@@ -69,7 +87,7 @@ CHANGELOG_HISTORY: list[dict[str, Any]] = [
             "毫秒级增量提取引擎：重构消息库、好友库、群名片库为三库独立连接，引入带 WAL 头 Salt-1/Salt-2 与 Checkpoint 自愈校验的懒加载增量明文页缓存，以及分级图片 MD5 缓存（未缓存不锁死、缩略图跨次提取自动探测升级高清原图），千条多图群记录热提取提速至 ~50ms，前端气泡分帧渐进渲染零顿挫。",
             "零内存峰值流式导出与防误触面板：彻底重构 .doc / .html / .pdf / .zip 导出为 57KB 定长分块磁盘流式直写 + 重复表情包单次打包 Blob 共享 + 超清截图智能瘦身（100% 保留 GIF 动图原画）+ 无头浏览器 ReturnAsStream 流式打印与子进程树强回收，导出体积直降 75%、后台内存净增 < 2MB；新增「取消显示消息时间（纯净小说/剧本排版）」开关，并将导出区升级为「① 先选格式卡片 → ② 再点确认导出」两步交互。",
             "可自由拖拽悬浮暗骰窗与清爽目录交互：左栏「🎲 暗骰」升级为支持跨画布任意拖动、视口防越界、自动记忆位置、一键折叠为迷你条与复位的悬浮窗；写作区双行清爽工具栏按阅读/编辑模式智能显隐，多级文件夹统一收归原生右键菜单，悬停永不挤压标题。",
-            "v1.0.0 全链路加固与开源发布完备：支持无默认 QQ 环境安全启动与跨任意盘符（C:~Z:）群图片动态放行，封堵同前缀路径越界，修复文件夹重命名/删除时自动保存路径联动，净化反重力挂载上下文二进制控制字节，并内置一键隐私脱敏绿色便携版与干净源码包构建工具。",
+            "v1.0.0 全链路加固与开源发布完备（GPL-3.0）：正式采用 GNU GPL v3.0 开源协议并完整标注上游 Neko-Yukari/qq-readonly-mcp（MIT）与运行库致谢声明（THIRD_PARTY_NOTICES.md）；支持无默认 QQ 环境安全启动与跨任意盘符（C:~Z:）群图片动态放行，封堵同前缀路径越界，修复文件夹重命名/删除时自动保存路径联动，净化反重力挂载上下文二进制控制字节，并内置一键隐私脱敏绿色便携版与干净源码包构建工具。",
         ],
     },
     {
@@ -203,7 +221,7 @@ def load_github_config() -> dict[str, Any]:
         "releases_api_url": "",
         "issues_url": "",
         "author": "Aeris",
-        "license": "MIT",
+        "license": "GPL-3.0",
     }
     if GITHUB_CONFIG_FILE.is_file():
         try:

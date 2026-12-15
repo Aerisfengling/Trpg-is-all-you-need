@@ -50,6 +50,7 @@ from backend.version_info import (
     APP_VERSION,
     ARCHITECTURE_MODULES,
     CHANGELOG_HISTORY,
+    OPEN_SOURCE_CREDITS,
     PROJECT_INTRO,
     check_github_release_update,
     load_github_config,
@@ -187,6 +188,7 @@ async def api_app_about_get(request: Request) -> JSONResponse:
             },
             "github": gh,
             "project_intro": PROJECT_INTRO,
+            "credits": OPEN_SOURCE_CREDITS,
             "changelog": CHANGELOG_HISTORY,
             "architecture": ARCHITECTURE_MODULES,
         }
