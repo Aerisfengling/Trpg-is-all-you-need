@@ -51,15 +51,18 @@ SOFTWARE.
 
 | 组件名称 | 用途简述 | 开源协议 | 项目主页 |
 | :--- | :--- | :--- | :--- |
-| **CPython (`3.13`)** | 绿色便携包内置的 Python 官方解释器与标准库 | `PSF-2.0` (Python Software Foundation License v2) | https://www.python.org/ |
+| **CPython (`3.11+ / 3.14`)** | 绿色便携包内置的 Python 官方解释器与标准库 | `PSF-2.0` (Python Software Foundation License v2) | https://www.python.org/ |
 | **APSW** & **SQLite** | 自定义只读 SQLite VFS 虚拟文件系统底层驱动 | `OSI-Approved Permissive (MIT/BSD/Apache-2.0)` / `Public Domain` | https://github.com/rogerbinns/apsw |
-| **PyCryptodome** | SQLCipher 数据库页 AES-256 只读内存解密 | `BSD-2-Clause` & `Public Domain` | https://github.com/Legrandin/pycryptodome |
-| **Starlette** | 本地轻量异步 Web 路由与流式响应服务框架 | `BSD-3-Clause` | https://github.com/encode/starlette |
-| **Uvicorn** | 本地 ASGI 高性能服务容器 | `BSD-3-Clause` | https://github.com/encode/uvicorn |
-| **websockets** | 本地异步通信组件 | `BSD-3-Clause` | https://github.com/python-websockets/websockets |
+| **PyCryptodome** | SQLCipher 数据库页 AES-256 只读内存解密 | `BSD-2-Clause` & `Unlicense` & `MIT` | https://github.com/Legrandin/pycryptodome |
+| **Starlette** & **AnyIO** | 本地轻量异步 Web 路由与流式响应服务框架 | `BSD-3-Clause` / `MIT` | https://github.com/encode/starlette |
+| **Uvicorn** (`Click` / `h11`) | 本地 ASGI 高性能服务容器 | `BSD-3-Clause` / `MIT` | https://github.com/encode/uvicorn |
+| **websockets** | 本地异步通信与无头渲染控制组件 | `BSD-3-Clause` | https://github.com/python-websockets/websockets |
 | **python-multipart** | 本地文件与图标上传表单流式解析 | `Apache-2.0` | https://github.com/Kludex/python-multipart |
 | **Pillow (PIL Fork)** | 自定义图标裁剪转换、`.ico` 生成与超清静图流式瘦身 | `MIT-CMU` | https://github.com/python-pillow/Pillow |
 | **pypdf** | 本地规则书 PDF 文本提取与页码定位解析 | `BSD-3-Clause` | https://github.com/py-pdf/pypdf |
+| **deepseek-harness-sdk** & **Pydantic** | 纯 Python JSON-RPC 客户端（仅用于连接用户本机已安装的外部 `dsh` 命令行，**不包含亦不分发** `deepseek-harness-runtime-bin` 二进制载荷） | `MIT` | https://github.com/deepseek-ai/deepseek-harness |
+
+> **纯净开源分发说明**：绿色便携版严格采用白名单构建，仅包含上述与 `GPL-3.0` 100% 兼容的纯开源组件（各组件的原始 `LICENSE` 均完整保留于 `runtime/Lib/site-packages/*.dist-info/licenses/` 中），不捆绑任何第三方闭源或专有二进制运行时。
 
 ---
 

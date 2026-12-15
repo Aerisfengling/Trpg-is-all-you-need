@@ -110,11 +110,16 @@ def _try_restore_existing_tray_window() -> bool:
     import urllib.request
 
     try:
+        tok_file = STUDIO_DIR / "config" / ".runtime_token"
+        tok = tok_file.read_text(encoding="utf-8").strip() if tok_file.is_file() else ""
+        hdrs = {"Content-Type": "application/json"}
+        if tok:
+            hdrs["X-Studio-Token"] = tok
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(
             f"{URL}/api/app/window-action",
             data=b'{"action":"restore"}',
-            headers={"Content-Type": "application/json"},
+            headers=hdrs,
             method="POST",
         )
         raw = opener.open(req, timeout=1.5).read().decode("utf-8")

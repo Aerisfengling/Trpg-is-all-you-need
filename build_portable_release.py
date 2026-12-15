@@ -45,6 +45,7 @@ PRIVACY_FORBIDDEN_PATTERNS = (
     "ai_settings.json",
     "agy_settings.json",
     "ls_session_dpapi.json",
+    ".runtime_token",
     "qq_chat_prefs.json",
     "group_profiles.json",
     "uploads_index.json",
@@ -53,7 +54,60 @@ PRIVACY_FORBIDDEN_PATTERNS = (
     "keys_",
     "trpg_studio.log",
     "error.log",
+    "__editable__",
 )
+
+# Pure open-source runtime package whitelist (`GPL-3.0` compatible: MIT / BSD / Apache-2.0 / PSF-2.0 ONLY;
+# excludes `deepseek_harness_runtime*`, `google*`, `pytest*`, `pywin32*`, `cryptography*`, and dev tools!)
+PORTABLE_ALLOWED_PKG_PREFIXES = (
+    "starlette",
+    "uvicorn",
+    "anyio",
+    "sniffio",
+    "idna",
+    "h11",
+    "click",
+    "colorama",
+    "typing_extensions",
+    "typing_inspection",
+    "annotated_types",
+    "multipart",
+    "python_multipart",
+    "pil",
+    "pillow",
+    "websockets",
+    "crypto",
+    "pycryptodome",
+    "apsw",
+    "pypdf",
+    "deepseek_harness",
+    "deepseek_harness_sdk",
+    "pydantic",
+    "pydantic_core",
+)
+
+PORTABLE_EXCLUDED_PKG_PREFIXES = (
+    "deepseek_harness_runtime",
+    "cryptography",
+    "google",
+    "pytest",
+    "_pytest",
+    "pluggy",
+    "pywin32",
+    "win32",
+    "pythonwin",
+    "__editable__",
+)
+
+
+def _is_whitelisted_site_package(name: str) -> bool:
+    low = name.lower()
+    if low.endswith(".pth") or any(low.startswith(ex) for ex in PORTABLE_EXCLUDED_PKG_PREFIXES):
+        return False
+    for p in PORTABLE_ALLOWED_PKG_PREFIXES:
+        if low == p or low == f"{p}.py" or low.startswith((f"{p}-", f"{p}.cp", f"{p}.abi")):
+            return True
+    return False
 
 
 def find_csc_compiler() -> Path | None:
@@ -153,12 +207,11 @@ def copy_embedded_python_runtime(dst_runtime: Path) -> int:
             shutil.copy2(Path(root) / fn, target_dir / fn)
             copied += 1
 
-    # 4. Third-party runtime packages (`Lib/site-packages`, skipping pip/setuptools/test caches)
-    skip_pkg_prefixes = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
+    # 4. Pure open-source third-party runtime packages (`Lib/site-packages`, strict GPL-3.0-compatible whitelist!)
     dst_sp = dst_lib / "site-packages"
     dst_sp.mkdir(parents=True, exist_ok=True)
     for item in active_site.iterdir():
-        if any(item.name.lower().startswith(p) for p in skip_pkg_prefixes):
+        if not _is_whitelisted_site_package(item.name):
             continue
         target_p = dst_sp / item.name
         if item.is_dir():
