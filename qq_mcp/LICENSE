@@ -1,5 +1,5 @@
 Upstream Provenance Notice (`qq_mcp/server/`):
-Core Windows QQNT 9.9.x read-only SQLCipher VFS and local memory key extraction architecture in this directory originated from `Neko-Yukari/qq-readonly-mcp` (https://github.com/Neko-Yukari/qq-readonly-mcp) under the MIT License below, with subsequent TRPG media resolution, log slicing, and incremental WAL caching extensions distributed as part of `Trpg is all your need` under GNU GPL v3.0 (see root `LICENSE` and `THIRD_PARTY_NOTICES.md`).
+Core Windows QQNT 9.9.x read-only SQLCipher VFS and local memory key extraction architecture in this directory originated from `Neko-Yukari/qq-readonly-mcp` (https://github.com/Neko-Yukari/qq-readonly-mcp) under the MIT License below, with subsequent TRPG media resolution, log slicing, and incremental WAL caching extensions distributed as part of `Trpg is all you need` under GNU GPL v3.0 (see root `LICENSE` and `THIRD_PARTY_NOTICES.md`).
 
 -------------------------------------------------------------------------------
 MIT License
