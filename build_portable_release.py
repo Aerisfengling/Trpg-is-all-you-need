@@ -50,7 +50,12 @@ PRIVACY_FORBIDDEN_PATTERNS = (
     "group_profiles.json",
     "uploads_index.json",
     "studio_settings.json",
+    "extensions_state.json",
     "github_config.json",
+    "parsed_cache",
+    "all_keys.json",
+    "sender_index",
+    ".sqlite",
     "keys_",
     "trpg_studio.log",
     "error.log",
@@ -275,7 +280,16 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     shutil.copytree(
         mcp_server_dir,
         pkg_dir / "qq_mcp" / "server",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "keys_*.json", "*.db", "*.log"),
+        ignore=shutil.ignore_patterns(
+            "__pycache__",
+            "*.pyc",
+            "keys_*.json",
+            "all_keys.json",
+            "*sender_index*",
+            "*.sqlite*",
+            "*.db",
+            "*.log",
+        ),
     )
     if (STUDIO_ROOT / "qq_mcp" / "LICENSE").is_file():
         shutil.copy2(STUDIO_ROOT / "qq_mcp" / "LICENSE", pkg_dir / "qq_mcp" / "LICENSE")
@@ -300,6 +314,8 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     # 5. Create empty workspace modules + permanent built-in `规则书资料` 6 standard subfolders + starter welcome note
     for mod in ("lore", "rulebooks", "drafts", "characters", "clocks", "logs", "assets", "uploads_raw", "uploads_parsed"):
         (pkg_dir / "workspace" / mod).mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "extensions").mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "extensions" / ".keep").write_text("Optional sandboxed extension bay for Trpg is all you need.\n", encoding="utf-8")
     for rb_rel, _ic in BUILTIN_RULEBOOK_SUBFOLDERS:
         rb_dir = pkg_dir / "workspace" / rb_rel
         rb_dir.mkdir(parents=True, exist_ok=True)
@@ -395,6 +411,8 @@ def build_clean_github_source_repo(out_repo_dir: Path) -> dict[str, object]:
         rb_dir = out_repo_dir / "workspace" / rb_rel
         rb_dir.mkdir(parents=True, exist_ok=True)
         (rb_dir / ".keep").write_text("Permanent built-in rulebook folder for Trpg is all you need.\n", encoding="utf-8")
+    (out_repo_dir / "extensions").mkdir(parents=True, exist_ok=True)
+    (out_repo_dir / "extensions" / ".keep").write_text("Optional sandboxed extension bay for Trpg is all you need.\n", encoding="utf-8")
 
     for p in out_repo_dir.rglob("*"):
         if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):

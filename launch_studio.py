@@ -238,6 +238,41 @@ def _try_restore_existing_tray_window() -> bool:
         return False
 
 
+def _is_our_studio_running(port: int) -> bool:
+    """Verify whether the process listening on `127.0.0.1:<port>` is actually our TRPG Studio (`/api/health`)."""
+    import json
+    import urllib.request
+
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/health", method="GET")
+        with opener.open(req, timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return isinstance(data, dict) and data.get("service") == "trpg-is-all-you-need"
+    except Exception:
+        return False
+
+
+def _show_error_notice(title: str, message: str) -> None:
+    _safe_print(f"[错误] {message}")
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, message, title, 0x00000010)
+        except Exception:
+            pass
+
+
+def _resolve_background_python_exe() -> str:
+    py_path = Path(sys.executable)
+    if os.name == "nt" and py_path.name.lower() == "python.exe":
+        pyw = py_path.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return str(py_path)
+
+
 def _want_browser_mode(argv: list[str]) -> bool:
     env_flag = (os.environ.get("TRPG_OPEN_IN_BROWSER") or "").strip().lower() in {"1", "true", "yes"}
     cli_flag = any(a in {"--browser", "--default-browser", "-b"} for a in argv)
@@ -246,9 +281,15 @@ def _want_browser_mode(argv: list[str]) -> bool:
 
 def main() -> None:
     force_browser = _want_browser_mode(sys.argv[1:])
-    _set_console_title("Trpg is all you need (后台服务运行中)")
+    _set_console_title("Trpg is all you need (正在启动...)")
 
     if _port_open(PORT):
+        if not _is_our_studio_running(PORT):
+            _show_error_notice(
+                "Trpg is all you need · 端口被占用",
+                f"本机端口 {PORT} 已被其他软件占用，无法启动 Trpg is all you need。\n\n请先关闭占用 {PORT} 端口的程序后再重新双击启动。",
+            )
+            sys.exit(1)
         if not force_browser and _try_restore_existing_tray_window():
             _safe_print(f"[工作台] 已从系统托盘/最小化状态唤醒主窗口 ({URL})")
             return
@@ -257,19 +298,20 @@ def main() -> None:
         return
 
     _safe_print("[工作台] 正在启动本地服务 (只读 QQNT 引擎 + 双引擎 AI 助手)...")
-    creation_flags = 0x08000000 if (_is_windowless() and os.name == "nt") else 0
-    py_exe = sys.executable
+    creation_flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x08000000) if os.name == "nt" else 0
+    py_exe = _resolve_background_python_exe()
     proc = subprocess.Popen(
         [py_exe, str(SERVER_SCRIPT), str(PORT)],
         cwd=str(STUDIO_DIR),
-        stdout=subprocess.DEVNULL if _is_windowless() else None,
-        stderr=subprocess.DEVNULL if _is_windowless() else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
     )
 
     ready = False
     for _ in range(60):
-        if _port_open(PORT):
+        if _port_open(PORT) and _is_our_studio_running(PORT):
             ready = True
             break
         if proc.poll() is not None:
@@ -277,9 +319,10 @@ def main() -> None:
         time.sleep(0.25)
 
     if not ready:
-        _safe_print("\n[错误] 本地后台服务未能成功监听端口。")
-        if not _is_windowless():
-            input("按回车键退出...")
+        _show_error_notice(
+            "Trpg is all you need · 启动失败",
+            f"本地后台服务未能成功监听端口 {PORT}，请查看 system_logs/error.log 了解详情。",
+        )
         sys.exit(1)
 
     if force_browser:
@@ -287,16 +330,8 @@ def main() -> None:
     else:
         _safe_print(f"[工作台] 服务已就绪！已为你弹出独立单窗口程序 ({URL})")
     open_standalone_window(URL, force_browser=force_browser)
-
-    if _is_windowless():
-        # In windowless .exe/.lnk shortcut mode, let the background server keep running cleanly without tying up a launcher process
-        return
-
-    _safe_print(f"[提示] 如独立窗口显示异常，可直接在任意浏览器访问 {URL}；请将本黑色后台小窗最小化（关闭本黑框将退出后台）。")
-    try:
-        proc.wait()
-    except KeyboardInterrupt:
-        proc.terminate()
+    # Background server runs detached (`pythonw.exe` + `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) and auto-exits when the app window closes.
+    return
 
 
 if __name__ == "__main__":
