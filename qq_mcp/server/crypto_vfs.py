@@ -216,7 +216,24 @@ def discover_qqnt_db_dir(explicit: str = "") -> Path | None:
     ini = Path(r"C:\Users\Public\Documents\Tencent\QQ\UserDataInfo.ini")
     if ini.is_file():
         try:
-            txt = ini.read_bytes().decode("gbk", errors="replace")
+            ini_raw = ini.read_bytes()
+            txt = ""
+            if ini_raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in ini_raw[:64]:
+                for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+                    try:
+                        txt = ini_raw.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            if not txt:
+                for enc in ("utf-8-sig", "gb18030"):
+                    try:
+                        txt = ini_raw.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            if not txt:
+                txt = ini_raw.decode("utf-8", errors="replace")
             for line in txt.splitlines():
                 if line.startswith("UserDataSavePath="):
                     sp = line.split("=", 1)[1].strip()

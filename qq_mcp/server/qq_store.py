@@ -60,6 +60,61 @@ def _b2s(val: Any) -> str:
     return str(val).strip()
 
 
+def _msg_order_key(m: dict[str, Any]) -> tuple[int, int, int | str]:
+    mid_s = str(m.get("msg_id") or "")
+    is_dig = mid_s.isdigit()
+    return (int(m.get("create_time") or 0), 0 if is_dig else 1, int(mid_s) if is_dig else mid_s)
+
+
+def _fetch_rows_by_sorted_rowids(
+    mconn: Any,
+    table_name: str,
+    rowid_sql: str,
+    rowid_params: list[Any] | tuple[Any, ...],
+    *,
+    batch_size: int = 900,
+) -> list[tuple[Any, ...]]:
+    """Two-phase sequential HDD table lookup: covering-index rowid scan -> ascending rowid sort -> batched IN fetch."""
+    rids = [r[0] for r in mconn.execute(rowid_sql, rowid_params).fetchall()]
+    if not rids:
+        return []
+    rids.sort()
+    rows: list[tuple[Any, ...]] = []
+    for i in range(0, len(rids), batch_size):
+        batch = rids[i : i + batch_size]
+        placeholders = ",".join("?" * len(batch))
+        rows.extend(
+            mconn.execute(
+                f"SELECT {_MSG_COLS} FROM [{table_name}] WHERE rowid IN ({placeholders})",
+                batch,
+            ).fetchall()
+        )
+    return rows
+
+
+def _append_ts_filter_clauses(
+    clauses: list[str],
+    params: list[Any],
+    col: str,
+    start_ts: int | None,
+    end_ts: int | None,
+    *,
+    pad_sec: int = 0,
+) -> None:
+    """Append SQL time-range filter compatible with both 10-digit seconds and 13-digit milliseconds."""
+    s = max(0, start_ts - pad_sec) if start_ts is not None else None
+    e = (end_ts + pad_sec) if end_ts is not None else None
+    if s is not None and e is not None:
+        clauses.append(f'(("{col}" >= ? AND "{col}" <= ?) OR ("{col}" >= ? AND "{col}" <= ?))')
+        params.extend([s, e, s * 1000, e * 1000 + 999])
+    elif s is not None:
+        clauses.append(f'(("{col}" >= ? AND "{col}" < 10000000000) OR ("{col}" >= ?))')
+        params.extend([s, s * 1000])
+    elif e is not None:
+        clauses.append(f'(("{col}" <= ?) OR ("{col}" >= 10000000000 AND "{col}" <= ?))')
+        params.extend([e, e * 1000 + 999])
+
+
 def parse_period_or_range(
     period: str = "",
     start_time: str = "",
@@ -689,8 +744,8 @@ class QQReadonlyStore:
             "peer_uin": peer_uin,
             "peer_uid": peer_uid,
             "msg_id": str(msg_id),
-            "create_time": ts_i,
-            "time": datetime.fromtimestamp(ts_i).strftime("%Y-%m-%d %H:%M:%S"),
+            "create_time": self._safe_unix_sec(ts_i),
+            "time": self._safe_fmt_ts(ts_i),
             "sender_uin": s_uin,
             "sender_uid": s_uid,
             "sender_name": (self_name if is_self and (not s_name or s_name == self_uin) else s_name),
@@ -711,6 +766,30 @@ class QQReadonlyStore:
             "self_name": self_name,
         }
 
+    @staticmethod
+    def _safe_unix_sec(ts_val: Any, fallback: int = 0) -> int:
+        try:
+            ts = int(ts_val or 0)
+        except (ValueError, TypeError):
+            ts = 0
+        if ts > 10**11:
+            ts //= 1000
+        if ts <= 0 or ts > 32503680000:
+            if fallback > 0:
+                return QQReadonlyStore._safe_unix_sec(fallback, 0)
+            return 0
+        return ts
+
+    @staticmethod
+    def _safe_fmt_ts(ts_val: Any, fallback: int = 0) -> str:
+        safe_ts = QQReadonlyStore._safe_unix_sec(ts_val, fallback)
+        if safe_ts <= 0:
+            return ""
+        try:
+            return datetime.fromtimestamp(safe_ts).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            return ""
+
     def _hydrate_forward_items(
         self,
         raw_items: list[dict[str, Any]],
@@ -724,7 +803,7 @@ class QQReadonlyStore:
         out: list[dict[str, Any]] = []
         for it in raw_items:
             dec = it.get("decoded") or {}
-            fts = int(it.get("create_time") or parent_ts or 0)
+            fts = self._safe_unix_sec(it.get("create_time"), parent_ts)
             raw_sname = str(it.get("sender_name") or "").strip()
             suin = str(it.get("sender_uin") or "").strip()
             suid = str(it.get("sender_uid") or "").strip()
@@ -783,7 +862,7 @@ class QQReadonlyStore:
                 {
                     "msg_id": it.get("msg_id", ""),
                     "create_time": fts,
-                    "time": datetime.fromtimestamp(fts).strftime("%Y-%m-%d %H:%M:%S") if fts > 0 else "",
+                    "time": self._safe_fmt_ts(fts),
                     "sender_uin": e_uin,
                     "sender_uid": e_uid,
                     "sender_name": disp_name,
@@ -1015,14 +1094,14 @@ class QQReadonlyStore:
                     name = (rec["name"] if rec else "") or cid
                 if ql and ql not in name.lower() and ql not in cid.lower():
                     continue
-                ts_i = int(ts or 0)
+                ts_i = self._safe_unix_sec(ts)
                 sessions.append(
                     {
                         "chat_id": cid,
                         "name": name,
                         "is_group": is_group,
                         "last_timestamp": ts_i,
-                        "last_time": datetime.fromtimestamp(ts_i).strftime("%Y-%m-%d %H:%M:%S") if ts_i else "",
+                        "last_time": self._safe_fmt_ts(ts_i),
                     }
                 )
                 if len(sessions) >= cap:
@@ -1079,117 +1158,150 @@ class QQReadonlyStore:
         start_time: str = "",
         end_time: str = "",
     ) -> dict[str, Any]:
-        cap = max(1, min(3000, int(limit)))
+        cap = max(1, min(50000, int(limit)))
         off = max(0, int(offset))
         start_ts, end_ts = parse_period_or_range(period, start_time, end_time)
 
-        vfs, mconn, pconn, gconn, _keys = self._open_dbs()
-        try:
-            by_uid, by_uin = self._load_profile_maps(pconn)
-            group_map = self._load_group_map(gconn)
-            self_uin, self_uid, self_name = self._infer_self_identity(by_uin)
-            ctype, ckey, cname = self._resolve_chat_target(chat, by_uid, by_uin, group_map, mconn=mconn)
-            gcards = self._load_group_cards(gconn, group_code=ckey) if ctype == "group" else None
+        for _attempt in range(2):
+            vfs, mconn, pconn, gconn, _keys = self._open_dbs()
+            try:
+                by_uid, by_uin = self._load_profile_maps(pconn)
+                group_map = self._load_group_map(gconn)
+                self_uin, self_uid, self_name = self._infer_self_identity(by_uin)
+                ctype, ckey, cname = self._resolve_chat_target(chat, by_uid, by_uin, group_map, mconn=mconn)
+                gcards = self._load_group_cards(gconn, group_code=ckey) if ctype == "group" else None
 
-            collected: list[dict[str, Any]] = []
-            need = cap + off + 50
-            if ctype == "group":
-                has_40058 = self._table_has_column(mconn, "group_msg_table", "40058")
-                key_param = _int_or_str(ckey)
-                if (start_ts is not None or end_ts is not None) and has_40058:
-                    clauses = ['"40027"=?']
-                    params: list[Any] = [key_param]
-                    if start_ts is not None:
-                        clauses.append('"40058" >= ?')
-                        params.append(max(0, start_ts - 86400))
-                    if end_ts is not None:
-                        clauses.append('"40058" <= ?')
-                        params.append(end_ts + 86400)
-                    if start_ts is not None:
-                        clauses.append('"40050" >= ?')
-                        params.append(start_ts)
-                    if end_ts is not None:
-                        clauses.append('"40050" <= ?')
-                        params.append(end_ts)
-                    params.append(need)
-                    rows = mconn.execute(
-                        f'SELECT {_MSG_COLS} FROM group_msg_table WHERE {" AND ".join(clauses)} '
-                        f'ORDER BY "40058" DESC, "40003" DESC LIMIT ?',
-                        params,
-                    ).fetchall()
+                collected: list[dict[str, Any]] = []
+                need = cap + off + 50
+                if ctype == "group":
+                    has_40058 = self._table_has_column(mconn, "group_msg_table", "40058")
+                    key_param = _int_or_str(ckey)
+                    if start_ts is None and end_ts is None:
+                        # Covering index scan on idx40027_40003 + ascending rowid sequential fetch
+                        rows = _fetch_rows_by_sorted_rowids(
+                            mconn,
+                            "group_msg_table",
+                            'SELECT rowid FROM group_msg_table WHERE "40027"=? ORDER BY "40003" DESC LIMIT ?',
+                            (key_param, need),
+                        )
+                    elif has_40058:
+                        # Covering index scan on idx40027_40058 + ascending rowid sequential fetch
+                        clauses = ['"40027"=?']
+                        params: list[Any] = [key_param]
+                        _append_ts_filter_clauses(clauses, params, "40058", start_ts, end_ts, pad_sec=86400)
+                        params.append(need)
+                        rows = _fetch_rows_by_sorted_rowids(
+                            mconn,
+                            "group_msg_table",
+                            f'SELECT rowid FROM group_msg_table WHERE {" AND ".join(clauses)} ORDER BY "40058" DESC LIMIT ?',
+                            params,
+                        )
+                    else:
+                        clauses = ['"40027"=?']
+                        params = [key_param]
+                        _append_ts_filter_clauses(clauses, params, "40050", start_ts, end_ts, pad_sec=0)
+                        params.append(need)
+                        rows = _fetch_rows_by_sorted_rowids(
+                            mconn,
+                            "group_msg_table",
+                            f'SELECT rowid FROM group_msg_table WHERE {" AND ".join(clauses)} ORDER BY "40050" DESC LIMIT ?',
+                            params,
+                        )
                 else:
-                    rows = mconn.execute(
-                        f'SELECT {_MSG_COLS} FROM group_msg_table WHERE "40027"=? ORDER BY "40003" DESC LIMIT ?',
-                        (key_param, need),
-                    ).fetchall()
-            else:
-                uid_to_sid, uin_to_sid, _sid_to_peer = self._load_c2c_session_map(mconn)
-                target_rec = by_uid.get(ckey)
-                t_uin = target_rec["uin"] if target_rec else ""
-                sid = uid_to_sid.get(ckey) or (uin_to_sid.get(t_uin) if t_uin else None)
-                if sid is not None:
-                    clauses = ['"40027"=?']
-                    params = [sid]
-                    if start_ts is not None:
-                        clauses.append('"40050" >= ?')
-                        params.append(start_ts)
-                    if end_ts is not None:
-                        clauses.append('"40050" <= ?')
-                        params.append(end_ts)
-                    params.append(need)
-                    rows = mconn.execute(
-                        f'SELECT {_MSG_COLS} FROM c2c_msg_table WHERE {" AND ".join(clauses)} '
-                        f'ORDER BY "40050" DESC LIMIT ?',
-                        params,
-                    ).fetchall()
-                else:
-                    scan_n = max(4000, (cap + off) * 15)
-                    raw_rows = mconn.execute(
-                        f'SELECT {_MSG_COLS} FROM c2c_msg_table ORDER BY "40001" DESC LIMIT ?',
-                        (scan_n,),
-                    ).fetchall()
-                    rows = [
-                        r
-                        for r in raw_rows
-                        if _b2s(r[4]) == ckey or (t_uin and _b2s(r[6]) == t_uin)
-                    ]
+                    uid_to_sid, uin_to_sid, _sid_to_peer = self._load_c2c_session_map(mconn)
+                    target_rec = by_uid.get(ckey)
+                    t_uin = target_rec["uin"] if target_rec else ""
+                    sid = uid_to_sid.get(ckey) or (uin_to_sid.get(t_uin) if t_uin else None)
+                    if sid is not None:
+                        has_c2c_40058 = self._table_has_column(mconn, "c2c_msg_table", "40058")
+                        if start_ts is None and end_ts is None:
+                            rows = _fetch_rows_by_sorted_rowids(
+                                mconn,
+                                "c2c_msg_table",
+                                'SELECT rowid FROM c2c_msg_table WHERE "40027"=? ORDER BY "40003" DESC LIMIT ?',
+                                (sid, need),
+                            )
+                        elif has_c2c_40058:
+                            clauses = ['"40027"=?']
+                            params = [sid]
+                            _append_ts_filter_clauses(clauses, params, "40058", start_ts, end_ts, pad_sec=86400)
+                            params.append(need)
+                            rows = _fetch_rows_by_sorted_rowids(
+                                mconn,
+                                "c2c_msg_table",
+                                f'SELECT rowid FROM c2c_msg_table WHERE {" AND ".join(clauses)} ORDER BY "40058" DESC LIMIT ?',
+                                params,
+                            )
+                        else:
+                            clauses = ['"40027"=?']
+                            params = [sid]
+                            _append_ts_filter_clauses(clauses, params, "40050", start_ts, end_ts, pad_sec=0)
+                            params.append(need)
+                            rows = _fetch_rows_by_sorted_rowids(
+                                mconn,
+                                "c2c_msg_table",
+                                f'SELECT rowid FROM c2c_msg_table WHERE {" AND ".join(clauses)} ORDER BY "40050" DESC LIMIT ?',
+                                params,
+                            )
+                    else:
+                        scan_n = max(4000, (cap + off) * 15)
+                        raw_rows = mconn.execute(
+                            f'SELECT {_MSG_COLS} FROM c2c_msg_table ORDER BY "40001" DESC LIMIT ?',
+                            (scan_n,),
+                        ).fetchall()
+                        rows = [
+                            r
+                            for r in raw_rows
+                            if _b2s(r[4]) == ckey or (t_uin and _b2s(r[6]) == t_uin)
+                        ]
 
-            for r in rows:
-                ts_val = int(r[8] or 0)
-                if start_ts is not None and ts_val < start_ts:
-                    continue
-                if end_ts is not None and ts_val > end_ts:
-                    continue
-                item = self._row_to_message(
-                    r,
-                    chat_type=ctype,
-                    by_uid=by_uid,
-                    by_uin=by_uin,
-                    group_map=group_map,
-                    group_cards=gcards,
-                    self_uin=self_uin,
-                    self_uid=self_uid,
-                    self_name=self_name,
+                for r in rows:
+                    ts_val = self._safe_unix_sec(r[8])
+                    if start_ts is not None and ts_val < start_ts:
+                        continue
+                    if end_ts is not None and ts_val > end_ts:
+                        continue
+                    item = self._row_to_message(
+                        r,
+                        chat_type=ctype,
+                        by_uid=by_uid,
+                        by_uin=by_uin,
+                        group_map=group_map,
+                        group_cards=gcards,
+                        self_uin=self_uin,
+                        self_uid=self_uid,
+                        self_name=self_name,
+                    )
+                    if item:
+                        collected.append(item)
+
+                collected.sort(key=_msg_order_key, reverse=True)
+                has_more = len(collected) > off + cap
+                page = collected[off : off + cap]
+                page.sort(key=_msg_order_key)
+                return {
+                    "chat_id": (by_uid.get(ckey, {}).get("uin") or ckey) if ctype == "private" else ckey,
+                    "name": cname,
+                    "is_group": ctype == "group",
+                    "returned": len(page),
+                    "offset": off,
+                    "has_more": has_more,
+                    "next_offset": (off + cap) if has_more else None,
+                    "messages": page,
+                }
+            except Exception as exc:
+                is_transient_corrupt = (
+                    "CorruptError" in type(exc).__name__
+                    or "malformed" in str(exc).lower()
                 )
-                if item:
-                    collected.append(item)
-
-            collected.sort(key=lambda m: (int(m["create_time"]), m["msg_id"]), reverse=True)
-            has_more = len(collected) > off + cap
-            page = collected[off : off + cap]
-            page.sort(key=lambda m: (int(m["create_time"]), m["msg_id"]))
-            return {
-                "chat_id": (by_uid.get(ckey, {}).get("uin") or ckey) if ctype == "private" else ckey,
-                "name": cname,
-                "is_group": ctype == "group",
-                "returned": len(page),
-                "offset": off,
-                "has_more": has_more,
-                "next_offset": (off + cap) if has_more else None,
-                "messages": page,
-            }
-        finally:
-            self._close_dbs(vfs, mconn, pconn, gconn)
+                if _attempt == 0 and is_transient_corrupt:
+                    self._reset_cached_handles(close_all=True)
+                    time.sleep(0.08)
+                    continue
+                raise
+            finally:
+                self._close_dbs(vfs, mconn, pconn, gconn)
+        raise RuntimeError("get_messages retry exhausted")
 
     def get_context(self, chat: str, msg_id: str, before: int = 10, after: int = 10) -> dict[str, Any]:
         b_lim = max(0, min(50, int(before)))
@@ -1604,7 +1716,7 @@ class QQReadonlyStore:
                         for r in mconn.execute(f'SELECT {_MSG_COLS} FROM [{tbl}] ORDER BY "40001" DESC LIMIT 1500').fetchall():
                             _collect(r, ctype, require_text_match=True)
 
-            hits.sort(key=lambda m: (int(m["create_time"]), m["msg_id"]), reverse=True)
+            hits.sort(key=_msg_order_key, reverse=True)
             return {
                 "ok": True,
                 "profile": matched_profile,
@@ -2461,7 +2573,7 @@ class QQReadonlyStore:
                 break
             offset += batch_lim
 
-        all_msgs.sort(key=lambda m: (int(m["create_time"]), m["msg_id"]))
+        all_msgs.sort(key=_msg_order_key)
         self_uin = all_msgs[0]["self_uin"] if all_msgs else ""
         self_uid = all_msgs[0]["self_uid"] if all_msgs else ""
         self_name = all_msgs[0]["self_name"] if all_msgs else ""
@@ -2689,7 +2801,7 @@ class QQReadonlyStore:
             all_msgs.extend(batch)
             offset += len(batch)
 
-        all_msgs.sort(key=lambda m: (int(m["create_time"]), m["msg_id"]))
+        all_msgs.sort(key=_msg_order_key)
 
         # Optional auto-slice around SealDice `.log on`/`.log new` .. `.log off`/`.log end`
         sliced_info = None

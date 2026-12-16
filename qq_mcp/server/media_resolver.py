@@ -23,25 +23,84 @@ _MAX_MEDIA_CACHE = 8192
 
 # Short-lived directory existence cache (`dir_path` -> `(expires_at, exists)`) to avoid thousands of `os.path.isdir` calls
 _DIR_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
-_DIR_CACHE_TTL_SEC = 8.0
+_DIR_CACHE_TTL_SEC = 10.0
+
+# Per-directory `os.scandir()` MD5 hash index cache:
+# `norm_dir` -> `(expires_at_monotonic, mtime_ns, dict[md5_lower -> (priority, posix_path, variant_hint)] | None)`
+# Turns hundreds of thousands of random HDD `os.path.isfile()` probes into O(1) memory lookups (including negative hits!).
+_DIR_INDEX_CACHE: collections.OrderedDict[str, tuple[float, int, dict[str, tuple[int, str, str]] | None]] = collections.OrderedDict()
+_DIR_INDEX_TTL_SEC = 12.0
+_MAX_DIR_INDEX_CACHE = 256
 
 
 def clear_media_resolver_cache() -> None:
-    """Clear in-memory media MD5 and directory existence caches."""
+    """Clear in-memory media MD5, directory existence, and scandir index caches."""
     _MEDIA_MD5_CACHE.clear()
     _DIR_EXISTS_CACHE.clear()
+    _DIR_INDEX_CACHE.clear()
 
 
 def _fast_isdir(dir_str: str, now_m: float) -> bool:
     hit = _DIR_EXISTS_CACHE.get(dir_str)
     if hit is not None and now_m < hit[0]:
-        return True
+        return hit[1]
     ex = os.path.isdir(dir_str)
-    if ex:
-        if len(_DIR_EXISTS_CACHE) > 4096:
-            _DIR_EXISTS_CACHE.clear()
-        _DIR_EXISTS_CACHE[dir_str] = (now_m + _DIR_CACHE_TTL_SEC, True)
+    if len(_DIR_EXISTS_CACHE) > 4096:
+        _DIR_EXISTS_CACHE.clear()
+    _DIR_EXISTS_CACHE[dir_str] = (now_m + _DIR_CACHE_TTL_SEC, ex)
     return ex
+
+
+def _get_dir_md5_index(dir_str: str, now_m: float) -> dict[str, tuple[int, str, str]] | None:
+    """Return cached `md5_lower -> (prio, posix_path, variant_hint)` map for `dir_str` via single `os.scandir()`."""
+    key = os.path.normcase(dir_str)
+    cached = _DIR_INDEX_CACHE.get(key)
+    if cached is not None and now_m < cached[0]:
+        _DIR_INDEX_CACHE.move_to_end(key)
+        return cached[2]
+
+    try:
+        st = os.stat(dir_str)
+        mtime_ns = st.st_mtime_ns
+    except OSError:
+        _DIR_INDEX_CACHE[key] = (now_m + _DIR_INDEX_TTL_SEC, -1, None)
+        _DIR_INDEX_CACHE.move_to_end(key)
+        if len(_DIR_INDEX_CACHE) > _MAX_DIR_INDEX_CACHE:
+            _DIR_INDEX_CACHE.popitem(last=False)
+        return None
+
+    # If directory mtime hasn't changed, simply extend TTL without rescanning
+    if cached is not None and cached[1] == mtime_ns and cached[2] is not None:
+        _DIR_INDEX_CACHE[key] = (now_m + _DIR_INDEX_TTL_SEC, mtime_ns, cached[2])
+        _DIR_INDEX_CACHE.move_to_end(key)
+        return cached[2]
+
+    idx: dict[str, tuple[int, str, str]] = {}
+    try:
+        with os.scandir(dir_str) as it:
+            for entry in it:
+                name_low = entry.name.lower()
+                dot = name_low.rfind(".")
+                stem = name_low[:dot] if dot > 0 else name_low
+                if stem.endswith("_720"):
+                    md5_k, prio, vhint = stem[:-4], 1, "thumb_720"
+                elif stem.endswith("_0"):
+                    md5_k, prio, vhint = stem[:-2], 2, "thumb_0"
+                else:
+                    md5_k, prio, vhint = stem, 0, "plain"
+                if not md5_k:
+                    continue
+                prev = idx.get(md5_k)
+                if prev is None or prio < prev[0]:
+                    idx[md5_k] = (prio, _norm_posix(entry.path), vhint)
+    except OSError:
+        idx = {}
+
+    _DIR_INDEX_CACHE[key] = (now_m + _DIR_INDEX_TTL_SEC, mtime_ns, idx)
+    _DIR_INDEX_CACHE.move_to_end(key)
+    if len(_DIR_INDEX_CACHE) > _MAX_DIR_INDEX_CACHE:
+        _DIR_INDEX_CACHE.popitem(last=False)
+    return idx
 
 
 def _norm_posix(path_str: str) -> str:
@@ -64,17 +123,33 @@ def clean_ntos_path(raw_path: str, nt_data_dir: Path | None = None) -> str:
     return s
 
 
+def _safe_unix_sec(ts_val: Any) -> int:
+    try:
+        ts = int(ts_val or 0)
+    except (ValueError, TypeError):
+        return 0
+    if ts > 10**11:
+        ts //= 1000
+    if ts <= 0 or ts > 32503680000:
+        return 0
+    return ts
+
+
 def _month_candidates(ts_sec: int) -> list[str]:
     """Return likely `YYYY-MM` folder names around `ts_sec` without scanning directories."""
     months: list[str] = []
-    if ts_sec > 0:
-        dt = datetime.fromtimestamp(ts_sec)
-        y, m = dt.year, dt.month
-        months.append(f"{y:04d}-{m:02d}")
-        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
-        months.append(f"{ny:04d}-{nm:02d}")
-        py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
-        months.append(f"{py:04d}-{pm:02d}")
+    safe_ts = _safe_unix_sec(ts_sec)
+    if safe_ts > 0:
+        try:
+            dt = datetime.fromtimestamp(safe_ts)
+            y, m = dt.year, dt.month
+            months.append(f"{y:04d}-{m:02d}")
+            ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+            months.append(f"{ny:04d}-{nm:02d}")
+            py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
+            months.append(f"{py:04d}-{pm:02d}")
+        except (OSError, OverflowError, ValueError):
+            pass
     now_m = datetime.now().strftime("%Y-%m")
     if now_m not in months:
         months.append(now_m)
@@ -162,17 +237,17 @@ def resolve_qqnt_image(
                 if c_mdir:
                     for sub in ("Ori", "OriTemp"):
                         sdir = os.path.join(c_mdir, sub)
-                        if _fast_isdir(sdir, now_m):
-                            for ext in exts:
-                                cand_ori = os.path.join(sdir, f"{md5}{ext}")
-                                if os.path.isfile(cand_ori):
-                                    norm_ori = _norm_posix(cand_ori)
-                                    out["ori_path"] = norm_ori
-                                    out["local_path"] = norm_ori
-                                    out["thumb_path"] = c_snap["thumb_path"]
-                                    out["variant"] = "ori"
-                                    _store_cache(cache_key, now_m, c_mdir, out)
-                                    return out
+                        s_idx = _get_dir_md5_index(sdir, now_m)
+                        if s_idx is not None:
+                            hit_o = s_idx.get(md5)
+                            if hit_o is not None:
+                                norm_ori = hit_o[1]
+                                out["ori_path"] = norm_ori
+                                out["local_path"] = norm_ori
+                                out["thumb_path"] = c_snap["thumb_path"]
+                                out["variant"] = "ori"
+                                _store_cache(cache_key, now_m, c_mdir, out)
+                                return out
                 if age <= 15.0 and os.path.isfile(c_lp):
                     out.update(c_snap)
                     # Refresh timestamp slightly so repeated stickers in this new extraction share the upgrade check
@@ -215,34 +290,30 @@ def resolve_qqnt_image(
             continue
         for sub in ("Ori", "OriTemp"):
             sdir = os.path.join(mdir, sub)
-            if not _fast_isdir(sdir, now_m):
-                continue
-            for ext in exts:
-                p_str = os.path.join(sdir, f"{md5}{ext}")
-                if os.path.isfile(p_str):
-                    norm = _norm_posix(p_str)
+            s_idx = _get_dir_md5_index(sdir, now_m)
+            if s_idx is not None:
+                hit_o = s_idx.get(md5)
+                if hit_o is not None:
+                    norm = hit_o[1]
                     out["ori_path"] = norm
                     out["local_path"] = norm
                     out["variant"] = "ori"
                     _store_cache(cache_key, now_m, mdir, out)
                     return out
         tdir = os.path.join(mdir, "Thumb")
-        if not out["thumb_path"] and _fast_isdir(tdir, now_m):
-            for suffix, vtag in (("_720", "thumb_720"), ("_0", "thumb_0"), ("", "thumb")):
-                for ext in exts:
-                    tp_str = os.path.join(tdir, f"{md5}{suffix}{ext}")
-                    if os.path.isfile(tp_str):
-                        out["thumb_path"] = _norm_posix(tp_str)
-                        out["variant"] = vtag
-                        break
-                if out["thumb_path"]:
-                    break
+        if not out["thumb_path"]:
+            t_idx = _get_dir_md5_index(tdir, now_m)
+            if t_idx is not None:
+                hit_t = t_idx.get(md5)
+                if hit_t is not None:
+                    out["thumb_path"] = hit_t[1]
+                    out["variant"] = "thumb" if hit_t[2] == "plain" else hit_t[2]
         if out["thumb_path"]:
             out["local_path"] = out["thumb_path"]
             _store_cache(cache_key, now_m, mdir, out)
             return out
 
-    # 3. Check Emoji folders (personal_emoji & emoji-recv) for custom stickers
+    # 3. Check Emoji folders (personal_emoji & emoji-recv) for custom stickers via O(1) scandir index
     emoji_root = os.path.join(nt_dir_str, "Emoji")
     if _fast_isdir(emoji_root, now_m):
         base_dirs = [os.path.join(emoji_root, "personal_emoji")] + [
@@ -253,21 +324,19 @@ def resolve_qqnt_image(
                 continue
             for sub, vtag in (("Ori", "emoji_ori"), ("Thumb", "emoji_thumb")):
                 sdir = os.path.join(base_dir, sub)
-                if not _fast_isdir(sdir, now_m):
-                    continue
-                for suffix in ("", "_0", "_720"):
-                    for ext in exts:
-                        ep_str = os.path.join(sdir, f"{md5}{suffix}{ext}")
-                        if os.path.isfile(ep_str):
-                            norm = _norm_posix(ep_str)
-                            out["local_path"] = norm
-                            if sub == "Ori":
-                                out["ori_path"] = norm
-                            else:
-                                out["thumb_path"] = norm
-                            out["variant"] = vtag
-                            _store_cache(cache_key, now_m, base_dir, out)
-                            return out
+                e_idx = _get_dir_md5_index(sdir, now_m)
+                if e_idx is not None:
+                    hit_e = e_idx.get(md5)
+                    if hit_e is not None:
+                        norm = hit_e[1]
+                        out["local_path"] = norm
+                        if sub == "Ori":
+                            out["ori_path"] = norm
+                        else:
+                            out["thumb_path"] = norm
+                        out["variant"] = vtag
+                        _store_cache(cache_key, now_m, base_dir, out)
+                        return out
 
     if out["thumb_path"]:
         out["local_path"] = out["thumb_path"]
