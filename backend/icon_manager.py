@@ -11,8 +11,10 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,8 @@ ICON_LIBRARY_DIR = STUDIO_ROOT / "图标库"
 ICON_PNG_PATH = CONFIG_DIR / "app_icon.png"
 ICON_ICO_PATH = CONFIG_DIR / "app_icon.ico"
 ICON_META_PATH = CONFIG_DIR / "icon_meta.json"
+ICON_DISMISSED_PATH = CONFIG_DIR / "icon_library_dismissed.json"
+_ICON_FILE_LOCK = threading.RLock()
 
 VENV_PYTHONW = WORKSPACE_ROOT / "qq-trpg-mcp" / ".venv" / "Scripts" / "pythonw.exe"
 VENV_PYTHON = WORKSPACE_ROOT / "qq-trpg-mcp" / ".venv" / "Scripts" / "python.exe"
@@ -36,8 +40,11 @@ LEGACY_SHORTCUT_NAMES = ("艾尔伊斯·跑团工作台.lnk",)
 # Include 20x20 & 40x40 for 125% DPI Windows scaling, 24x24 & 48x48 for 150% DPI, 16x16 & 32x32 for 100% DPI
 ICO_SIZES = [(16, 16), (20, 20), (24, 24), (32, 32), (40, 40), (48, 48), (64, 64), (128, 128), (256, 256)]
 
-# Keep alive the most recent Win32 HICON handles so Windows taskbar never reads a freed handle
+# Keep alive the active Win32 HICON handles (and destroy retired ones) so Windows taskbar never leaks GDI handles or reads a freed handle
 _LIVE_HICONS: list[int] = []
+_HICON_CACHE_LOCK = threading.Lock()
+_CACHED_HICON_SPEC: tuple[Any, ...] | None = None
+_CACHED_HICON_PAIR: tuple[int, int] = (0, 0)
 
 
 def _bleed_rgb_into_transparent_pixels(im_rgba: Image.Image) -> Image.Image:
@@ -129,10 +136,15 @@ def _generate_default_emblem(size: int = 512) -> Image.Image:
 def _normalize_to_square_rgba(raw_bytes: bytes, canvas_size: int = 512) -> Image.Image:
     """Decode any uploaded image format, center-crop 1:1 without distortion, and output antialiased RGBA."""
     with Image.open(io.BytesIO(raw_bytes)) as src:
+        sw, sh = src.size
+        if sw <= 0 or sh <= 0 or sw * sh > 36_000_000:
+            raise ValueError("图片分辨率过大（上限 3600 万像素），请裁剪或缩小后重试")
         im = ImageOps.exif_transpose(src)
         # If animated GIF, take first visible frame
         if getattr(im, "is_animated", False):
             im.seek(0)
+        if im.mode in ("I;16", "I;16L", "I;16B", "I"):
+            im = im.point(lambda p: p * (1.0 / 256.0)).convert("L")
         im = im.convert("RGBA")
         w, h = im.size
         side = min(w, h)
@@ -144,33 +156,42 @@ def _normalize_to_square_rgba(raw_bytes: bytes, canvas_size: int = 512) -> Image
 
 
 def _write_icon_files(square_512: Image.Image, *, is_custom: bool) -> dict[str, Any]:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    with _ICON_FILE_LOCK:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        ICONS_DIR.mkdir(parents=True, exist_ok=True)
 
-    ver = int(time.time() * 1000)
-    png_256 = square_512.resize((256, 256), Image.Resampling.LANCZOS)
-    png_256.save(ICON_PNG_PATH, format="PNG")
+        ver = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}"
+        png_256 = square_512.resize((256, 256), Image.Resampling.LANCZOS)
+        png_256.save(ICON_PNG_PATH, format="PNG")
 
-    versioned_ico = ICONS_DIR / f"app_icon_{ver}.ico"
-    square_512.save(ICON_ICO_PATH, format="ICO", sizes=ICO_SIZES)
-    square_512.save(versioned_ico, format="ICO", sizes=ICO_SIZES)
+        versioned_ico = ICONS_DIR / f"app_icon_{ver}.ico"
+        square_512.save(ICON_ICO_PATH, format="ICO", sizes=ICO_SIZES)
+        square_512.save(versioned_ico, format="ICO", sizes=ICO_SIZES)
 
-    # Clean up old versioned .ico files so folder stays neat (keep latest 2 in case Explorer holds a brief read handle)
-    old_icos = sorted(ICONS_DIR.glob("app_icon_*.ico"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old_p in old_icos[2:]:
-        try:
-            old_p.unlink()
-        except OSError:
-            pass
+        # Clean up old versioned .ico files safely under lock (keep latest 2 in case Explorer holds a brief read handle)
+        def _safe_mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
 
-    meta = {
-        "version": ver,
-        "is_custom": is_custom,
-        "png_path": str(ICON_PNG_PATH.resolve()),
-        "ico_path": str(versioned_ico.resolve()),
-    }
-    ICON_META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return meta
+        old_icos = sorted(ICONS_DIR.glob("app_icon_*.ico"), key=_safe_mtime, reverse=True)
+        for old_p in old_icos[2:]:
+            if old_p == versioned_ico:
+                continue
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        meta = {
+            "version": ver,
+            "is_custom": is_custom,
+            "png_path": str(ICON_PNG_PATH.resolve()),
+            "ico_path": str(versioned_ico.resolve()),
+        }
+        ICON_META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return meta
 
 
 def get_icon_meta() -> dict[str, Any]:
@@ -183,6 +204,20 @@ def get_icon_meta() -> dict[str, Any]:
                 return meta
         except Exception:
             pass
+    # If pre-packaged default `app_icon.png` + `app_icon.ico` already exist (e.g. fresh portable unpack),
+    # initialize `icon_meta.json` directly without triggering a redundant `csc.exe` rebuild on first launch.
+    if ICON_PNG_PATH.is_file() and ICON_ICO_PATH.is_file():
+        meta = {
+            "version": f"init_{int(ICON_ICO_PATH.stat().st_mtime)}",
+            "is_custom": False,
+            "png_path": str(ICON_PNG_PATH.resolve()),
+            "ico_path": str(ICON_ICO_PATH.resolve()),
+        }
+        try:
+            ICON_META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        return meta
     default_im = _generate_default_emblem(512)
     meta = _write_icon_files(default_im, is_custom=False)
     sync_shortcuts_and_taskbar(Path(meta["ico_path"]))
@@ -330,6 +365,7 @@ def sync_running_window_icon(ico_path: Path | None = None) -> int:
     ICON_SMALL = 0
     ICON_BIG = 1
 
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.LoadImageW.argtypes = [
         wintypes.HINSTANCE,
         wintypes.LPCWSTR,
@@ -339,8 +375,22 @@ def sync_running_window_icon(ico_path: Path | None = None) -> int:
         wintypes.UINT,
     ]
     user32.LoadImageW.restype = wintypes.HANDLE
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
 
     SM_CXICON, SM_CYICON = 11, 12
     SM_CXSMICON, SM_CYSMICON = 49, 50
@@ -349,42 +399,65 @@ def sync_running_window_icon(ico_path: Path | None = None) -> int:
     cx_sm = user32.GetSystemMetrics(SM_CXSMICON) or 16
     cy_sm = user32.GetSystemMetrics(SM_CYSMICON) or 16
 
-    ico_str = str(ico_path.resolve())
-    # Load straight-alpha Win32 HICON at exact DPI system icon metrics (overrides Chromium's double-premultiplied SkBitmap HICON!)
-    hicon_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE)
-    hicon_sm = user32.LoadImageW(None, ico_str, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE)
-    if not hicon_big and not hicon_sm:
+    resolved_ico = ico_path.resolve()
+    ico_str = str(resolved_ico)
+    try:
+        st = resolved_ico.stat()
+        spec_key = (ico_str, st.st_mtime_ns, st.st_size, cx_big, cy_big, cx_sm, cy_sm)
+    except OSError:
         return 0
 
-    if hicon_big:
-        _LIVE_HICONS.append(int(hicon_big))
-    if hicon_sm:
-        _LIVE_HICONS.append(int(hicon_sm))
+    global _CACHED_HICON_SPEC, _CACHED_HICON_PAIR
+    with _HICON_CACHE_LOCK:
+        if _CACHED_HICON_SPEC == spec_key and (_CACHED_HICON_PAIR[0] or _CACHED_HICON_PAIR[1]):
+            hicon_big, hicon_sm = _CACHED_HICON_PAIR
+        else:
+            # Load straight-alpha Win32 HICON at exact DPI system icon metrics
+            raw_big = user32.LoadImageW(None, ico_str, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE)
+            raw_sm = user32.LoadImageW(None, ico_str, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE)
+            hicon_big = int(raw_big) if raw_big else 0
+            hicon_sm = int(raw_sm) if raw_sm else 0
+            if not hicon_big and not hicon_sm:
+                return 0
+            _CACHED_HICON_SPEC = spec_key
+            _CACHED_HICON_PAIR = (hicon_big, hicon_sm)
+            if hicon_big:
+                _LIVE_HICONS.append(hicon_big)
+            if hicon_sm:
+                _LIVE_HICONS.append(hicon_sm)
+            # Retain current + immediately previous pair (max 4 HICONs); destroy older retired handles to prevent GDI leaks!
+            while len(_LIVE_HICONS) > 4:
+                old_h = _LIVE_HICONS.pop(0)
+                if old_h and old_h not in _CACHED_HICON_PAIR:
+                    try:
+                        user32.DestroyIcon(wintypes.HICON(old_h))
+                    except Exception:
+                        pass
 
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     updated_count = 0
 
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
         nonlocal updated_count
-        if not user32.IsWindowVisible(hwnd):
+        w_hwnd = wintypes.HWND(hwnd)
+        if not user32.IsWindowVisible(w_hwnd):
             return True
-        ln = user32.GetWindowTextLengthW(hwnd)
+        ln = user32.GetWindowTextLengthW(w_hwnd)
         if ln <= 0:
             return True
         buf = ctypes.create_unicode_buffer(ln + 1)
-        user32.GetWindowTextW(hwnd, buf, ln + 1)
+        user32.GetWindowTextW(w_hwnd, buf, ln + 1)
         title = buf.value
         # Match ONLY our standalone `--app` Studio window, never regular browser tabs (e.g. GitHub repo pages) or IDEs
         from backend.window_guard import is_studio_window_title
 
         if is_studio_window_title(title):
             cbuf = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(hwnd, cbuf, 128)
+            user32.GetClassNameW(w_hwnd, cbuf, 128)
             if cbuf.value == "Chrome_WidgetWin_1":
                 if hicon_big:
-                    user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
+                    user32.SendMessageW(w_hwnd, WM_SETICON, ICON_BIG, wintypes.LPARAM(hicon_big))
                 if hicon_sm:
-                    user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_sm)
+                    user32.SendMessageW(w_hwnd, WM_SETICON, ICON_SMALL, wintypes.LPARAM(hicon_sm))
                 updated_count += 1
         return True
 
@@ -437,55 +510,113 @@ def sync_shortcuts_and_taskbar(ico_path: Path) -> dict[str, Any]:
     _try_rebuild_native_launcher_exe(ico_path)
     shortcuts = sync_windows_shortcuts(ico_path)
     windows_updated = sync_running_window_icon(ico_path)
+    try:
+        from backend.window_guard import refresh_tray_icon
+
+        refresh_tray_icon()
+    except Exception:
+        pass
     return {
         "shortcuts": shortcuts,
         "windows_updated": windows_updated,
     }
 
 
-def ensure_icon_library_seeded() -> Path:
-    """确保本地 `图标库/` 目录存在；初始化跑团常用基础预设图标，并归档用户现有自定义主图标方便直接复用。"""
-    ICON_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-    if ICON_META_PATH.is_file() and ICON_PNG_PATH.is_file():
+def _load_dismissed_icons() -> set[str]:
+    if ICON_DISMISSED_PATH.is_file():
         try:
-            meta = json.loads(ICON_META_PATH.read_text(encoding="utf-8"))
-            if meta.get("is_custom"):
-                save_bytes_to_icon_library(ICON_PNG_PATH.read_bytes(), "当前软件主图标.png")
+            raw = json.loads(ICON_DISMISSED_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return {str(x) for x in raw if isinstance(x, str) and x.strip()}
         except Exception:
             pass
-    try:
-        from backend.preset_icons import ensure_preset_icons
+    return set()
 
-        ensure_preset_icons(ICON_LIBRARY_DIR)
-    except Exception:
-        pass
+
+def _save_dismissed_icons(names: set[str]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_p = ICON_DISMISSED_PATH.with_name(f".{ICON_DISMISSED_PATH.name}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp_p.write_text(json.dumps(sorted(names), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_p, ICON_DISMISSED_PATH)
+
+
+def mark_icon_dismissed(file_name: str) -> None:
+    """Remember user-deleted preset/seeded icons so `list_icon_library()` never resurrects them."""
+    clean = Path(file_name or "").name
+    if not clean:
+        return
+    with _ICON_FILE_LOCK:
+        dismissed = _load_dismissed_icons()
+        if clean not in dismissed:
+            dismissed.add(clean)
+            _save_dismissed_icons(dismissed)
+
+
+def ensure_icon_library_seeded() -> Path:
+    """确保本地 `图标库/` 目录存在；初始化跑团常用基础预设图标，并归档用户现有自定义主图标方便直接复用。"""
+    with _ICON_FILE_LOCK:
+        ICON_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+        dismissed = _load_dismissed_icons()
+        if ICON_META_PATH.is_file() and ICON_PNG_PATH.is_file():
+            try:
+                meta = json.loads(ICON_META_PATH.read_text(encoding="utf-8"))
+                if meta.get("is_custom"):
+                    save_bytes_to_icon_library(
+                        ICON_PNG_PATH.read_bytes(),
+                        "当前软件主图标.png",
+                        respect_dismissed=True,
+                    )
+            except Exception:
+                pass
+        try:
+            from backend.preset_icons import ensure_preset_icons
+
+            ensure_preset_icons(ICON_LIBRARY_DIR, dismissed_names=dismissed)
+        except Exception:
+            pass
     return ICON_LIBRARY_DIR
 
 
-def save_bytes_to_icon_library(raw_bytes: bytes, orig_name: str = "icon.png") -> dict[str, Any]:
+def save_bytes_to_icon_library(
+    raw_bytes: bytes,
+    orig_name: str = "icon.png",
+    *,
+    respect_dismissed: bool = False,
+) -> dict[str, Any]:
     """将任意上传或裁剪后的图片标准化为高清圆角图标并存入 `图标库/`（相同画面自动去重复用）。"""
-    ICON_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
     square_256 = _normalize_to_square_rgba(raw_bytes, canvas_size=256)
     digest10 = hashlib.sha256(square_256.tobytes()).hexdigest()[:10]
-
-    for existing in ICON_LIBRARY_DIR.glob(f"*_h{digest10}.png"):
-        if existing.is_file():
-            try:
-                os.utime(existing, None)
-            except OSError:
-                pass
-            return {
-                "file_name": existing.name,
-                "url": f"/api/icon-library/img/{urllib.parse.quote(existing.name)}",
-                "deduped": True,
-            }
-
     raw_stem = Path(orig_name or "icon").stem
     clean_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", raw_stem).strip("._")
     clean_stem = re.sub(r"_h[0-9a-f]{10}$", "", clean_stem)[:28] or "自定义图标"
     fname = f"{clean_stem}_h{digest10}.png"
-    dst = ICON_LIBRARY_DIR / fname
-    square_256.save(dst, format="PNG")
+
+    with _ICON_FILE_LOCK:
+        ICON_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+        dismissed = _load_dismissed_icons()
+        if respect_dismissed and fname in dismissed:
+            return {
+                "file_name": fname,
+                "url": f"/api/icon-library/img/{urllib.parse.quote(fname)}",
+                "deduped": True,
+                "skipped_dismissed": True,
+            }
+        for existing in ICON_LIBRARY_DIR.glob(f"*_h{digest10}.png"):
+            if existing.is_file():
+                try:
+                    os.utime(existing, None)
+                except OSError:
+                    pass
+                return {
+                    "file_name": existing.name,
+                    "url": f"/api/icon-library/img/{urllib.parse.quote(existing.name)}",
+                    "deduped": True,
+                }
+        if not respect_dismissed and fname in dismissed:
+            dismissed.discard(fname)
+            _save_dismissed_icons(dismissed)
+        dst = ICON_LIBRARY_DIR / fname
+        square_256.save(dst, format="PNG")
     return {
         "file_name": fname,
         "url": f"/api/icon-library/img/{urllib.parse.quote(fname)}",

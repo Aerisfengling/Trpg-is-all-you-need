@@ -118,11 +118,15 @@ def prepare_optimized_embed_image(
         from PIL import Image, ImageOps
 
         with Image.open(src_path) as im_raw:
+            sw, sh = im_raw.size
+            if sw <= 0 or sh <= 0 or sw * sh > 36_000_000:
+                return src_path, mime, true_ext, is_gif
             # Skip multi-frame animated WebP/APNG so animations stay intact
             if getattr(im_raw, "is_animated", False) and getattr(im_raw, "n_frames", 1) > 1:
                 return src_path, mime, true_ext, True
 
             im = ImageOps.exif_transpose(im_raw)
+            im = _normalize_pil_16bit(im)
             w, h = im.size
             if max(w, h) > max_dim:
                 im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
@@ -168,15 +172,35 @@ def _stream_file_as_mime_base64(src_path: Path, out_fp: BinaryIO) -> None:
             out_fp.write(b64_chunk)
 
 
+_HEX6_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_HEX3_RE = re.compile(r"^#?([0-9a-fA-F]{3})$")
+
+
+def _normalize_pil_16bit(im: Any) -> Any:
+    """Scale 16-bit grayscale images (`I;16` / `I`) down to 8-bit `L` before RGBA/RGB conversion."""
+    if getattr(im, "mode", "") in ("I;16", "I;16L", "I;16B", "I"):
+        return im.point(lambda p: p * (1.0 / 256.0)).convert("L")
+    return im
+
+
+def _sanitize_hex_color(raw: Any, fallback: str = "#2563eb") -> str:
+    """Strictly validate hex color (`#rgb` or `#rrggbb`) to eliminate HTML/CSS attribute injection."""
+    s = str(raw or "").strip()
+    m6 = _HEX6_RE.match(s)
+    if m6:
+        return f"#{m6.group(1).lower()}"
+    m3 = _HEX3_RE.match(s)
+    if m3:
+        a, b, c = m3.group(1).lower()
+        return f"#{a}{a}{b}{b}{c}{c}"
+    return fallback
+
+
 def _ensure_readable_on_theme(hex_col: str, dark_theme: bool) -> str:
     """Adjust overly pale pastel colors on white theme or overly dark colors on dark theme."""
-    h = (hex_col or "#2563eb").lstrip("#")
-    if len(h) != 6:
-        return hex_col
-    try:
-        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    except ValueError:
-        return hex_col
+    safe_col = _sanitize_hex_color(hex_col, "#2563eb")
+    h = safe_col.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     if not dark_theme and lum > 175:
         r, g, b = int(r * 0.52), int(g * 0.52), int(b * 0.58)
@@ -184,13 +208,16 @@ def _ensure_readable_on_theme(hex_col: str, dark_theme: bool) -> str:
     if dark_theme and lum < 85:
         r, g, b = min(255, r + 110), min(255, g + 110), min(255, b + 110)
         return f"#{r:02x}{g:02x}{b:02x}"
-    return f"#{h}"
+    return safe_col
 
 
 _DICE_CRIT_RE = re.compile(r"(大成功|极限成功|双10|\[7\+7\]|\[8\+8\]|\[10\+10\])")
 _DICE_FUMBLE_RE = re.compile(r"(大失败|\[1\+1\])")
 _DICE_ROLL_RE = re.compile(r"(^[.。]r\S*|掷出了|检定|暗骰|豁免|先攻)")
-_RAW_CMD_TRIGGER_RE = re.compile(r"^[.。]\s*(?:r|ra|rc|rd|rh|rb|rp|sc|st|nn|en|ri|init|li|ti|jrrp|help|bot|log)\b", re.IGNORECASE)
+_RAW_CMD_TRIGGER_RE = re.compile(
+    r"^[.。]\s*(?:init|jrrp|help|bot|log|ra|rc|rd|rh|rb|rp|sc|st|nn|en|ri|li|ti|r)(?![A-Za-z_])",
+    re.IGNORECASE,
+)
 
 
 def is_raw_dice_command_line(txt: str) -> bool:
@@ -201,36 +228,72 @@ def is_raw_dice_command_line(txt: str) -> bool:
     return bool(_RAW_CMD_TRIGGER_RE.match(s))
 
 
+_CN_PUNCT_PROTECT_RE = re.compile(r"(`[^`]+`|https?://\S+)")
+
+
+def _normalize_cn_punct_segment(seg: str) -> str:
+    s = re.sub(r"\.{3,}", "……", seg)
+    chars = list(s)
+    open_idx: int | None = None
+    for i, ch in enumerate(chars):
+        if ch != '"':
+            continue
+        if open_idx is None:
+            # Skip inch marks like 27" directly following a digit when not closing an open quote
+            if i > 0 and chars[i - 1].isdigit():
+                continue
+            open_idx = i
+        else:
+            chars[open_idx] = "「"
+            chars[i] = "」"
+            open_idx = None
+    return "".join(chars)
+
+
 def normalize_chinese_punctuation(txt: str) -> str:
-    """#11: Safely normalize straight ASCII quotes and ellipsis into clean Chinese typography (`「...」` & `……`)."""
+    """#11: Safely normalize paired straight ASCII quotes and ellipsis into Chinese typography while skipping code/URLs/inch marks."""
     if not txt:
         return txt
-    s = re.sub(r"\.{3,}", "……", txt)
-    out: list[str] = []
-    open_q = True
-    for ch in s:
-        if ch == '"':
-            out.append("「" if open_q else "」")
-            open_q = not open_q
-        else:
-            out.append(ch)
-    return "".join(out)
+    parts = _CN_PUNCT_PROTECT_RE.split(txt)
+    for idx in range(0, len(parts), 2):
+        if parts[idx]:
+            parts[idx] = _normalize_cn_punct_segment(parts[idx])
+    return "".join(parts)
+
+
+_MULTI_GRP_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*(.+)$")
 
 
 def assign_speaker_colors(speakers: list[str], saved_colors: dict[str, str]) -> dict[str, str]:
-    """Assign deterministic per-character hex colors while honoring per-group saved preferences."""
-    out = dict(saved_colors)
+    """Assign deterministic per-character hex colors while honoring per-group saved preferences (including `[群名] 角色` multi-group prefixes)."""
+    out: dict[str, str] = {}
+    base_assigned: dict[str, str] = {}
+    for k, v in (saved_colors or {}).items():
+        clean_v = _sanitize_hex_color(v, "")
+        if clean_v:
+            out[k] = clean_v
+            base_assigned[k] = clean_v
+            m_k = _MULTI_GRP_PREFIX_RE.match(k)
+            if m_k:
+                base_assigned.setdefault(m_k.group(1).strip(), clean_v)
     idx = 0
     for spk in speakers:
         if spk not in out or not out[spk]:
-            up = spk.upper()
-            if any(k in spk for k in ("骰", "Dice", "dice")):
-                out[spk] = "#b45309"
-            elif up in ("GM", "KP", "DM") or any(k in spk for k in ("旁白", "主持", "[GM]", "【GM】", "[KP]", "【KP】")):
-                out[spk] = "#334155"
+            m_pref = _MULTI_GRP_PREFIX_RE.match(spk)
+            base_spk = m_pref.group(1).strip() if m_pref else spk
+            if base_spk in base_assigned:
+                out[spk] = base_assigned[base_spk]
+                continue
+            up = base_spk.upper()
+            if any(k in base_spk for k in ("骰", "Dice", "dice")):
+                col = "#b45309"
+            elif up in ("GM", "KP", "DM") or any(k in base_spk for k in ("旁白", "主持", "[GM]", "【GM】", "[KP]", "【KP】")):
+                col = "#334155"
             else:
-                out[spk] = DEFAULT_PALETTE[idx % len(DEFAULT_PALETTE)]
+                col = DEFAULT_PALETTE[idx % len(DEFAULT_PALETTE)]
                 idx += 1
+            out[spk] = col
+            base_assigned.setdefault(base_spk, col)
     return out
 
 
@@ -272,7 +335,15 @@ def archive_session_images(
             continue
         if min_bytes > 0 and sz < min_bytes:
             continue
-        md5 = str(im.get("md5") or src.stem).lower()
+        # Always hash actual file bytes so colliding/spoofed message metadata md5 never overwrites distinct images
+        try:
+            h_md5 = hashlib.md5()
+            with src.open("rb") as rfp:
+                for chunk in iter(lambda: rfp.read(65536), b""):
+                    h_md5.update(chunk)
+            md5 = h_md5.hexdigest()
+        except OSError:
+            md5 = hashlib.md5(f"{src.resolve()}|{sz}".encode("utf-8", errors="ignore")).hexdigest()
         _mime, true_ext, _is_gif = detect_image_mime_and_ext(src)
         dst_name = f"{md5}{true_ext}"
         dst = assets_dir / dst_name
@@ -310,6 +381,7 @@ def _iter_rich_html_log_chunks(
     warm_theme: bool = False,
     hide_raw_commands: bool = False,
     hide_timestamps: bool = False,
+    hide_qq_uin: bool = True,
     highlight_dice_badges: bool = True,
     normalize_cn_punct: bool = False,
     include_private_whispers: bool = True,
@@ -342,16 +414,37 @@ def _iter_rich_html_log_chunks(
 
     is_mhtml = mhtml_file_collector is not None
     seen_mhtml_map: dict[str, str] = {}
+
+    def _fmt_spk_uin(name_s: str, msg_obj: dict[str, Any]) -> str:
+        if hide_qq_uin:
+            return name_s
+        u_s = str(msg_obj.get("sender_uin") or "").strip()
+        return f"{name_s}(QQ:{u_s})" if u_s else name_s
     # Deduplicated single-file offline image pack: `dedup_key -> (pack_id, effective_path, mime)`
     dedup_embed_pack: dict[str, tuple[str, Path, str]] = {}
     seen_local_uri_map: dict[str, tuple[str, bool]] = {}
+    real_file_md5_cache: dict[str, str] = {}
+
+    def _file_content_dedup_key(path_obj: Path, fallback_lp: str) -> str:
+        if fallback_lp in real_file_md5_cache:
+            return real_file_md5_cache[fallback_lp]
+        try:
+            h_md5 = hashlib.md5()
+            with path_obj.open("rb") as rfp:
+                for chunk in iter(lambda: rfp.read(65536), b""):
+                    h_md5.update(chunk)
+            key = h_md5.hexdigest()
+        except OSError:
+            key = fallback_lp
+        real_file_md5_cache[fallback_lp] = key
+        return key
 
     def _resolve_img_tag(im: dict[str, Any], max_large: str = "520px") -> str:
         lp = str(im.get("local_path") or "").strip()
         if not lp:
             return '<span class="missing-img">[未缓存原图]</span>'
         p = Path(lp)
-        dedup_k = str(im.get("md5") or "").strip().lower() or lp
+        dedup_k = _file_content_dedup_key(p, lp) if p.is_file() else (str(im.get("md5") or "").strip().lower() or lp)
         src_attr = ""
         pack_key_attr = ""
         is_gif = False
@@ -414,30 +507,38 @@ def _iter_rich_html_log_chunks(
         f_prev = fwd.get("preview_lines") or []
         f_cnt = int(fwd.get("count") or len(f_msgs) or len(f_prev))
 
-        prev_html = "".join(
-            f'<div class="fwd-prev-line">{html.escape(str(line))}</div>'
-            for line in (f_prev[:4] if f_prev else [f"{m.get('sender_name','群成员')}: {(m.get('text') or '')[:60]}" for m in f_msgs[:4]])
-        )
-
         inner_rows: list[str] = []
+        filtered_prev_lines: list[str] = []
         if f_msgs:
             for sm in f_msgs:
                 s_full = sm.get("sender_name") or sm.get("sender_uin") or "群成员"
                 s_base, _ = parse_card_fn(s_full)
                 s_clean = s_base or s_full
+                s_imgs_list = sm.get("images") or []
+                s_has_fwd = isinstance(sm.get("forward"), dict)
+                s_raw_txt = sm.get("text") or ""
+                if hide_raw_commands and not s_imgs_list and not s_has_fwd and is_raw_dice_command_line(s_raw_txt):
+                    continue
+                if filter_mode == "ic_only" and not s_imgs_list and not s_has_fwd and not is_exempt_fn(sm, s_clean, exempt_list) and is_ooc_fn(s_raw_txt):
+                    continue
+                if filter_mode == "media_only" and not s_imgs_list and not s_has_fwd:
+                    continue
                 s_col = _ensure_readable_on_theme(speaker_colors.get(s_clean, "#0284c7"), dark_theme)
-                s_disp = s_clean if speaker_style == "clean_name" else s_full
+                s_disp = _fmt_spk_uin(s_clean if speaker_style == "clean_name" else s_full, sm)
                 s_hms = (sm.get("time") or "").split(" ")[-1]
                 s_ts_html = "" if hide_timestamps else f'<span class="ts">{html.escape(s_hms)}</span>'
-                s_has_fwd = isinstance(sm.get("forward"), dict)
-                s_txt = _strip_media_markers(sm.get("text") or "", has_forward=s_has_fwd)
+                s_txt = _strip_media_markers(s_raw_txt, has_forward=s_has_fwd)
+                if normalize_cn_punct:
+                    s_txt = normalize_chinese_punctuation(s_txt)
+                if len(filtered_prev_lines) < 4:
+                    filtered_prev_lines.append(f"{s_disp}: {(s_txt or ('[图片]' if s_imgs_list else '[转发]'))[:60]}")
                 q_sub = sm.get("quoted")
                 q_html = (
                     f'<div class="quoted-line">回复 {html.escape(q_sub.get("sender",""))}: {html.escape(str(q_sub.get("text",""))[:80])}</div>'
                     if isinstance(q_sub, dict)
                     else ""
                 )
-                s_imgs = "".join(_resolve_img_tag(sim, max_large="420px") for sim in (sm.get("images") or []))
+                s_imgs = "".join(_resolve_img_tag(sim, max_large="420px") for sim in s_imgs_list)
                 s_nested = _render_forward_card(sm["forward"], depth=depth + 1) if (s_has_fwd and depth < 3) else ""
                 inner_rows.append(
                     f'<div class="fwd-msg-item">'
@@ -452,7 +553,15 @@ def _iter_rich_html_log_chunks(
                 )
         else:
             for line in f_prev:
-                inner_rows.append(f'<div class="fwd-msg-item"><div class="fwd-msg-text">{html.escape(str(line))}</div></div>')
+                pl_s = normalize_chinese_punctuation(str(line)) if normalize_cn_punct else str(line)
+                if len(filtered_prev_lines) < 4:
+                    filtered_prev_lines.append(pl_s[:80])
+                inner_rows.append(f'<div class="fwd-msg-item"><div class="fwd-msg-text">{html.escape(pl_s)}</div></div>')
+
+        prev_html = "".join(
+            f'<div class="fwd-prev-line">{html.escape(str(line))}</div>'
+            for line in (filtered_prev_lines if filtered_prev_lines else [str(x) for x in f_prev[:4]])
+        )
 
         if is_mhtml:
             return (
@@ -607,7 +716,7 @@ def _iter_rich_html_log_chunks(
             continue
 
         color = _ensure_readable_on_theme(speaker_colors.get(clean_sname, "#2563eb"), dark_theme)
-        disp_name = clean_sname if speaker_style == "clean_name" else full_sname
+        disp_name = _fmt_spk_uin(clean_sname if speaker_style == "clean_name" else full_sname, m)
 
         clean_display_txt = _strip_media_markers(txt, has_forward=has_fwd)
         if normalize_cn_punct:
@@ -843,7 +952,7 @@ def mhtml_or_html_to_browser_html(raw_bytes: bytes) -> str:
 
     if not html_part:
         return raw_bytes.decode("utf-8", errors="replace")
-    for k, v in loc_to_data_uri.items():
+    for k, v in sorted(loc_to_data_uri.items(), key=lambda kv: len(kv[0]), reverse=True):
         html_part = html_part.replace(k, v)
     return html_part
 
@@ -852,7 +961,7 @@ def mhtml_or_html_to_browser_html(raw_bytes: bytes) -> str:
 # #15: Bilibili TRPG Replay Video Dubbing Script (.xlsx) Exporter
 # ---------------------------------------------------------------------------
 def _xml_safe_cell(val: Any) -> str:
-    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(val if val is not None else ""))
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]", "", str(val if val is not None else ""))
     return html.escape(s, quote=False)
 
 
@@ -878,74 +987,112 @@ def render_replay_xlsx_bytes(
     hide_timestamps: bool = False,
     normalize_cn_punct: bool = False,
     include_private_whispers: bool = True,
+    custom_dice_re: re.Pattern[str] | None = None,
 ) -> tuple[bytes, int]:
     """Generate a standard 6-column OpenXML `.xlsx` dubbing & subtitle script for Bilibili TRPG Replay video creators."""
     exempt_list = exempt_tokens or []
+    dice_re = custom_dice_re or _DICE_ROLL_RE
     rows_data: list[list[str]] = [
         ["序号", "时间", "角色名", "建议立绘差分", "纯净配音台词", "骰点/状态/音效备注"]
     ]
     seq = 0
-    for m in messages:
+
+    def _emit_msg_rows(m: dict[str, Any], fwd_source: str = "", depth: int = 0) -> None:
+        nonlocal seq
+        if depth > 4:
+            return
         if m.get("is_private_chat") and not include_private_whispers:
-            continue
+            return
         mid_s = str(m.get("msg_id") or "")
         txt = m.get("text") or ""
         imgs = m.get("images") or []
-        has_fwd = isinstance(m.get("forward"), dict)
+        fls = m.get("files") or []
+        fwd = m.get("forward")
+        has_fwd = isinstance(fwd, dict) and bool(fwd.get("messages") or fwd.get("preview_lines"))
         full_s = m.get("sender_name") or m.get("sender_uin") or "未知"
         base_s, _ = parse_card_fn(full_s)
         clean_s = re.sub(r"^\[[^\]]+\]\s*", "", base_s or full_s).strip() or full_s
 
-        if hide_raw_commands and not imgs and not has_fwd and is_raw_dice_command_line(txt):
-            continue
+        if hide_raw_commands and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
+            return
         is_ooc = is_ooc_fn(txt) if not has_fwd else False
         is_ex = is_exempt_fn(m, clean_s, exempt_list)
-        if filter_mode == "ic_only" and not is_ex and not imgs and not has_fwd and is_ooc:
-            continue
+        if filter_mode == "ic_only" and not is_ex and not imgs and not fls and not has_fwd and is_ooc:
+            return
+        if filter_mode == "media_only" and depth == 0 and not imgs and not fls and not has_fwd:
+            return
 
         clean_txt = _strip_media_markers(txt, has_forward=has_fwd)
         if normalize_cn_punct:
             clean_txt = normalize_chinese_punctuation(clean_txt)
         if not clean_txt and imgs:
             clean_txt = f"[展示图片 ×{len(imgs)}]"
-        if not clean_txt:
-            continue
 
-        ev = status_events_by_msgid.get(mid_s)
-        notes: list[str] = []
-        expr = "默认"
-        if m.get("is_private_chat"):
-            notes.append(f"私聊暗线({m.get('source_chat_name','')})")
-            expr = "低语/暗线"
-        if _DICE_CRIT_RE.search(clean_txt):
-            expr = "高光/大成功"
-            notes.append("SFX:大成功音效")
-        elif _DICE_FUMBLE_RE.search(clean_txt):
-            expr = "惊慌/大失败"
-            notes.append("SFX:大失败音效")
-        elif _DICE_ROLL_RE.search(clean_txt):
-            expr = "检定/掷骰"
-            notes.append("SFX:掷骰声")
-        if ev:
-            d_s = "，".join(ev.get("deltas") or []) or ev.get("new_card", "")
-            notes.append(f"状态:{d_s}")
-            if any("-" in d for d in (ev.get("deltas") or [])):
-                expr = "受伤/战损"
-        if is_ooc:
-            expr = "场外吐槽"
-            notes.append("场外括号")
+        if clean_txt:
+            ev = status_events_by_msgid.get(mid_s) if depth == 0 else None
+            notes: list[str] = []
+            expr = "默认"
+            if fwd_source:
+                notes.append(f"合并转发:{fwd_source}")
+            if m.get("is_private_chat"):
+                notes.append(f"私聊暗线({m.get('source_chat_name','')})")
+                expr = "低语/暗线"
+            if _DICE_CRIT_RE.search(clean_txt):
+                expr = "高光/大成功"
+                notes.append("SFX:大成功音效")
+            elif _DICE_FUMBLE_RE.search(clean_txt):
+                expr = "惊慌/大失败"
+                notes.append("SFX:大失败音效")
+            elif dice_re.search(clean_txt):
+                expr = "检定/掷骰"
+                notes.append("SFX:掷骰声")
+            if ev:
+                d_s = "，".join(ev.get("deltas") or []) or ev.get("new_card", "")
+                notes.append(f"状态:{d_s}")
+                if any("-" in d for d in (ev.get("deltas") or [])):
+                    expr = "受伤/战损"
+            if is_ooc:
+                expr = "场外吐槽"
+                notes.append("场外括号")
 
-        seq += 1
-        rows_data.append(
-            [
-                str(seq),
-                "" if hide_timestamps else (m.get("time") or "").split(" ")[-1],
-                clean_s,
-                expr,
-                clean_txt,
-                " | ".join(notes),
-            ]
-        )
+            seq += 1
+            rows_data.append(
+                [
+                    str(seq),
+                    "" if hide_timestamps else (m.get("time") or "").split(" ")[-1],
+                    clean_s,
+                    expr,
+                    clean_txt,
+                    " | ".join(notes),
+                ]
+            )
+
+        if has_fwd:
+            f_title = str(fwd.get("title") or "聊天记录")[:24]
+            f_msgs = fwd.get("messages") or []
+            if f_msgs:
+                for sm in f_msgs:
+                    _emit_msg_rows(sm, fwd_source=f_title, depth=depth + 1)
+            else:
+                for pl in fwd.get("preview_lines") or []:
+                    pl_txt = normalize_chinese_punctuation(str(pl)) if normalize_cn_punct else str(pl)
+                    pl_txt = pl_txt.strip()
+                    if not pl_txt:
+                        continue
+                    seq += 1
+                    rows_data.append(
+                        [
+                            str(seq),
+                            "" if hide_timestamps else (m.get("time") or "").split(" ")[-1],
+                            clean_s,
+                            "默认",
+                            pl_txt,
+                            f"合并转发:{f_title}",
+                        ]
+                    )
+
+    for m in messages:
+        _emit_msg_rows(m, fwd_source="", depth=0)
 
     sheet_rows_xml: list[str] = []
     for r_idx, row in enumerate(rows_data, 1):

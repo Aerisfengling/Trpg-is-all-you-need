@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -39,8 +40,12 @@ from backend.logger_setup import get_block_logger
 
 log = get_block_logger("block4")
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'“”‘’）】》\]]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.IGNORECASE)
 _BRACKET_TITLE_RE = re.compile(r"【([^】]{1,24})】\s*([^\r\n]+)")
+_SHARE_NOISE_TAILS_RE = re.compile(
+    r"(?:点击链接查看|点击查看|打开查看|立即查看|分享给你|快来查看|快来看看|邀请你协作|邀你查看|点击打开|查看详情|查看文档)+",
+    re.IGNORECASE,
+)
 
 _CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -65,17 +70,93 @@ def _pick_free_port() -> int:
 
 def _clean_extracted_url(raw_url: str) -> str:
     u = raw_url.strip()
-    while u and u[-1] in "，。！？、；：,.;!?)）]】》>":
-        u = u[:-1]
+    while u:
+        last = u[-1]
+        if last in "，。！？、；：,.;!?）>】》":
+            u = u[:-1]
+            continue
+        if last == ")" and u.count("(") < u.count(")"):
+            u = u[:-1]
+            continue
+        if last == "]" and u.count("[") < u.count("]"):
+            u = u[:-1]
+            continue
+        break
     return u
+
+
+_BLOCKED_INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home.arpa", ".localhost")
+_BLOCKED_EXACT_HOSTS = {"localhost", "metadata.google.internal", "metadata", "ip6-localhost", "ip6-loopback"}
+
+
+def _assert_safe_public_http_url(raw_url: str) -> str:
+    """Reject non-http(s) schemes, credentials-in-URL, localhost, private/intranet/link-local/metadata IPs (SSRF defense)."""
+    u = (raw_url or "").strip()
+    parsed = urllib.parse.urlparse(u)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("仅允许访问公开的 http / https 云文档链接")
+    if parsed.username or parsed.password:
+        raise ValueError("拒绝包含内嵌凭据的链接")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("链接缺少有效域名")
+    if host in _BLOCKED_EXACT_HOSTS or host.endswith(_BLOCKED_INTERNAL_HOST_SUFFIXES):
+        raise ValueError(f"安全拦截：禁止访问本地或内网地址 ({host})")
+
+    def _check_ip(ip_str: str) -> None:
+        ip_obj = ipaddress.ip_address(ip_str.split("%")[0])
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"安全拦截：禁止访问本机回环、局域网或云元数据内网地址 ({host})")
+
+    # Direct IP literal check first (covers decimal/hex/IPv6 notations parsed by ipaddress or socket)
+    try:
+        _check_ip(host)
+    except ValueError as ve:
+        if "安全拦截" in str(ve):
+            raise
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析目标云文档域名 ({host}): {exc}") from exc
+    if not addr_infos:
+        raise ValueError(f"无法解析目标云文档域名 ({host})")
+    for _fam, _stype, _proto, _canon, sockaddr in addr_infos:
+        _check_ip(str(sockaddr[0]))
+    return u
+
+
+class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP 30x redirect target against SSRF rules before following."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_new = urllib.parse.urljoin(req.full_url, newurl)
+        _assert_safe_public_http_url(resolved_new)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_new)
+
+
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """Strict domain suffix match (ignores port, blocks `docs.qq.com.evil.com` spoofing)."""
+    h = (host or "").strip().lower().rstrip(".")
+    d = (domain or "").strip().lower().rstrip(".")
+    return bool(h and d and (h == d or h.endswith("." + d)))
 
 
 def classify_cloud_url(url: str) -> dict[str, str]:
     parsed = urllib.parse.urlparse(url)
-    host = (parsed.netloc or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     path = (parsed.path or "").lower()
 
-    if "docs.qq.com" in host:
+    if _host_matches_domain(host, "docs.qq.com"):
         if path.startswith("/aio/"):
             return {
                 "platform": "tencent_smartdoc",
@@ -94,7 +175,11 @@ def classify_cloud_url(url: str) -> dict[str, str]:
             "doc_kind": "cloud_tencent_doc",
         }
 
-    if "feishu.cn" in host or "larksuite.com" in host or "larkoffice.com" in host:
+    if (
+        _host_matches_domain(host, "feishu.cn")
+        or _host_matches_domain(host, "larksuite.com")
+        or _host_matches_domain(host, "larkoffice.com")
+    ):
         is_wiki = "/wiki/" in path
         is_sheet = "/sheets/" in path or "/base/" in path
         return {
@@ -103,35 +188,35 @@ def classify_cloud_url(url: str) -> dict[str, str]:
             "doc_kind": "cloud_sheet" if is_sheet else "cloud_feishu",
         }
 
-    if "kdocs.cn" in host or "wps.cn" in host:
+    if _host_matches_domain(host, "kdocs.cn") or _host_matches_domain(host, "wps.cn"):
         return {
             "platform": "kdocs",
             "platform_label": "金山WPS云文档",
             "doc_kind": "cloud_kdocs",
         }
 
-    if "yuque.com" in host:
+    if _host_matches_domain(host, "yuque.com"):
         return {
             "platform": "yuque",
             "platform_label": "语雀知识库",
             "doc_kind": "cloud_yuque",
         }
 
-    if "notion.site" in host or "notion.so" in host:
+    if _host_matches_domain(host, "notion.site") or _host_matches_domain(host, "notion.so"):
         return {
             "platform": "notion",
             "platform_label": "Notion云文档",
             "doc_kind": "cloud_notion",
         }
 
-    if "shimo.im" in host:
+    if _host_matches_domain(host, "shimo.im"):
         return {
             "platform": "shimo",
             "platform_label": "石墨文档",
             "doc_kind": "cloud_shimo",
         }
 
-    if "docs.google.com" in host:
+    if _host_matches_domain(host, "docs.google.com"):
         if "/spreadsheets/" in path:
             return {
                 "platform": "google_sheet",
@@ -144,7 +229,9 @@ def classify_cloud_url(url: str) -> dict[str, str]:
             "doc_kind": "cloud_gdoc",
         }
 
-    if "weizaima.com" in host or ("key=" in (parsed.query or "").lower() and "log" in host):
+    if _host_matches_domain(host, "weizaima.com") or (
+        "key=" in (parsed.query or "").lower() and (host == "log" or host.startswith("log."))
+    ):
         return {
             "platform": "sealdice_log",
             "platform_label": "海豹在线跑团Log",
@@ -188,25 +275,33 @@ def parse_share_input(raw_text: str) -> list[dict[str, str]]:
 
             # Try finding title on the same line or the immediately preceding non-URL line
             same_line_rem = (ln[: m.start()] + " " + ln[m.end() :]).strip()
+            same_line_clean = _SHARE_NOISE_TAILS_RE.sub("", same_line_rem).strip(" -—:：|，。！？、\t")
+            prev_bracket_title = ""
+            if idx > 0:
+                prev_ln = lines[idx - 1]
+                if not _URL_RE.search(prev_ln):
+                    m_pb = _BRACKET_TITLE_RE.search(prev_ln)
+                    if m_pb:
+                        prev_bracket_title = m_pb.group(2).strip(" -—:：|\t")
+
             title_hint = ""
-            m_b = _BRACKET_TITLE_RE.search(same_line_rem)
+            m_b = _BRACKET_TITLE_RE.search(same_line_clean)
             if m_b:
                 title_hint = m_b.group(2).strip(" -—:：|\t")
-            elif same_line_rem:
-                cleaned_rem = re.sub(r"^【[^】]+】\s*", "", same_line_rem).strip(" -—:：|\t")
+            elif prev_bracket_title:
+                title_hint = prev_bracket_title
+            elif same_line_clean:
+                cleaned_rem = re.sub(r"^【[^】]+】\s*", "", same_line_clean).strip(" -—:：|\t")
                 if 1 <= len(cleaned_rem) <= 60 and not cleaned_rem.endswith("借阅"):
                     title_hint = cleaned_rem
 
             if not title_hint and idx > 0:
                 prev_ln = lines[idx - 1]
                 if not _URL_RE.search(prev_ln):
-                    m_pb = _BRACKET_TITLE_RE.search(prev_ln)
-                    if m_pb:
-                        title_hint = m_pb.group(2).strip(" -—:：|\t")
-                    else:
-                        cleaned_prev = re.sub(r"^【[^】]+】\s*", "", prev_ln).strip(" -—:：|\t")
-                        if 1 <= len(cleaned_prev) <= 60:
-                            title_hint = cleaned_prev
+                    cleaned_prev = re.sub(r"^【[^】]+】\s*", "", prev_ln).strip(" -—:：|\t")
+                    cleaned_prev = _SHARE_NOISE_TAILS_RE.sub("", cleaned_prev).strip(" -—:：|，。！？、\t")
+                    if 1 <= len(cleaned_prev) <= 60:
+                        title_hint = cleaned_prev
 
             if not title_hint:
                 title_hint = global_title_hint
@@ -486,65 +581,122 @@ class _HeadlessCDPSession:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.events: list[dict[str, Any]] = []
         self._reader_task: asyncio.Task[None] | None = None
+        self._host_safety_cache: dict[tuple[str, str, int], bool] = {}
+        self._fetch_tasks: set[asyncio.Task[None]] = set()
+        self.blocked_urls: list[str] = []
 
     async def __aenter__(self) -> "_HeadlessCDPSession":
         if not self.browser_exe:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
             raise RuntimeError("未检测到本机 Chrome 或 Edge 浏览器，无法渲染动态云文档页面。")
 
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(
-            [
-                self.browser_exe,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-translate",
-                "--disable-dev-shm-usage",
-                "--mute-audio",
-                "--renderer-process-limit=1",
-                "--js-flags=--max-old-space-size=512",
-                "--window-size=1280,960",
-                f"--remote-debugging-port={self.port}",
-                f"--user-data-dir={self.tmp_dir}",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.proc = subprocess.Popen(
+                [
+                    self.browser_exe,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-file-system",
+                    "--disable-sync",
+                    "--disable-translate",
+                    "--disable-dev-shm-usage",
+                    "--mute-audio",
+                    "--renderer-process-limit=1",
+                    "--js-flags=--max-old-space-size=512",
+                    "--window-size=1280,960",
+                    f"--remote-debugging-port={self.port}",
+                    f"--user-data-dir={self.tmp_dir}",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
 
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        ws_url = ""
-        for _ in range(45):
-            await asyncio.sleep(0.15)
-            try:
-                raw = opener.open(f"http://127.0.0.1:{self.port}/json", timeout=1.5).read().decode("utf-8")
-                targets = json.loads(raw)
-                page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-                if page_targets:
-                    ws_url = page_targets[0]["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                pass
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ws_url = ""
 
-        if not ws_url:
+            def _probe_cdp_json() -> str:
+                return opener.open(f"http://127.0.0.1:{self.port}/json", timeout=1.5).read().decode("utf-8")
+
+            for _ in range(45):
+                await asyncio.sleep(0.15)
+                try:
+                    raw = await asyncio.to_thread(_probe_cdp_json)
+                    targets = json.loads(raw)
+                    page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                    if page_targets:
+                        ws_url = page_targets[0]["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    pass
+
+            if not ws_url:
+                raise RuntimeError("启动本地无头浏览器渲染通道超时。")
+
+            self.ws = await websockets.connect(ws_url, max_size=64 * 1024 * 1024, proxy=None)
+            self._reader_task = asyncio.create_task(self._read_loop())
+            await self.send("Page.enable")
+            await self.send("Network.enable")
+            await self.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+            await self.send("Runtime.enable")
+            await self.send(
+                "Network.setExtraHTTPHeaders",
+                {"headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}},
+            )
+            return self
+        except BaseException:
             await self._cleanup()
-            raise RuntimeError("启动本地无头浏览器渲染通道超时。")
+            raise
 
-        self.ws = await websockets.connect(ws_url, max_size=64 * 1024 * 1024, proxy=None)
-        self._reader_task = asyncio.create_task(self._read_loop())
-        await self.send("Page.enable")
-        await self.send("Network.enable")
-        await self.send("Runtime.enable")
-        await self.send(
-            "Network.setExtraHTTPHeaders",
-            {"headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}},
-        )
-        return self
+    async def _is_cdp_request_allowed(self, req_url: str) -> bool:
+        u = (req_url or "").strip()
+        if not u:
+            return False
+        low = u.lower()
+        if low == "about:blank" or low.startswith(("data:", "blob:")):
+            return True
+        parsed = urllib.parse.urlparse(u)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        cache_key = (scheme, host, port)
+        cached = self._host_safety_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            await asyncio.to_thread(_assert_safe_public_http_url, u)
+            self._host_safety_cache[cache_key] = True
+            return True
+        except Exception:
+            self._host_safety_cache[cache_key] = False
+            return False
+
+    async def _handle_fetch_paused(self, params: dict[str, Any]) -> None:
+        req_id = params.get("requestId")
+        if not req_id:
+            return
+        req_url = str((params.get("request") or {}).get("url") or "")
+        try:
+            allowed = await self._is_cdp_request_allowed(req_url)
+            if allowed:
+                await self.send("Fetch.continueRequest", {"requestId": req_id}, timeout=8.0)
+            else:
+                self.blocked_urls.append(req_url)
+                await self.send(
+                    "Fetch.failRequest",
+                    {"requestId": req_id, "errorReason": "BlockedByClient"},
+                    timeout=8.0,
+                )
+        except Exception:
+            pass
 
     async def _read_loop(self) -> None:
         try:
@@ -555,17 +707,30 @@ class _HeadlessCDPSession:
                     if fut and not fut.done():
                         fut.set_result(msg)
                 else:
-                    self.events.append(msg)
+                    if msg.get("method") == "Fetch.requestPaused":
+                        t = asyncio.create_task(self._handle_fetch_paused(msg.get("params") or {}))
+                        self._fetch_tasks.add(t)
+                        t.add_done_callback(self._fetch_tasks.discard)
+                    else:
+                        self.events.append(msg)
         except Exception:
             pass
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("本地无头浏览器渲染连接已关闭"))
+            self._pending.clear()
 
     async def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 25.0) -> dict[str, Any]:
         self._msg_id += 1
         mid = self._msg_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        return await asyncio.wait_for(fut, timeout=timeout)
+        try:
+            await self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending.pop(mid, None)
 
     async def eval_js(self, expression: str, await_promise: bool = True, timeout: float = 30.0) -> Any:
         resp = await self.send(
@@ -593,6 +758,9 @@ class _HeadlessCDPSession:
             return None
 
     async def _cleanup(self) -> None:
+        for t in list(self._fetch_tasks):
+            t.cancel()
+        self._fetch_tasks.clear()
         if self._reader_task:
             self._reader_task.cancel()
         if self.ws:
@@ -851,10 +1019,12 @@ def _try_google_direct_export(url: str, platform: str, title_hint: str) -> dict[
     if not m:
         return None
     doc_id = m.group(1)
+    safe_opener = urllib.request.build_opener(_SafePublicRedirectHandler())
     if platform == "google_doc":
         exp_url = f"https://docs.google.com/document/d/{doc_id}/export?format=txt"
+        _assert_safe_public_http_url(exp_url)
         req = urllib.request.Request(exp_url, headers={"User-Agent": "Mozilla/5.0"})
-        raw = urllib.request.urlopen(req, timeout=15).read().decode("utf-8-sig", errors="replace")
+        raw = safe_opener.open(req, timeout=15).read(32 * 1024 * 1024).decode("utf-8-sig", errors="replace")
         if "<!DOCTYPE html>" in raw[:300] or "<html" in raw[:300].lower():
             return None
         title = title_hint or f"GoogleDoc_{doc_id[:8]}"
@@ -869,8 +1039,9 @@ def _try_google_direct_export(url: str, platform: str, title_hint: str) -> dict[
 
     if platform == "google_sheet":
         exp_url = f"https://docs.google.com/spreadsheets/d/{doc_id}/export?format=xlsx"
+        _assert_safe_public_http_url(exp_url)
         req = urllib.request.Request(exp_url, headers={"User-Agent": "Mozilla/5.0"})
-        data = urllib.request.urlopen(req, timeout=18).read()
+        data = safe_opener.open(req, timeout=18).read(48 * 1024 * 1024)
         if data[:2] != b"PK":
             return None
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
@@ -1011,8 +1182,9 @@ def _extract_strings_from_opendoc_payload(payload: Any) -> str:
         return ""
 
     # SealDice online log JSON (`items` / `logs` / `data`)
+    data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     for key in ("items", "logs", "messages"):
-        arr = payload.get(key) or (payload.get("data") or {}).get(key) if isinstance(payload.get("data"), dict) else None
+        arr = payload.get(key) or data_obj.get(key)
         if isinstance(arr, list) and arr and isinstance(arr[0], dict):
             log_lines: list[str] = []
             for it in arr:
@@ -1117,6 +1289,7 @@ async def _import_rendered_cloud_doc(
                 if not sub_url:
                     continue
                 try:
+                    await asyncio.to_thread(_assert_safe_public_http_url, sub_url)
                     await cdp.send("Page.navigate", {"url": sub_url})
                     await asyncio.sleep(2.0)
                     sub_dom = await cdp.eval_js(_DOM_TO_MARKDOWN_JS, await_promise=True, timeout=20.0) or {}
@@ -1174,27 +1347,32 @@ _DOMESTIC_IMG_DOMAINS = ("qq.com", "qpic.cn", "gtimg.com", "myqcloud.com", "feis
 
 
 def _download_single_cloud_image(img_url: str, dst_dir: Path, referer_url: str = "") -> str | None:
-    """Download remote image into `dst_dir` (`workspace/assets/cloud_imgs/`) and return workspace-relative path."""
+    """Download remote raster image into `dst_dir` (`workspace/assets/cloud_imgs/`) and return workspace-relative path."""
+    _assert_safe_public_http_url(img_url)
     dst_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(img_url.encode("utf-8")).hexdigest()[:14]
-    existing = list(dst_dir.glob(f"cloud_{digest}.*"))
+    existing = [p for p in dst_dir.glob(f"cloud_{digest}.*") if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}]
     if existing:
         return f"assets/cloud_imgs/{existing[0].name}"
 
     host = (urllib.parse.urlparse(img_url).netloc or "").lower()
     use_direct = any(d in host for d in _DOMESTIC_IMG_DOMAINS)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if use_direct else urllib.request.build_opener()
+    handlers: list[Any] = [_SafePublicRedirectHandler()]
+    if use_direct:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept": "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif;q=0.9",
     }
     if referer_url:
         headers["Referer"] = referer_url
     req = urllib.request.Request(img_url, headers=headers)
     raw = opener.open(req, timeout=8).read(12 * 1024 * 1024)
-    if not raw or len(raw) < 32:
+    if not raw or len(raw) < 16:
         return None
 
+    # Strict raster magic-byte allowlist ONLY (never save .svg / HTML / script payloads!)
     if raw[:6] in (b"GIF87a", b"GIF89a"):
         ext = ".gif"
     elif raw[:8] == b"\x89PNG\r\n\x1a\n":
@@ -1203,11 +1381,10 @@ def _download_single_cloud_image(img_url: str, dst_dir: Path, referer_url: str =
         ext = ".jpg"
     elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         ext = ".webp"
-    elif b"<svg" in raw[:300].lower():
-        ext = ".svg"
+    elif raw[:2] == b"BM" and len(raw) >= 54:
+        ext = ".bmp"
     else:
-        path_ext = Path(urllib.parse.urlparse(img_url).path).suffix.lower()
-        ext = path_ext if path_ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"} else ".png"
+        return None
 
     fname = f"cloud_{digest}{ext}"
     (dst_dir / fname).write_bytes(raw)
@@ -1287,6 +1464,7 @@ async def import_cloud_share_items(
         t0 = time.perf_counter()
 
         try:
+            await asyncio.to_thread(_assert_safe_public_http_url, url)
             data: dict[str, Any] | None = None
             if platform == "tencent_smartdoc":
                 data = await _import_tencent_smartdoc(

@@ -9,9 +9,13 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import re
 import sys
+import threading
+import time
 from typing import Any
 import urllib.parse
+import uuid
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 for _cand in (
@@ -131,35 +135,108 @@ AGY_BRIDGE = EmbeddedAntigravityBridge(
 )
 
 
+_JSON_IO_LOCK = threading.RLock()
+
+
 def load_json_file(path: Path, default: Any) -> Any:
-    if path.is_file():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return default
-    return default
+    with _JSON_IO_LOCK:
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return default
+        return default
 
 
 def save_json_file(path: Path, data: Any) -> None:
-    """Atomically write JSON config via sibling temp file + `os.replace` to prevent 0-byte corruption."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    """Atomically write JSON config via unique sibling temp file + `os.replace` under `_JSON_IO_LOCK`."""
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    try:
-        tmp_p.write_text(payload, encoding="utf-8")
-        os.replace(tmp_p, path)
-    except Exception:
-        tmp_p.unlink(missing_ok=True)
-        path.write_text(payload, encoding="utf-8")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in payload):
+        payload = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in payload)
+    raw_bytes = payload.encode("utf-8", errors="replace")
+    with _JSON_IO_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_p.write_bytes(raw_bytes)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_p, path)
+                    return
+                except PermissionError:
+                    if attempt < 3:
+                        time.sleep(0.015 * (attempt + 1))
+                    else:
+                        raise
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            path.write_bytes(raw_bytes)
+
+
+_WIN_RESERVED_DEVICE_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+_WIN_INVALID_PATH_SEG_CHARS = set('<>:"|?*')
+
+
+def _strip_win_ext_prefix(p: Path) -> Path:
+    """Strip Windows extended-length path prefix (`\\\\?\\` / `\\\\?\\UNC\\`) so `is_relative_to`/`relative_to` never mismatch under concurrency."""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + s[8:])
+    if s.startswith("\\\\?\\"):
+        return Path(s[4:])
+    return p
+
+
+def normalize_resolved_path(p: Path) -> Path:
+    return _strip_win_ext_prefix(p.resolve())
 
 
 def safe_workspace_path(rel_path: str) -> Path:
-    clean = rel_path.replace("\\", "/").lstrip("/")
-    target = (WORKSPACE_DIR / clean).resolve()
-    ws_root = WORKSPACE_DIR.resolve()
+    raw = str(rel_path or "").replace("\\", "/")
+    clean = raw.lstrip("/")
+    if clean:
+        # Reject empty intermediate segments (`a//b`), trailing spaces/dots, illegal NTFS chars & reserved Windows device names
+        raw_trimmed = clean.rstrip("/")
+        if raw_trimmed:
+            segs = raw_trimmed.split("/")
+            for seg in segs:
+                if not seg or seg in (".", ".."):
+                    raise ValueError("非法路径段（不允许空路径、. 或 ..）")
+                if seg.endswith((" ", ".")):
+                    raise ValueError("文件名或目录名末尾不能包含空格或句点")
+                if any(ch in _WIN_INVALID_PATH_SEG_CHARS or ord(ch) < 32 for ch in seg):
+                    raise ValueError("路径包含 Windows 非法字符或控制字符")
+                stem_upper = seg.split(".", 1)[0].upper()
+                if stem_upper in _WIN_RESERVED_DEVICE_NAMES:
+                    raise ValueError(f"禁止使用 Windows 系统保留设备名作为文件或目录名: {seg}")
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
+    target = normalize_resolved_path(WORKSPACE_DIR / clean)
     if not target.is_relative_to(ws_root):
         raise ValueError("非法路径越界访问")
     return target
+
+
+_VALID_CATEGORY_ID_RE = re.compile(r"^[0-9A-Za-z\u4e00-\u9fff_-]{1,32}$")
+RESERVED_WORKSPACE_TOP_DIRS = {
+    "assets",
+    "uploads_raw",
+    "uploads_parsed",
+    ".history",
+    ".mounted_context",
+}
+
+
+def is_valid_category_id(cid: str) -> bool:
+    s = (cid or "").strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s:
+        return False
+    if s.lower() in RESERVED_WORKSPACE_TOP_DIRS:
+        return False
+    return bool(_VALID_CATEGORY_ID_RE.match(s))
 
 
 def load_writing_meta() -> dict[str, Any]:
@@ -176,6 +253,20 @@ def load_writing_meta() -> dict[str, Any]:
         if not isinstance(c, dict) or not c.get("id"):
             continue
         cid = str(c["id"]).strip()
+        if not is_valid_category_id(cid):
+            # Keep pre-existing safe on-disk legacy custom category folders from vanishing on refresh
+            try:
+                if (
+                    "/" in cid
+                    or "\\" in cid
+                    or cid.lower() in RESERVED_WORKSPACE_TOP_DIRS
+                    or not safe_workspace_path(cid).is_dir()
+                ):
+                    continue
+            except Exception:
+                continue
+        if cid in by_id:
+            continue
         entry = {
             "id": cid,
             "label": str(c.get("label") or cid).strip(),
@@ -197,8 +288,11 @@ def load_writing_meta() -> dict[str, Any]:
             if bid == "rulebooks" and not by_id[bid].get("icon"):
                 by_id[bid]["icon"] = bcat["icon"]
 
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
     for cat in ordered_cats:
-        (WORKSPACE_DIR / cat["id"]).mkdir(parents=True, exist_ok=True)
+        c_dir = normalize_resolved_path(WORKSPACE_DIR / cat["id"])
+        if c_dir.is_relative_to(ws_root) and c_dir != ws_root:
+            c_dir.mkdir(parents=True, exist_ok=True)
 
     clean_f_icons = {str(k): str(v) for k, v in folder_icons.items() if k and v}
     for rb_rel, rb_default_icon in BUILTIN_RULEBOOK_SUBFOLDERS:
@@ -226,12 +320,36 @@ def save_writing_meta(meta: dict[str, Any]) -> None:
     )
 
 
+_NUM_PREFIX_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:[_\-\s\.、）)\]]|$)")
+
+
+def _natural_sort_key(name: str) -> tuple[Any, ...]:
+    """Natural numeric sort key so `1.2` < `1.10` and `2.2` < `2.10`."""
+    parts = re.split(r"(\d+)", name or "")
+    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts if p)
+
+
+def _file_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    """Numbered chapters/worldbook entries sort in natural ascending order; free-form notes/logs stay newest-first."""
+    name = str(item.get("name") or "")
+    m = _NUM_PREFIX_RE.match(name)
+    if m:
+        nums = tuple(int(seg) for seg in m.group(1).split("."))
+        return (0, nums, _natural_sort_key(name))
+    return (1, -int(item.get("_mtime_ns") or 0), _natural_sort_key(name))
+
+
 def scan_module_tree(
     mod_id: str,
     folder_icons: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Recursively scan subfolders and documents inside `WORKSPACE_DIR / mod_id`."""
-    root = WORKSPACE_DIR / mod_id
+    if not is_valid_category_id(mod_id):
+        raise ValueError(f"非法写作栏目目录名: {mod_id}")
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
+    root = normalize_resolved_path(WORKSPACE_DIR / mod_id)
+    if not root.is_relative_to(ws_root) or root == ws_root:
+        raise ValueError(f"禁止越界扫描写作栏目: {mod_id}")
     root.mkdir(parents=True, exist_ok=True)
     allowed_exts = {".md", ".txt", ".html", ".doc", ".json", ".pdf", ".docx", ".xlsx"}
     f_icons = folder_icons if folder_icons is not None else load_writing_meta().get("folder_icons", {})
@@ -240,7 +358,7 @@ def scan_module_tree(
     files: list[dict[str, Any]] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted([dn for dn in dirnames if not dn.startswith(".")])
+        dirnames[:] = sorted([dn for dn in dirnames if not dn.startswith(".")], key=_natural_sort_key)
         cur_dir = Path(dirpath)
         rel_from_ws = cur_dir.relative_to(WORKSPACE_DIR).as_posix()
         rel_from_mod = "" if cur_dir == root else cur_dir.relative_to(root).as_posix()
@@ -281,7 +399,7 @@ def scan_module_tree(
                 }
             )
 
-    files.sort(key=lambda x: x["_mtime_ns"], reverse=True)
+    files.sort(key=_file_sort_key)
     for f in files:
         f.pop("_mtime_ns", None)
 

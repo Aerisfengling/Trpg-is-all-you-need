@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -44,6 +45,7 @@ from backend.icon_manager import (
     sync_running_window_icon,
 )
 from backend.doc_ingestor import ingest_file
+from backend.worker_supervisor import WORKER_SUPERVISOR
 from backend.log_renderer import (
     mhtml_or_html_to_browser_html,
     prepare_optimized_embed_image,
@@ -55,6 +57,7 @@ from backend.state import (
     BUILTIN_RULEBOOK_SUBFOLDERS,
     WORKSPACE_DIR,
     load_writing_meta,
+    normalize_resolved_path,
     safe_workspace_path,
     save_writing_meta,
     scan_module_tree,
@@ -64,7 +67,95 @@ log = get_block_logger("block3")
 
 _RESERVED_TOP_DIRS = {"assets", "uploads_raw", "uploads_parsed", ".mounted_context", ".history"}
 _PROTECTED_BUILTIN_SUBFOLDERS = {rel for rel, _ic in BUILTIN_RULEBOOK_SUBFOLDERS}
+_PROTECTED_BUILTIN_SUBFOLDERS_LOWER = {rel.lower() for rel in _PROTECTED_BUILTIN_SUBFOLDERS}
+_RESERVED_TOP_DIRS_LOWER = {d.lower() for d in _RESERVED_TOP_DIRS}
 _HISTORY_ROOT = WORKSPACE_DIR / ".history"
+
+_ALLOWED_TEXT_SAVE_EXTS = {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".ini", ".toml"}
+_DANGEROUS_OPEN_EXEC_EXTS = {
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".msi", ".msp",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1",
+    ".hta", ".lnk", ".reg", ".jar", ".py", ".pyw", ".cpl", ".msc",
+    ".dll", ".sys", ".cs", ".chm", ".scf", ".url",
+}
+_RAW_HTML_SANDBOX_HEADERS = {
+    "Content-Security-Policy": (
+        "sandbox allow-scripts allow-popups; "
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self' data: blob:; "
+        "font-src 'self' data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'self'; "
+        "base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+}
+_RAW_SVG_SANDBOX_HEADERS = {
+    "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _resolve_guarded_subfolder(rel_raw: str, action_label: str = "操作") -> tuple[Path, str]:
+    """Resolve `rel_raw` under `WORKSPACE_DIR` FIRST, then enforce root / top-category / reserved / builtin guards."""
+    raw_clean = str(rel_raw or "").strip().replace("\\", "/").strip("/")
+    if not raw_clean:
+        raise ValueError("文件夹路径不能为空")
+    target = safe_workspace_path(raw_clean)
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
+    if target == ws_root:
+        raise ValueError(f"工作区根目录受系统保护，不可{action_label}")
+    canon_rel = target.relative_to(ws_root).as_posix()
+    top_seg = canon_rel.split("/")[0].lower()
+    if "/" not in canon_rel or top_seg in _RESERVED_TOP_DIRS_LOWER:
+        raise ValueError(f"顶级系统栏目或保留目录不可{action_label}，请仅对子文件夹进行{action_label}")
+    if canon_rel.lower() in _PROTECTED_BUILTIN_SUBFOLDERS_LOWER:
+        raise ValueError(
+            f"「规则书资料」的内置标准体系文件夹（DND5/COC7th/无限/FU/匕首之心/写作学习资源）受系统保护不可{action_label}"
+        )
+    return target, canon_rel
+
+
+def read_workspace_text_auto(path: Path) -> str:
+    """Decode workspace `.txt`/`.md` with automatic UTF-8-SIG / UTF-16 / GB18030 detection (no GBK mojibake)."""
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _migrate_history_bucket(old_doc_rel: str, new_doc_rel: str) -> None:
+    """Migrate a document's Time-Machine `.history/<hash>` folder when its parent folder is renamed."""
+    old_b = _history_bucket_dir(old_doc_rel)
+    if not old_b.is_dir():
+        return
+    new_b = _history_bucket_dir(new_doc_rel)
+    if old_b == new_b:
+        return
+    try:
+        if not new_b.exists():
+            new_b.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old_b), str(new_b))
+        else:
+            for snap in old_b.glob("*.md"):
+                dst_s = new_b / snap.name
+                if not dst_s.exists():
+                    shutil.move(str(snap), str(dst_s))
+            shutil.rmtree(old_b, ignore_errors=True)
+    except Exception:
+        pass
 
 
 def _history_bucket_dir(norm_rel: str) -> Path:
@@ -73,36 +164,70 @@ def _history_bucket_dir(norm_rel: str) -> Path:
     return _HISTORY_ROOT / f"{safe_stem}_{digest}"
 
 
+_DOC_SAVE_LOCK = threading.RLock()
+
+
+def _atomic_write_text_sync(target: Path, content: str) -> int:
+    """Thread-safe atomic text write with short backoff retries for transient Windows NTFS handle locks (`WinError 5`)."""
+    data = content.encode("utf-8")
+    with _DOC_SAVE_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_p.write_bytes(data)
+            last_err: Exception | None = None
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_p, target)
+                    return len(data)
+                except PermissionError as pe:
+                    last_err = pe
+                    time.sleep(0.015 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+            return len(data)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            raise
+
+
 def _record_history_snapshot_sync(norm_rel: str, content: str, prev_content: str | None = None, force: bool = False) -> None:
     """Pain point #02: Local Time-Machine snapshot recorder (retains latest 20 versions when diff >= 15 chars)."""
-    bucket = _history_bucket_dir(norm_rel)
-    bucket.mkdir(parents=True, exist_ok=True)
-    snaps = sorted(bucket.glob("*.md"))
-
-    # If file existed prior to first snapshot and had different text, preserve original baseline first
-    if not snaps and prev_content is not None and prev_content != content and prev_content.strip():
-        ts0 = datetime.now().strftime("%Y%m%d_%H%M%S") + "_000_init"
-        (bucket / f"{ts0}.md").write_text(prev_content, encoding="utf-8")
+    with _DOC_SAVE_LOCK:
+        bucket = _history_bucket_dir(norm_rel)
+        bucket.mkdir(parents=True, exist_ok=True)
         snaps = sorted(bucket.glob("*.md"))
 
-    if snaps and not force:
-        latest_txt = snaps[-1].read_text(encoding="utf-8", errors="replace")
-        if latest_txt == content:
-            return
-        # Record snapshot when content delta >= 15 chars or line count changed or >= 90s elapsed since last snapshot
-        char_diff = abs(len(content) - len(latest_txt))
-        age_sec = time.time() - snaps[-1].stat().st_mtime
-        if char_diff < 15 and age_sec < 90 and sum(1 for a, b in zip(content, latest_txt) if a != b) < 15:
-            return
+        # If file existed prior to first snapshot and had different text, preserve original baseline first
+        if not snaps and prev_content is not None and prev_content != content and prev_content.strip():
+            ts0 = datetime.now().strftime("%Y%m%d_%H%M%S") + "_000_init"
+            (bucket / f"{ts0}.md").write_text(prev_content, encoding="utf-8")
+            snaps = sorted(bucket.glob("*.md"))
 
-    ts_now = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
-    snap_file = bucket / f"{ts_now}.md"
-    snap_file.write_text(content, encoding="utf-8")
+        if snaps and not force:
+            try:
+                latest_txt = snaps[-1].read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                latest_txt = ""
+            if latest_txt == content:
+                return
+            # Record snapshot when content delta >= 15 chars or line count changed or >= 90s elapsed since last snapshot
+            char_diff = abs(len(content) - len(latest_txt))
+            try:
+                age_sec = time.time() - snaps[-1].stat().st_mtime
+            except OSError:
+                age_sec = 999.0
+            if char_diff < 15 and age_sec < 90 and sum(1 for a, b in zip(content, latest_txt) if a != b) < 15:
+                return
 
-    all_snaps = sorted(bucket.glob("*.md"))
-    if len(all_snaps) > 20:
-        for old_f in all_snaps[:-20]:
-            old_f.unlink(missing_ok=True)
+        ts_now = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        snap_file = bucket / f"{ts_now}_{uuid.uuid4().hex[:4]}.md"
+        snap_file.write_text(content, encoding="utf-8")
+
+        all_snaps = sorted(bucket.glob("*.md"))
+        if len(all_snaps) > 20:
+            for old_f in all_snaps[:-20]:
+                old_f.unlink(missing_ok=True)
 
 
 async def api_workspace_tree(request: Request) -> JSONResponse:
@@ -136,12 +261,16 @@ async def api_workspace_category_create(request: Request) -> JSONResponse:
 
     wmeta = load_writing_meta()
     existing_ids = {c["id"].lower() for c in wmeta["categories"]} | _RESERVED_TOP_DIRS
+    from backend.state import _WIN_RESERVED_DEVICE_NAMES
 
-    base_slug = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", label).strip(". _")[:32] or f"栏目_{int(time.time())}"
+    base_slug = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]+", "_", label)
+    base_slug = re.sub(r"_+", "_", base_slug).strip("_-")[:28]
+    if not base_slug or base_slug.split(".", 1)[0].upper() in _WIN_RESERVED_DEVICE_NAMES:
+        base_slug = f"cat_{int(time.time())}"
     cat_id = base_slug
     seq = 2
     while cat_id.lower() in existing_ids:
-        cat_id = f"{base_slug}_{seq}"
+        cat_id = f"{base_slug[:24]}_{seq}"
         seq += 1
 
     (WORKSPACE_DIR / cat_id).mkdir(parents=True, exist_ok=True)
@@ -179,8 +308,12 @@ async def api_workspace_category_update(request: Request) -> JSONResponse:
 
 
 async def api_workspace_category_delete(request: Request) -> JSONResponse:
+    from backend.state import RESERVED_WORKSPACE_TOP_DIRS, is_valid_category_id
+
     cat_id = (request.query_params.get("id") or "").strip()
     force = (request.query_params.get("force") or "").lower() in ("1", "true", "yes")
+    if not is_valid_category_id(cat_id) or cat_id.lower() in RESERVED_WORKSPACE_TOP_DIRS:
+        return JSONResponse({"ok": False, "error": "非法或受保护的系统目录，禁止删除"}, status_code=400)
     wmeta = load_writing_meta()
     target = next((c for c in wmeta["categories"] if c["id"] == cat_id), None)
     if not target:
@@ -189,6 +322,8 @@ async def api_workspace_category_delete(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "系统内置核心栏目不可删除（可直接右键编辑它的名称或图标）"}, status_code=400)
 
     cat_dir = safe_workspace_path(cat_id)
+    if normalize_resolved_path(cat_dir) == normalize_resolved_path(WORKSPACE_DIR):
+        return JSONResponse({"ok": False, "error": "禁止删除工作区根目录"}, status_code=400)
     if cat_dir.is_dir():
         has_docs = any(fp.is_file() and not fp.name.startswith(".") for fp in cat_dir.rglob("*"))
         if has_docs and not force:
@@ -287,9 +422,12 @@ async def api_icon_library_upload(request: Request) -> JSONResponse:
     if uf is None:
         return JSONResponse({"ok": False, "error": "未收到图标图片"}, status_code=400)
 
-    raw_bytes = await uf.read()
+    _max_icon_bytes = 20 * 1024 * 1024
+    raw_bytes = await uf.read(_max_icon_bytes + 1)
     if not raw_bytes:
         return JSONResponse({"ok": False, "error": "图片内容为空"}, status_code=400)
+    if len(raw_bytes) > _max_icon_bytes:
+        return JSONResponse({"ok": False, "error": "单张图标图片不能超过 20 MB"}, status_code=413)
 
     orig_name = str(form.get("orig_name") or getattr(uf, "filename", "图标.png") or "图标.png")
     target_type = str(form.get("target_type") or "").strip()
@@ -333,9 +471,12 @@ async def api_icon_library_upload(request: Request) -> JSONResponse:
 async def api_icon_library_delete(request: Request) -> JSONResponse:
     fname = request.path_params["file_name"]
     try:
+        from backend.icon_manager import mark_icon_dismissed
+
         target = resolve_icon_library_file(fname)
         if target.is_file():
             target.unlink()
+        mark_icon_dismissed(target.name)
         wmeta = load_writing_meta()
         changed = False
         for c in wmeta["categories"]:
@@ -394,23 +535,28 @@ async def api_workspace_folder_create(request: Request) -> JSONResponse:
 
 async def api_workspace_folder_rename(request: Request) -> JSONResponse:
     body = await request.json()
-    old_rel = str(body.get("rel_path") or "").strip().replace("\\", "/").strip("/")
-    new_name = re.sub(r'[\\/:*?"<>|]+', "_", str(body.get("new_name") or "").strip())
-    if not old_rel or "/" not in old_rel:
-        return JSONResponse({"ok": False, "error": "顶级分类不可重命名，请重命名子文件夹"}, status_code=400)
-    if old_rel in _PROTECTED_BUILTIN_SUBFOLDERS:
-        return JSONResponse({"ok": False, "error": "「规则书资料」的内置标准体系文件夹（DND5/COC7th/无限/FU/匕首之心/写作学习资源）受系统保护不可重命名，可在其内部创建子文件夹"}, status_code=400)
-    if not new_name:
-        return JSONResponse({"ok": False, "error": "新名称不能为空"}, status_code=400)
+    old_rel_raw = str(body.get("rel_path") or "").strip()
+    new_name = re.sub(r'[\\/:*?"<>|]+', "_", str(body.get("new_name") or "").strip()).strip(". ")
+    if not new_name or new_name in {".", ".."}:
+        return JSONResponse({"ok": False, "error": "新名称不能为空或非法字符"}, status_code=400)
     try:
-        src = safe_workspace_path(old_rel)
+        src, old_rel = _resolve_guarded_subfolder(old_rel_raw, "重命名")
         if not src.is_dir():
             return JSONResponse({"ok": False, "error": "原文件夹不存在"}, status_code=404)
-        dst = src.parent / new_name
+        dst = normalize_resolved_path(src.parent / new_name)
+        if dst.parent != src.parent:
+            return JSONResponse({"ok": False, "error": "非法文件夹目标名称"}, status_code=400)
         if dst.exists():
             return JSONResponse({"ok": False, "error": "同名文件夹已存在"}, status_code=400)
         src.rename(dst)
-        new_rel = dst.relative_to(WORKSPACE_DIR).as_posix()
+        ws_root = normalize_resolved_path(WORKSPACE_DIR)
+        new_rel = dst.relative_to(ws_root).as_posix()
+        # Migrate Time-Machine `.history` buckets for all documents inside the renamed folder
+        for fp in dst.rglob("*"):
+            if fp.is_file() and fp.suffix.lower() in {".md", ".txt"}:
+                new_doc_rel = normalize_resolved_path(fp).relative_to(ws_root).as_posix()
+                old_doc_rel = old_rel + new_doc_rel[len(new_rel) :]
+                _migrate_history_bucket(old_doc_rel, new_doc_rel)
         wmeta = load_writing_meta()
         fi = wmeta.get("folder_icons") or {}
         updated_fi: dict[str, str] = {}
@@ -427,19 +573,15 @@ async def api_workspace_folder_rename(request: Request) -> JSONResponse:
         log.info("重命名文件夹: %s -> %s", old_rel, new_rel)
         return JSONResponse({"ok": True, "old_rel": old_rel, "rel_path": new_rel, "name": new_name})
     except Exception as exc:
-        log.warning("重命名文件夹失败 (%s): %s", old_rel, exc)
+        log.warning("重命名文件夹失败 (%s): %s", old_rel_raw, exc)
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
 async def api_workspace_folder_delete(request: Request) -> JSONResponse:
-    rel_p = (request.query_params.get("path") or "").strip().replace("\\", "/").strip("/")
+    rel_p_raw = (request.query_params.get("path") or "").strip()
     force = (request.query_params.get("force") or "").lower() in ("1", "true", "yes")
-    if not rel_p or "/" not in rel_p:
-        return JSONResponse({"ok": False, "error": "顶级系统分类不可删除"}, status_code=400)
-    if rel_p in _PROTECTED_BUILTIN_SUBFOLDERS:
-        return JSONResponse({"ok": False, "error": "「规则书资料」的内置标准体系文件夹（DND5/COC7th/无限/FU/匕首之心/写作学习资源）受系统保护不可删除"}, status_code=400)
     try:
-        target = safe_workspace_path(rel_p)
+        target, rel_p = _resolve_guarded_subfolder(rel_p_raw, "删除")
         if not target.is_dir():
             return JSONResponse({"ok": False, "error": "文件夹不存在"}, status_code=404)
         has_docs = any(fp.is_file() and not fp.name.startswith(".") for fp in target.rglob("*"))
@@ -457,7 +599,7 @@ async def api_workspace_folder_delete(request: Request) -> JSONResponse:
         log.info("删除文件夹: %s (force=%s)", rel_p, force)
         return JSONResponse({"ok": True})
     except Exception as exc:
-        log.warning("删除文件夹失败 (%s): %s", rel_p, exc)
+        log.warning("删除文件夹失败 (%s): %s", rel_p_raw, exc)
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
@@ -480,15 +622,27 @@ async def api_workspace_file_get(request: Request) -> JSONResponse:
                 }
             )
         if ext in {".docx", ".xlsx"}:
-            parsed = await asyncio.to_thread(ingest_file, target)
+            if fsize >= 256 * 1024:
+                parsed = await WORKER_SUPERVISOR.run_task(
+                    "ingest_document",
+                    {"file_path": str(target), "return_text": True},
+                    timeout_sec=90.0,
+                )
+            else:
+                parsed = await asyncio.to_thread(ingest_file, target)
+            doc_txt = str(parsed.get("text") or "")
+            doc_trunc = False
+            if len(doc_txt) > 300_000:
+                doc_txt = doc_txt[:300_000] + f"\n\n... [文档较大（共 {len(doc_txt)} 字），预览视图仅展示前 30 万字以保障流畅度] ..."
+                doc_trunc = True
             return JSONResponse(
                 {
                     "ok": True,
                     "rel_path": rel_p,
                     "name": target.name,
-                    "content": parsed["text"],
+                    "content": doc_txt,
                     "readonly_binary": True,
-                    "truncated": False,
+                    "truncated": doc_trunc,
                 }
             )
         if ext in {".html", ".doc", ".htm"}:
@@ -501,7 +655,7 @@ async def api_workspace_file_get(request: Request) -> JSONResponse:
                     "size": fsize,
                 }
             )
-        raw_text = target.read_text(encoding="utf-8", errors="replace")
+        raw_text = await asyncio.to_thread(read_workspace_text_auto, target)
         truncated = False
         if len(raw_text) > 300_000:
             raw_text = raw_text[:300_000] + f"\n\n... [文件较大（共 {len(raw_text)} 字），编辑器仅展示前 30 万字以保障流畅度] ..."
@@ -528,7 +682,8 @@ async def api_workspace_raw_file(request: Request) -> Response:
             ".svg": "image/svg+xml",
             ".ico": "image/x-icon",
         }.get(ext, "application/octet-stream")
-        return FileResponse(str(target), media_type=mime)
+        hdrs = _RAW_SVG_SANDBOX_HEADERS if ext == ".svg" else {"X-Content-Type-Options": "nosniff"}
+        return FileResponse(str(target), media_type=mime, headers=hdrs)
     except Exception:
         return Response(status_code=400)
 
@@ -538,20 +693,20 @@ async def api_workspace_raw_html(request: Request) -> Response:
     try:
         target = safe_workspace_path(rel_p)
         if not target.is_file():
-            return HTMLResponse("<p>文件不存在</p>", status_code=404)
+            return HTMLResponse("<p>文件不存在</p>", status_code=404, headers=_RAW_HTML_SANDBOX_HEADERS)
         # Fast-path zero-RAM streaming for plain `.html`/`.htm` files (no MHTML unpacking needed)
         with target.open("rb") as fp:
             head_b = fp.read(512)
         head_s = head_b.decode("utf-8", errors="ignore").lstrip()
         if target.suffix.lower() in {".html", ".htm"} and not (head_s.startswith("MIME-Version:") or "multipart/related" in head_s):
-            return FileResponse(str(target), media_type="text/html; charset=utf-8")
+            return FileResponse(str(target), media_type="text/html; charset=utf-8", headers=_RAW_HTML_SANDBOX_HEADERS)
         raw_bytes = await asyncio.to_thread(target.read_bytes)
         playable_html = await asyncio.to_thread(mhtml_or_html_to_browser_html, raw_bytes)
         del raw_bytes
         gc.collect()
-        return HTMLResponse(playable_html)
+        return HTMLResponse(playable_html, headers=_RAW_HTML_SANDBOX_HEADERS)
     except Exception as exc:
-        return HTMLResponse(f"<p>{exc}</p>", status_code=400)
+        return HTMLResponse(f"<p>{html_lib.escape(str(exc))}</p>", status_code=400, headers=_RAW_HTML_SANDBOX_HEADERS)
 
 
 async def api_workspace_open_external(request: Request) -> JSONResponse:
@@ -561,6 +716,10 @@ async def api_workspace_open_external(request: Request) -> JSONResponse:
     try:
         target = safe_workspace_path(rel_p)
         if open_mode == "direct" and target.is_file():
+            if target.suffix.lower() in _DANGEROUS_OPEN_EXEC_EXTS:
+                # Never ShellExecute dangerous script/executable files from workspace; reveal safely in Explorer instead
+                subprocess.Popen(["explorer.exe", f"/select,{target}"])
+                return JSONResponse({"ok": True, "path": str(target), "downgraded_to_reveal": True})
             os.startfile(str(target))
         elif target.is_file():
             subprocess.Popen(["explorer.exe", f"/select,{target}"])
@@ -574,25 +733,51 @@ async def api_workspace_open_external(request: Request) -> JSONResponse:
 
 async def api_workspace_file_save(request: Request) -> JSONResponse:
     body = await request.json()
-    rel_p = str(body.get("rel_path") or "").strip()
+    raw_rel = str(body.get("rel_path") or "")
+    if raw_rel and raw_rel.endswith((" ", ".")):
+        return JSONResponse({"ok": False, "error": "文件名末尾不能包含空格或句点"}, status_code=400)
+    rel_p = raw_rel.strip()
     content = str(body.get("content") or "")
     force_snap = bool(body.get("force_snapshot", False))
     if not rel_p:
         return JSONResponse({"ok": False, "error": "路径不能为空"}, status_code=400)
     if not Path(rel_p).suffix:
         rel_p += ".md"
+    if Path(rel_p).suffix.lower() not in _ALLOWED_TEXT_SAVE_EXTS:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "创作编辑器仅支持保存纯文本文档（.md / .txt / .json / .csv），不支持直接写入该扩展名",
+            },
+            status_code=400,
+        )
     try:
         target = safe_workspace_path(rel_p)
+        ws_root = normalize_resolved_path(WORKSPACE_DIR)
+        canon_rel = target.relative_to(ws_root).as_posix()
+        if "/" not in canon_rel or canon_rel.split("/")[0].lower() in _RESERVED_TOP_DIRS_LOWER:
+            return JSONResponse({"ok": False, "error": "请将文档保存在有效写作分类栏目下"}, status_code=400)
         prev_txt: str | None = None
-        if target.is_file() and target.stat().st_size < 1_500_000:
-            try:
-                prev_txt = target.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                prev_txt = None
-        target.parent.mkdir(parents=True, exist_ok=True)
-        b_len = len(content.encode("utf-8"))
-        target.write_text(content, encoding="utf-8")
-        norm_rel = rel_p.replace("\\", "/")
+        if target.is_file():
+            existing_sz = target.stat().st_size
+            if existing_sz > 300_000 and not bool(body.get("allow_overwrite_large", False)):
+                existing_txt = await asyncio.to_thread(read_workspace_text_auto, target)
+                if len(existing_txt) > 300_000 and len(content) < 280_000:
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "large_file_protected": True,
+                            "error": f"目标文档超过 30 万字（共 {len(existing_txt)} 字），已拦截直接覆盖以防截断丢失原内容",
+                        },
+                        status_code=409,
+                    )
+            if existing_sz < 1_500_000:
+                try:
+                    prev_txt = await asyncio.to_thread(read_workspace_text_auto, target)
+                except Exception:
+                    prev_txt = None
+        b_len = await asyncio.to_thread(_atomic_write_text_sync, target, content)
+        norm_rel = canon_rel
         if target.suffix.lower() in {".md", ".txt"}:
             await asyncio.to_thread(_record_history_snapshot_sync, norm_rel, content, prev_txt, force_snap)
         log.info("保存创作文档: %s (%d bytes)", norm_rel, b_len)
@@ -602,16 +787,110 @@ async def api_workspace_file_save(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
+def _resolve_deletable_workspace_file(rel_p: str) -> Path:
+    """Validate that `rel_p` points to a user document (blocking root files, system reserved dirs, and `.keep`)."""
+    from backend.state import RESERVED_WORKSPACE_TOP_DIRS
+
+    norm = str(rel_p or "").strip().replace("\\", "/").strip("/")
+    if "/" not in norm:
+        raise ValueError("禁止删除工作区根目录文件")
+    top_dir = norm.split("/", 1)[0].lower()
+    if top_dir in RESERVED_WORKSPACE_TOP_DIRS or top_dir.startswith("."):
+        raise ValueError(f"系统保留目录受保护，禁止删除: {top_dir}")
+    target = safe_workspace_path(norm)
+    if target.name.lower() == ".keep":
+        raise ValueError("内置目录保护文件 (.keep) 不可删除")
+    return target
+
+
 async def api_workspace_file_delete(request: Request) -> JSONResponse:
     rel_p = request.query_params.get("path") or ""
     try:
-        target = safe_workspace_path(rel_p)
+        target = _resolve_deletable_workspace_file(rel_p)
         if target.is_file():
             target.unlink()
             log.info("删除创作文档: %s", rel_p)
         return JSONResponse({"ok": True})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+async def api_workspace_batch_delete(request: Request) -> JSONResponse:
+    """Batch delete multiple workspace files and/or non-protected subfolders in one atomic call."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "无效的请求体"}, status_code=400)
+
+    raw_files = body.get("files") if isinstance(body.get("files"), list) else []
+    raw_folders = body.get("folders") if isinstance(body.get("folders"), list) else []
+    if not raw_files and not raw_folders:
+        return JSONResponse({"ok": False, "error": "未选择任何待删除的文档或文件夹"}, status_code=400)
+
+    deleted_folders: list[str] = []
+    deleted_files: list[str] = []
+    skipped: list[dict[str, str]] = []
+
+    # Sort folders shallowest-first or deepest-first: deepest-first avoids parent-child ordering issues,
+    # or deduplicate child folders covered by selected parent folders.
+    norm_folders = sorted(
+        {str(p or "").strip().replace("\\", "/").strip("/") for p in raw_folders if str(p or "").strip()},
+        key=lambda s: (s.count("/"), len(s)),
+    )
+    for rel_f_raw in norm_folders:
+        try:
+            target_dir, canon_f = _resolve_guarded_subfolder(rel_f_raw, "删除")
+            if any(canon_f == done or canon_f.startswith(done + "/") for done in deleted_folders):
+                continue
+            if target_dir.is_dir():
+                shutil.rmtree(target_dir)
+                deleted_folders.append(canon_f)
+        except Exception as exc:
+            skipped.append({"path": rel_f_raw, "reason": str(exc)})
+
+    if deleted_folders:
+        wmeta = load_writing_meta()
+        fi = dict(wmeta.get("folder_icons") or {})
+        changed_fi = False
+        for k in list(fi.keys()):
+            if any(k == df or k.startswith(df + "/") for df in deleted_folders):
+                fi.pop(k, None)
+                changed_fi = True
+        if changed_fi:
+            wmeta["folder_icons"] = fi
+            save_writing_meta(wmeta)
+
+    norm_files = sorted(
+        {str(p or "").strip().replace("\\", "/").strip("/") for p in raw_files if str(p or "").strip()}
+    )
+    for rel_p in norm_files:
+        if any(rel_p.startswith(df + "/") for df in deleted_folders):
+            deleted_files.append(rel_p)
+            continue
+        try:
+            target_fp = _resolve_deletable_workspace_file(rel_p)
+            if target_fp.is_file():
+                target_fp.unlink()
+                deleted_files.append(rel_p)
+        except Exception as exc:
+            skipped.append({"path": rel_p, "reason": str(exc)})
+
+    log.info(
+        "批量删除写作目录项: 成功删除 %d 篇文档, %d 个文件夹 (跳过 %d 项)",
+        len(deleted_files),
+        len(deleted_folders),
+        len(skipped),
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "deleted_files": deleted_files,
+            "deleted_folders": deleted_folders,
+            "deleted_file_count": len(deleted_files),
+            "deleted_folder_count": len(deleted_folders),
+            "skipped": skipped,
+        }
+    )
 
 
 async def api_workspace_sync_pc_states(request: Request) -> JSONResponse:
@@ -627,10 +906,13 @@ async def api_workspace_sync_pc_states(request: Request) -> JSONResponse:
         "| 角色名 | QQ号 | 期初名片快照 | 最新实时名片 | 本场净变化 |",
         "| :--- | :--- | :--- | :--- | :--- |",
     ]
+    def _esc_cell(v: Any) -> str:
+        return str(v or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
     for cs in ACTIVE_SESSION["character_states"]:
-        deltas = "、".join(cs.get("net_deltas") or []) or "无数值增减"
+        deltas = _esc_cell("、".join(cs.get("net_deltas") or []) or "无数值增减")
         lines.append(
-            f"| **{cs['character']}** | `{cs['sender_uin']}` | `{cs['initial_card']}` | **`{cs['final_card']}`** | {deltas} |"
+            f"| **{_esc_cell(cs.get('character'))}** | `{_esc_cell(cs.get('sender_uin'))}` | `{_esc_cell(cs.get('initial_card'))}` | **`{_esc_cell(cs.get('final_card'))}`** | {deltas} |"
         )
 
     if ACTIVE_SESSION["status_changes"]:
@@ -692,6 +974,7 @@ async def api_workspace_paste_image(request: Request) -> JSONResponse:
     orig_name = "paste.png"
     doc_rel = ""
 
+    _MAX_PASTE_IMG_BYTES = 25 * 1024 * 1024
     if "multipart/form-data" in ctype:
         form = await request.form()
         doc_rel = str(form.get("doc_rel_path") or "").strip().replace("\\", "/").lstrip("/")
@@ -701,7 +984,9 @@ async def api_workspace_paste_image(request: Request) -> JSONResponse:
             uf = files[0] if files else None
         if uf is not None:
             orig_name = str(getattr(uf, "filename", "paste.png") or "paste.png")
-            raw_bytes = await uf.read()
+            raw_bytes = await uf.read(_MAX_PASTE_IMG_BYTES + 1)
+            if len(raw_bytes) > _MAX_PASTE_IMG_BYTES:
+                return JSONResponse({"ok": False, "error": "粘贴图片体积超过 25MB 上限"}, status_code=413)
     else:
         body = await request.json()
         doc_rel = str(body.get("doc_rel_path") or "").strip().replace("\\", "/").lstrip("/")
@@ -710,12 +995,20 @@ async def api_workspace_paste_image(request: Request) -> JSONResponse:
         if "," in data_url:
             import base64
 
-            raw_bytes = base64.b64decode(data_url.split(",", 1)[1])
+            b64_part = data_url.split(",", 1)[1]
+            if len(b64_part) > int(_MAX_PASTE_IMG_BYTES * 1.4):
+                return JSONResponse({"ok": False, "error": "粘贴图片体积超过 25MB 上限"}, status_code=413)
+            try:
+                raw_bytes = base64.b64decode(b64_part)
+            except Exception:
+                return JSONResponse({"ok": False, "error": "无效的 Base64 图片数据"}, status_code=400)
+            if len(raw_bytes) > _MAX_PASTE_IMG_BYTES:
+                return JSONResponse({"ok": False, "error": "粘贴图片体积超过 25MB 上限"}, status_code=413)
 
     if not raw_bytes:
         return JSONResponse({"ok": False, "error": "剪贴板图片内容为空"}, status_code=400)
 
-    # Detect image format by magic header
+    # Detect image format strictly by magic header (reject non-image spoofed/script bytes)
     if raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
         ext = ".gif"
     elif raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
@@ -724,8 +1017,22 @@ async def api_workspace_paste_image(request: Request) -> JSONResponse:
         ext = ".jpg"
     elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         ext = ".webp"
+    elif raw_bytes[:2] == b"BM":
+        ext = ".bmp"
     else:
-        ext = Path(orig_name).suffix.lower() if Path(orig_name).suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"} else ".png"
+        return JSONResponse({"ok": False, "error": "剪贴板数据不是受支持的有效图片格式（仅支持 PNG / JPG / GIF / WEBP / BMP）"}, status_code=400)
+
+    try:
+        import io as _io
+        from PIL import Image
+
+        with Image.open(_io.BytesIO(raw_bytes)) as im_chk:
+            iw, ih = im_chk.size
+            if iw <= 0 or ih <= 0 or iw * ih > 36_000_000:
+                return JSONResponse({"ok": False, "error": "粘贴图片尺寸异常或超过 3600 万像素安全上限"}, status_code=400)
+            im_chk.verify()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "粘贴的图片数据已损坏或不完整，无法解码"}, status_code=400)
 
     assets_dir = WORKSPACE_DIR / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -790,10 +1097,10 @@ def _search_workspace_sync(query: str, limit: int = 60) -> list[dict[str, Any]]:
                 )
 
             fp = WORKSPACE_DIR / rel_p
-            if fp.suffix.lower() not in text_exts or f.get("size", 0) > 1_600_000:
+            if fp.suffix.lower() not in text_exts or f.get("size", 0) > 20_000_000:
                 continue
             try:
-                body = fp.read_text(encoding="utf-8", errors="replace")
+                body = read_workspace_text_auto(fp)
             except Exception:
                 continue
             body_low = body.lower()
@@ -878,10 +1185,10 @@ def _find_backlinks_sync(target_rel: str) -> list[dict[str, Any]]:
             if rel_p == norm_target:
                 continue
             fp = WORKSPACE_DIR / rel_p
-            if fp.suffix.lower() not in {".md", ".txt"} or f.get("size", 0) > 1_200_000:
+            if fp.suffix.lower() not in {".md", ".txt"} or f.get("size", 0) > 20_000_000:
                 continue
             try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
+                txt = read_workspace_text_auto(fp)
             except Exception:
                 continue
             txt_low = txt.lower()
@@ -926,7 +1233,8 @@ def _build_chronicle_sync() -> dict[str, Any]:
     """Pain point #20: Group `logs/` archived sessions into a chronological campaign chronicle timeline."""
     _folders, files = scan_module_tree("logs")
     entries: list[dict[str, Any]] = []
-    date_re = re.compile(r"(20\d{2}[-_./]?\d{2}[-_./]?\d{2}|\d{4}-\d{2}-\d{2}|\d{8})")
+    # Match only valid calendar YYYY-MM-DD / YYYYMMDD dates (19xx/20xx, month 01-12, day 01-31) not embedded inside 9-10 digit QQ group IDs
+    date_re = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_./]?(0[1-9]|1[0-2])[-_./]?(0[1-9]|[12]\d|3[01])(?!\d)")
 
     for f in files:
         rel_p = f["rel_path"]
@@ -942,9 +1250,7 @@ def _build_chronicle_sync() -> dict[str, Any]:
 
         m_dt = date_re.search(name)
         if m_dt:
-            raw_d = re.sub(r"[-_./]", "", m_dt.group(1))
-            if len(raw_d) == 8:
-                session_date = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+            session_date = f"{m_dt.group(1)}-{m_dt.group(2)}-{m_dt.group(3)}"
 
         if not campaign:
             # Infer campaign prefix before `_` or date
@@ -1016,31 +1322,78 @@ async def api_workspace_chronicle(request: Request) -> JSONResponse:
 
 def _markdown_to_print_html(md_text: str, doc_title: str, doc_dir: Path) -> str:
     """Convert workspace Markdown (headings, tables, lists, Fate Clocks, local images) into crisp A4 book HTML."""
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
+
     def _inline_fmt(s: str) -> str:
         esc = html_lib.escape(s)
-        # Images `![alt](href)` -> resolve relative to doc_dir or WORKSPACE_DIR as `file:///` URI for headless Chromium PDF
+
+        # Images `![alt](href)` -> resolve strictly within `WORKSPACE_DIR` as `file:///` URI for headless Chromium PDF
         def _repl_img(m: re.Match[str]) -> str:
             alt_t, raw_src = m.group(1), html_lib.unescape(m.group(2).strip())
-            if raw_src.startswith(("http://", "https://", "data:", "file:")):
+            resolved = ""
+            if raw_src.startswith(("http://", "https://", "data:image/")):
                 resolved = raw_src
+            elif raw_src.startswith("file:"):
+                try:
+                    parsed_u = urllib.parse.urlparse(raw_src)
+                    local_p = normalize_resolved_path(Path(urllib.parse.unquote(parsed_u.path.lstrip("/") if os.name == "nt" else parsed_u.path)))
+                    if local_p.is_file() and local_p.is_relative_to(ws_root):
+                        opt_chosen, _m, _e, _g = prepare_optimized_embed_image(local_p, compress_oversized=True)
+                        resolved = opt_chosen.resolve().as_uri()
+                except Exception:
+                    resolved = ""
             else:
-                cand1 = (doc_dir / raw_src).resolve()
-                cand2 = (WORKSPACE_DIR / raw_src.lstrip("/")).resolve()
-                chosen = cand1 if cand1.is_file() else (cand2 if cand2.is_file() else None)
-                if chosen:
-                    opt_chosen, _m, _e, _g = prepare_optimized_embed_image(chosen, compress_oversized=True)
-                    resolved = opt_chosen.resolve().as_uri()
-                else:
-                    resolved = raw_src
+                rel_candidate = raw_src
+                if raw_src.startswith("/api/workspace/raw-file"):
+                    q_map = urllib.parse.parse_qs(urllib.parse.urlparse(raw_src).query)
+                    rel_candidate = (q_map.get("path") or [""])[0]
+                unq = urllib.parse.unquote(rel_candidate).strip()
+                if unq:
+                    chosen: Path | None = None
+                    for base_d in (doc_dir, WORKSPACE_DIR):
+                        try:
+                            cand = normalize_resolved_path(base_d / unq.lstrip("/\\"))
+                            if cand.is_file() and cand.is_relative_to(ws_root):
+                                chosen = cand
+                                break
+                        except Exception:
+                            continue
+                    if chosen is not None:
+                        opt_chosen, _m, _e, _g = prepare_optimized_embed_image(chosen, compress_oversized=True)
+                        resolved = opt_chosen.resolve().as_uri()
+            if not resolved:
+                return f'<span style="color:#64748b;font-size:12px;">[配图：{alt_t or "未找到本地文件"}]</span>'
             return f'<div style="margin:10px 0;"><img src="{html_lib.escape(resolved)}" alt="{alt_t}" style="max-width:100%;max-height:460px;border-radius:6px;" /></div>'
 
-        esc = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", _repl_img, esc)
+        code_spans: list[str] = []
+
+        def _stash_code(m: re.Match[str]) -> str:
+            idx_c = len(code_spans)
+            code_spans.append(m.group(1))
+            return f"\x00C{idx_c}\x00"
+
+        def _repl_link(m: re.Match[str]) -> str:
+            label = m.group(1)
+            raw_href = html_lib.unescape(m.group(2)).strip()
+            low_href = raw_href.lower()
+            if low_href.startswith(("https://", "http://", "mailto:", "#")):
+                safe_href = html_lib.escape(raw_href, quote=True)
+                return f'<a href="{safe_href}" style="color:#2563eb;text-decoration:none;">{label}</a>'
+            return label
+
+        esc = re.sub(r"`([^`]+)`", _stash_code, esc)
+        esc = re.sub(r"!\[([^\]]*)\]\(((?:[^()]+|\([^()]*\))+)\)", _repl_img, esc)
         esc = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: f'<span style="color:#1d4ed8;font-weight:600;">{m.group(2) or m.group(1)}</span>', esc)
-        esc = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2" style="color:#2563eb;text-decoration:none;">\1</a>', esc)
+        esc = re.sub(r"\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)", _repl_link, esc)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
         esc = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", esc)
         esc = re.sub(r"~~([^~]+)~~", r"<del>\1</del>", esc)
-        esc = re.sub(r"`([^`]+)`", r'<code style="background:#f1f5f9;padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:12px;">\1</code>', esc)
+        if code_spans:
+            esc = re.sub(
+                r"\x00C(\d+)\x00",
+                lambda m: f'<code style="background:#f1f5f9;padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:12px;">{code_spans[int(m.group(1))]}</code>',
+                esc,
+            )
         return esc
 
     lines = md_text.splitlines()
@@ -1080,7 +1433,44 @@ def _markdown_to_print_html(md_text: str, doc_title: str, doc_dir: Path) -> str:
 
         s = ln.strip()
         if s.startswith("|") and s.endswith("|") and s.count("|") >= 2:
-            cells = [c.strip() for c in s.strip("|").split("|")]
+            # State-machine table row splitter: ignore `|` inside inline code, `[[wiki|alias]]`, and escaped `\|`
+            inner_row = s[1:-1]
+            cells: list[str] = []
+            cur_c: list[str] = []
+            in_inline_code = False
+            wiki_depth = 0
+            ci = 0
+            n_row = len(inner_row)
+            while ci < n_row:
+                ch = inner_row[ci]
+                if ch == "\\" and ci + 1 < n_row and inner_row[ci + 1] == "|":
+                    cur_c.append("|")
+                    ci += 2
+                    continue
+                if ch == "`":
+                    in_inline_code = not in_inline_code
+                    cur_c.append(ch)
+                    ci += 1
+                    continue
+                if not in_inline_code:
+                    if inner_row[ci : ci + 2] == "[[":
+                        wiki_depth += 1
+                        cur_c.append("[[")
+                        ci += 2
+                        continue
+                    if inner_row[ci : ci + 2] == "]]" and wiki_depth > 0:
+                        wiki_depth -= 1
+                        cur_c.append("]]")
+                        ci += 2
+                        continue
+                    if ch == "|" and wiki_depth == 0:
+                        cells.append("".join(cur_c).strip())
+                        cur_c = []
+                        ci += 1
+                        continue
+                cur_c.append(ch)
+                ci += 1
+            cells.append("".join(cur_c).strip())
             tbl_buf.append(cells)
             continue
         else:
@@ -1092,14 +1482,7 @@ def _markdown_to_print_html(md_text: str, doc_title: str, doc_dir: Path) -> str:
         if re.fullmatch(r"[-*_]{3,}", s):
             out.append('<hr style="border:none;border-top:1px solid #cbd5e1;margin:16px 0;" />')
             continue
-        m_h = re.match(r"^(#{1,6})\s+(.+)$", s)
-        if m_h:
-            lvl = len(m_h.group(1))
-            sizes = {1: "22px", 2: "18px", 3: "15.5px", 4: "14px", 5: "13px", 6: "12.5px"}
-            bdr = "border-bottom:1.5px solid #e2e8f0;padding-bottom:6px;" if lvl <= 2 else ""
-            out.append(f'<h{lvl} style="font-size:{sizes[lvl]};color:#0f172a;margin:18px 0 8px;{bdr}">{_inline_fmt(m_h.group(2))}</h{lvl}>')
-            continue
-        m_clk = re.search(r"【命刻】\s*([^0-9\n]+?)\s*(\d+)\s*/\s*(\d+)", s)
+        m_clk = re.match(r"^(?:#{1,6}\s*)?[-*+]?\s*【命刻】\s*(.+?)(?:\s+|(?=`))`?(\d+)\s*/\s*(\d+)`?\s*$", s)
         if m_clk:
             cname, cur_v, max_v = m_clk.group(1).strip(), int(m_clk.group(2)), max(1, int(m_clk.group(3)))
             pct = min(100, round(cur_v * 100 / max_v))
@@ -1109,6 +1492,24 @@ def _markdown_to_print_html(md_text: str, doc_title: str, doc_dir: Path) -> str:
                 f'<div style="height:8px;background:#e2e8f0;border-radius:99px;margin-top:6px;overflow:hidden;"><div style="width:{pct}%;height:100%;background:#0099ff;"></div></div>'
                 f"</div>"
             )
+            continue
+        m_h = re.match(r"^(#{1,6})\s+(.+)$", s)
+        if m_h:
+            lvl = len(m_h.group(1))
+            sizes = {1: "22px", 2: "18px", 3: "15.5px", 4: "14px", 5: "13px", 6: "12.5px"}
+            bdr = "border-bottom:1.5px solid #e2e8f0;padding-bottom:6px;" if lvl <= 2 else ""
+            out.append(f'<h{lvl} style="font-size:{sizes[lvl]};color:#0f172a;margin:18px 0 8px;{bdr}">{_inline_fmt(m_h.group(2))}</h{lvl}>')
+            continue
+        if s == "<details>":
+            out.append('<details open style="margin:10px 0;padding:8px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">')
+            continue
+        if s == "</details>":
+            out.append("</details>")
+            continue
+        if s.startswith("<summary>") and s.endswith("</summary>"):
+            sum_inner = s[len("<summary>") : -len("</summary>")]
+            sum_inner = re.sub(r"</?b>", "**", sum_inner, flags=re.IGNORECASE)
+            out.append(f'<summary style="font-weight:700;color:#0f172a;margin-bottom:6px;">{_inline_fmt(sum_inner)}</summary>')
             continue
         if s.startswith(">"):
             out.append(f'<blockquote style="margin:8px 0;padding:8px 14px;border-left:4px solid #3b82f6;background:#f8fafc;color:#334155;">{_inline_fmt(s.lstrip("> "))}</blockquote>')
@@ -1126,6 +1527,13 @@ def _markdown_to_print_html(md_text: str, doc_title: str, doc_dir: Path) -> str:
         out.append(f'<p style="margin:6px 0;line-height:1.8;color:#1e293b;">{_inline_fmt(ln)}</p>')
 
     _flush_table()
+    if in_code and code_buf:
+        out.append(
+            '<pre style="background:#0f172a;color:#f8fafc;padding:12px 14px;border-radius:8px;font-size:12px;overflow-x:auto;white-space:pre-wrap;">'
+            + html_lib.escape("\n".join(code_buf))
+            + "</pre>"
+        )
+        code_buf.clear()
     body_html = "\n".join(out)
     return (
         "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'/>"
@@ -1145,12 +1553,16 @@ async def api_workspace_export_pdf(request: Request) -> JSONResponse:
     body = await request.json()
     rel_p = str(body.get("rel_path") or "").strip().replace("\\", "/").lstrip("/")
     raw_content = body.get("content")
+    use_disk_full = bool(body.get("use_disk_full", False))
     try:
         if rel_p:
             src_path = safe_workspace_path(rel_p)
             doc_dir = src_path.parent
             doc_title = src_path.stem
-            md_text = str(raw_content) if raw_content is not None else (src_path.read_text(encoding="utf-8", errors="replace") if src_path.is_file() else "")
+            if use_disk_full or raw_content is None:
+                md_text = read_workspace_text_auto(src_path) if src_path.is_file() else ""
+            else:
+                md_text = str(raw_content)
         else:
             doc_dir = WORKSPACE_DIR / "drafts"
             doc_title = str(body.get("title") or "未命名设定集")
@@ -1170,7 +1582,18 @@ async def api_workspace_export_pdf(request: Request) -> JSONResponse:
             tmp_md_html = Path(tf_md.name)
         del html_doc
         try:
-            written_bytes = await render_html_file_to_pdf_file_async(tmp_md_html, out_abs, doc_title=doc_title)
+            wres = await WORKER_SUPERVISOR.run_task(
+                "render_pdf",
+                {"html_path": str(tmp_md_html), "out_pdf_path": str(out_abs), "doc_title": doc_title},
+                timeout_sec=180.0,
+            )
+            written_bytes = int(wres.get("written_bytes", 0))
+            if written_bytes <= 0 or not out_abs.is_file() or out_abs.stat().st_size <= 0:
+                out_abs.unlink(missing_ok=True)
+                raise RuntimeError("生成的 PDF 文件为空")
+        except Exception:
+            out_abs.unlink(missing_ok=True)
+            raise
         finally:
             tmp_md_html.unlink(missing_ok=True)
             gc.collect()
@@ -1206,6 +1629,7 @@ BLOCK3_ROUTES = [
     Route("/api/workspace/file", api_workspace_file_get, methods=["GET"]),
     Route("/api/workspace/file", api_workspace_file_save, methods=["POST"]),
     Route("/api/workspace/file", api_workspace_file_delete, methods=["DELETE"]),
+    Route("/api/workspace/batch-delete", api_workspace_batch_delete, methods=["POST"]),
     Route("/api/workspace/raw-file", api_workspace_raw_file, methods=["GET"]),
     Route("/api/workspace/raw-html", api_workspace_raw_html, methods=["GET"]),
     Route("/api/workspace/open-external", api_workspace_open_external, methods=["POST"]),

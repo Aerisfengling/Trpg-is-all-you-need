@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 import uuid
@@ -26,15 +28,18 @@ from starlette.routing import Route
 
 from backend.cloud_doc_importer import import_cloud_share_items
 from backend.doc_ingestor import ingest_file, slice_relevant_chunks
+from backend.worker_supervisor import WORKER_SUPERVISOR
 from backend.logger_setup import get_block_logger
 from backend.state import (
     ACTIVE_SESSION,
     AGY_BRIDGE,
+    CONFIG_DIR,
     EXTRACTED_SESSIONS_HISTORY,
     QQ_STORE,
     UPLOADS_INDEX_FILE,
     WORKSPACE_DIR,
     load_json_file,
+    normalize_resolved_path,
     safe_workspace_path,
     save_json_file,
     scan_module_tree,
@@ -44,6 +49,92 @@ log = get_block_logger("block4")
 
 # Shielded AI chat job store so streaming replies survive any HTTP chunked-stream proxy abort
 CHAT_JOBS: dict[str, dict[str, Any]] = {}
+
+PARSED_CACHE_DIR = CONFIG_DIR / "parsed_cache"
+_PARSED_CACHE_MAX_FILES = 40
+_WORKER_HEAVY_EXTS = {".pdf", ".docx", ".xlsx", ".doc", ".mht", ".mhtml", ".html", ".htm"}
+_UPLOADS_INDEX_LOCK = threading.RLock()
+_MAX_UPLOAD_DOC_BYTES = 128 * 1024 * 1024
+
+
+def _resolve_safe_upload_parsed_file(raw_p: str, fallback_name: str = "") -> Path | None:
+    """Resolve an uploaded/cloud parsed file strictly inside `workspace/uploads_parsed/` by basename.
+
+    Prevents arbitrary file read/write from untrusted backup indices AND makes portable packages
+    seamlessly survive moving to a different drive/folder or restoring onto another PC.
+    """
+    parsed_root = normalize_resolved_path(WORKSPACE_DIR / "uploads_parsed")
+    raw_clean = str(raw_p or "").strip().replace("\\", "/")
+    cand_name = Path(raw_clean).name if raw_clean else ""
+    if not cand_name or cand_name in (".", ".."):
+        fb_clean = str(fallback_name or "").strip().replace("\\", "/")
+        cand_name = Path(fb_clean).name if fb_clean else ""
+    if not cand_name or cand_name in (".", "..") or "/" in cand_name or "\\" in cand_name:
+        return None
+    try:
+        resolved = normalize_resolved_path(parsed_root / cand_name)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(parsed_root) or resolved == parsed_root:
+        return None
+    return resolved
+
+
+def _prune_parsed_cache_sync() -> None:
+    try:
+        if not PARSED_CACHE_DIR.is_dir():
+            return
+        files = sorted(
+            (p for p in PARSED_CACHE_DIR.glob("*.txt") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in files[_PARSED_CACHE_MAX_FILES:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+async def ingest_workspace_file_cached(wp: Path) -> dict[str, Any]:
+    """Parse a workspace document via isolated worker process + mtime/size disk cache so AI chat never stalls or bloats RAM."""
+    st = wp.stat()
+    fp_key = hashlib.sha256(f"{wp.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")).hexdigest()[:24]
+    PARSED_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_fp = PARSED_CACHE_DIR / f"{fp_key}.txt"
+
+    if cache_fp.is_file():
+        txt = await asyncio.to_thread(cache_fp.read_text, "utf-8", "replace")
+        return {"text": txt, "cache_hit": True, "cache_path": str(cache_fp)}
+
+    use_worker = wp.suffix.lower() in _WORKER_HEAVY_EXTS or st.st_size >= 256 * 1024
+    if use_worker:
+        try:
+            await WORKER_SUPERVISOR.run_task(
+                "ingest_document",
+                {
+                    "file_path": str(wp),
+                    "output_md_path": str(cache_fp),
+                    "return_text": False,
+                },
+                timeout_sec=120.0,
+            )
+            if cache_fp.is_file():
+                await asyncio.to_thread(_prune_parsed_cache_sync)
+                txt = await asyncio.to_thread(cache_fp.read_text, "utf-8", "replace")
+                return {"text": txt, "cache_hit": False, "cache_path": str(cache_fp), "via_worker": True}
+        except Exception as exc:
+            log.warning("后台 worker 解析工作区文件失败，回退线程解析 (%s): %s", wp.name, exc)
+
+    parsed = await asyncio.to_thread(ingest_file, wp)
+    txt = str(parsed.get("text") or "")
+    try:
+        tmp_fp = PARSED_CACHE_DIR / f".{fp_key}.{uuid.uuid4().hex[:6]}.tmp"
+        await asyncio.to_thread(tmp_fp.write_text, txt, "utf-8")
+        await asyncio.to_thread(tmp_fp.replace, cache_fp)
+        await asyncio.to_thread(_prune_parsed_cache_sync)
+    except Exception:
+        pass
+    return {"text": txt, "cache_hit": False, "cache_path": str(cache_fp), "via_worker": False}
 
 
 async def api_logs_mount_options(request: Request) -> JSONResponse:
@@ -133,63 +224,115 @@ async def api_uploads_post(request: Request) -> JSONResponse:
     if not files:
         return JSONResponse({"ok": False, "error": "未收到上传文件"}, status_code=400)
 
-    idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
     added: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    (WORKSPACE_DIR / "uploads_raw").mkdir(parents=True, exist_ok=True)
+    (WORKSPACE_DIR / "uploads_parsed").mkdir(parents=True, exist_ok=True)
 
     for uf in files:
-        orig_name = Path(getattr(uf, "filename", "uploaded.txt")).name
+        raw_fname = Path(getattr(uf, "filename", "uploaded.txt")).name
+        f_stem = _sanitize_fs_seg(Path(raw_fname).stem, "uploaded")
+        f_ext = re.sub(r"[^0-9A-Za-z._-]+", "", Path(raw_fname).suffix)[:16]
+        orig_name = f"{f_stem}{f_ext}" if f_ext else f_stem
         doc_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
         raw_dst = WORKSPACE_DIR / "uploads_raw" / f"{doc_id}_{orig_name}"
-        data = await uf.read()
-        raw_dst.write_bytes(data)
-
-        parsed = await asyncio.to_thread(ingest_file, raw_dst)
         parsed_md_path = WORKSPACE_DIR / "uploads_parsed" / f"{doc_id}.md"
-        parsed_md_path.write_text(parsed["text"], encoding="utf-8")
+        try:
+            data = await uf.read(_MAX_UPLOAD_DOC_BYTES + 1)
+            if len(data) > _MAX_UPLOAD_DOC_BYTES:
+                raise ValueError(f"单文件体积超过安全上限 ({_MAX_UPLOAD_DOC_BYTES // (1024 * 1024)} MB)")
+            await asyncio.to_thread(raw_dst.write_bytes, data)
+            ext_low = raw_dst.suffix.lower()
+            if ext_low in {".pdf", ".docx", ".xlsx", ".doc", ".mht", ".mhtml"} or len(data) >= 256 * 1024:
+                parsed = await WORKER_SUPERVISOR.run_task(
+                    "ingest_document",
+                    {"file_path": str(raw_dst), "output_md_path": str(parsed_md_path), "return_text": False},
+                    timeout_sec=120.0,
+                )
+            else:
+                parsed = await asyncio.to_thread(ingest_file, raw_dst)
+                await asyncio.to_thread(parsed_md_path.write_text, parsed["text"], "utf-8")
 
-        meta = {
-            "id": doc_id,
-            "file_name": orig_name,
-            "doc_kind": parsed["doc_kind"],
-            "page_count": parsed["page_count"],
-            "char_count": parsed["char_count"],
-            "line_count": parsed["line_count"],
-            "preview": parsed["preview"],
-            "uploaded_at": datetime.now().strftime("%m-%d %H:%M"),
-            "parsed_file": str(parsed_md_path),
-        }
-        idx.insert(0, meta)
-        added.append(meta)
-        log.info("外部资料解析入库: %s (kind=%s, 字数=%d)", orig_name, parsed["doc_kind"], parsed["char_count"])
+            meta = {
+                "id": doc_id,
+                "file_name": orig_name,
+                "doc_kind": parsed["doc_kind"],
+                "page_count": parsed["page_count"],
+                "char_count": parsed["char_count"],
+                "line_count": parsed["line_count"],
+                "preview": parsed["preview"],
+                "uploaded_at": datetime.now().strftime("%m-%d %H:%M"),
+                "parsed_file": f"uploads_parsed/{doc_id}.md",
+            }
+            added.append(meta)
+            log.info("外部资料解析入库: %s (kind=%s, 字数=%d)", orig_name, parsed["doc_kind"], parsed["char_count"])
+        except Exception as exc:
+            raw_dst.unlink(missing_ok=True)
+            parsed_md_path.unlink(missing_ok=True)
+            log.warning("上传资料解析失败并已清理残留 (%s): %s", orig_name, exc)
+            failed.append({"file_name": orig_name, "error": str(exc)})
 
-    save_json_file(UPLOADS_INDEX_FILE, idx)
-    return JSONResponse({"ok": True, "added": added, "uploads": idx})
+    with _UPLOADS_INDEX_LOCK:
+        idx = load_json_file(UPLOADS_INDEX_FILE, [])
+        if added:
+            for m in reversed(added):
+                idx.insert(0, m)
+            save_json_file(UPLOADS_INDEX_FILE, idx)
+    if not added and failed:
+        err_msg = "；".join(f"《{f['file_name']}》{f['error']}" for f in failed)
+        return JSONResponse({"ok": False, "error": f"资料解析失败：{err_msg}", "failed": failed}, status_code=400)
+    return JSONResponse({"ok": True, "added": added, "failed": failed, "uploads": idx})
 
 
 async def api_uploads_delete(request: Request) -> JSONResponse:
-    doc_id = request.path_params["doc_id"]
-    idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
-    kept: list[dict[str, Any]] = []
-    for item in idx:
-        if item.get("id") == doc_id:
-            pf = Path(item.get("parsed_file") or "")
-            if pf.is_file():
-                pf.unlink(missing_ok=True)
-            tf = Path(item.get("tree_file") or "")
-            if tf.is_file():
-                tf.unlink(missing_ok=True)
-            for rf in (WORKSPACE_DIR / "uploads_raw").glob(f"{doc_id}_*"):
-                rf.unlink(missing_ok=True)
-            log.info("移除上传资料: %s (%s)", item.get("file_name"), doc_id)
-        else:
-            kept.append(item)
-    save_json_file(UPLOADS_INDEX_FILE, kept)
+    doc_id = str(request.path_params.get("doc_id") or "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z_-]{4,64}", doc_id):
+        return JSONResponse({"ok": False, "error": "非法的资料 ID"}, status_code=400)
+    raw_root = (WORKSPACE_DIR / "uploads_raw").resolve()
+    with _UPLOADS_INDEX_LOCK:
+        idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
+        kept: list[dict[str, Any]] = []
+        for item in idx:
+            if item.get("id") == doc_id:
+                for key, fb in (("parsed_file", f"{doc_id}.md"), ("tree_file", f"{doc_id}_tree.json")):
+                    fp_res = _resolve_safe_upload_parsed_file(str(item.get(key) or ""), fb)
+                    if fp_res and fp_res.is_file():
+                        try:
+                            fp_res.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if raw_root.is_dir():
+                    for rf in raw_root.glob(f"{doc_id}_*"):
+                        try:
+                            rf_res = rf.resolve()
+                            if rf_res.is_file() and rf_res.is_relative_to(raw_root):
+                                rf_res.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                log.info("移除上传资料: %s (%s)", item.get("file_name"), doc_id)
+            else:
+                kept.append(item)
+        save_json_file(UPLOADS_INDEX_FILE, kept)
     return JSONResponse({"ok": True, "uploads": kept})
 
 
 def _sanitize_fs_seg(name: str, fallback: str = "未命名") -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip()).strip(". ")
-    return (cleaned[:60] if cleaned else fallback)
+    from backend.state import _WIN_RESERVED_DEVICE_NAMES
+
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip())[:60].strip(". ")
+    if not cleaned:
+        return fallback
+    if cleaned.split(".", 1)[0].upper() in _WIN_RESERVED_DEVICE_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+_CLOUD_SUBPAGE_PLACEHOLDER_RE = re.compile(
+    r"^\s*-\s*📄\s*\*\*子页面：《(.+?)》\*\*\s*\*\(已递归展开于下方子章节\)\*\s*$"
+)
+_CLOUD_META_LINE_RE = re.compile(
+    r"^(?:#\s+.+|-\s*\*\*(?:所属云文档|多层路径|原文档链接)\*\*：.*|\*\(本页暂无正文内容\)\*)$"
+)
 
 
 def _sync_cloud_tree_to_worldbook(
@@ -203,18 +346,117 @@ def _sync_cloud_tree_to_worldbook(
     base_dir.mkdir(parents=True, exist_ok=True)
 
     written_paths: list[str] = []
-    for idx, node in enumerate(pages_tree, 1):
+    base_resolved = normalize_resolved_path(base_dir)
+    valid_nodes = [n for n in (pages_tree or []) if isinstance(n, dict)]
+    if not valid_nodes:
+        return {"folder_rel": base_rel, "file_count": 0, "files": []}
+
+    # Detect redundant top-level wrapper when every breadcrumb starts with the same segment as `root_seg`
+    sanitized_crumbs_list: list[list[str]] = []
+    for idx, node in enumerate(valid_nodes, 1):
         crumbs = [_sanitize_fs_seg(str(c), f"子页{idx}") for c in (node.get("breadcrumb") or []) if str(c).strip()]
-        p_title = _sanitize_fs_seg(str(node.get("title") or (crumbs[-1] if crumbs else f"页面_{idx}")))
-        sec_no = str(node.get("section_no") or idx).replace("/", "_")
-        parent_parts = crumbs[:-1] if len(crumbs) > 1 else []
-        sub_rel_dir = "/".join([base_rel] + parent_parts)
+        sanitized_crumbs_list.append(crumbs)
+
+    strip_top_wrapper = (
+        len(valid_nodes) > 1
+        and all(len(c) >= 1 and c[0] == root_seg for c in sanitized_crumbs_list)
+    )
+
+    # First pass: inspect hierarchy so parent nodes know which children exist and their final wikilink stems
+    node_infos: list[dict[str, Any]] = []
+    crumb_key_to_children: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+
+    for idx, (node, raw_crumbs) in enumerate(zip(valid_nodes, sanitized_crumbs_list), 1):
+        eff_crumbs = raw_crumbs[1:] if strip_top_wrapper else list(raw_crumbs)
+        p_title = _sanitize_fs_seg(str(node.get("title") or (eff_crumbs[-1] if eff_crumbs else root_seg)))
+        sec_no = _sanitize_fs_seg(str(node.get("section_no") or idx), str(idx))
+        stem = f"{sec_no}_{p_title}"
+        key = tuple(raw_crumbs)
+        info = {
+            "node": node,
+            "raw_crumbs": raw_crumbs,
+            "eff_crumbs": eff_crumbs,
+            "p_title": p_title,
+            "sec_no": sec_no,
+            "stem": stem,
+            "key": key,
+        }
+        node_infos.append(info)
+        if len(raw_crumbs) > 1:
+            parent_key = tuple(raw_crumbs[:-1])
+            crumb_key_to_children.setdefault(parent_key, []).append(info)
+
+    # Determine which nodes have meaningful own body text vs pure folder-index shells
+    for info in node_infos:
+        raw_md = str(info["node"].get("markdown") or "")
+        lines = raw_md.splitlines()
+        meaningful_lines = []
+        for ln in lines:
+            s = ln.strip()
+            if not s or _CLOUD_META_LINE_RE.match(s) or _CLOUD_SUBPAGE_PLACEHOLDER_RE.match(s):
+                continue
+            meaningful_lines.append(s)
+        info["has_children"] = bool(crumb_key_to_children.get(info["key"]))
+        info["has_body"] = bool(meaningful_lines)
+        # Skip writing pure empty directory shell files when child pages already live in the subfolder
+        info["skip_shell"] = info["has_children"] and not info["has_body"]
+
+    # Map each child page title -> best clickable wikilink target (first non-shell descendant if child is itself a folder)
+    def _resolve_clickable_target(child_info: dict[str, Any]) -> tuple[str, str]:
+        if not child_info["skip_shell"]:
+            return child_info["stem"], child_info["p_title"]
+        for grand in crumb_key_to_children.get(child_info["key"], []):
+            t_stem, _ = _resolve_clickable_target(grand)
+            if t_stem:
+                return t_stem, child_info["p_title"]
+        return "", child_info["p_title"]
+
+    for info in node_infos:
+        if info["skip_shell"]:
+            continue
+        eff_crumbs = info["eff_crumbs"]
+        parent_parts = eff_crumbs[:-1] if len(eff_crumbs) > 1 else []
+        # If a node has both its own body AND child pages, place it inside its own subfolder as the overview file
+        # so the file and its children stay neatly grouped together instead of floating outside the folder.
+        if info["has_children"] and eff_crumbs:
+            sub_dir_parts = list(eff_crumbs)
+        else:
+            sub_dir_parts = list(parent_parts)
+
+        sub_rel_dir = "/".join([base_rel] + sub_dir_parts)
         target_dir = safe_workspace_path(sub_rel_dir)
+        if not normalize_resolved_path(target_dir).is_relative_to(base_resolved):
+            continue
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        file_rel = f"{sub_rel_dir}/{sec_no}_{p_title}.md"
+        # Rewrite `*(已递归展开于下方子章节)*` lines into real clickable `[[wikilink]]` chips
+        children = crumb_key_to_children.get(info["key"], [])
+        child_by_title: dict[str, tuple[str, str]] = {}
+        for ch in children:
+            raw_t = str(ch["node"].get("title") or ch["p_title"]).strip()
+            resolved = _resolve_clickable_target(ch)
+            child_by_title[raw_t] = resolved
+            child_by_title[ch["p_title"]] = resolved
+
+        raw_md = str(info["node"].get("markdown") or "")
+        out_lines: list[str] = []
+        for ln in raw_md.splitlines():
+            m = _CLOUD_SUBPAGE_PLACEHOLDER_RE.match(ln)
+            if m:
+                sub_name = m.group(1).strip()
+                t_stem, t_alias = child_by_title.get(sub_name, ("", sub_name))
+                if t_stem:
+                    out_lines.append(f"- 📄 [[{t_stem}|{t_alias}]]")
+                else:
+                    out_lines.append(f"- 📁 **{sub_name}**")
+            else:
+                out_lines.append(ln)
+
+        file_rel = f"{sub_rel_dir}/{info['stem']}.md"
         file_abs = safe_workspace_path(file_rel)
-        file_abs.write_text(str(node.get("markdown") or ""), encoding="utf-8")
+        if not normalize_resolved_path(file_abs).is_relative_to(base_resolved):
+            continue
+        file_abs.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
         written_paths.append(file_rel)
 
     return {
@@ -252,7 +494,6 @@ async def api_cloud_docs_import(request: Request) -> JSONResponse:
         log.exception("导入云文档发生未预期异常: %s", exc)
         return JSONResponse({"ok": False, "error": f"云文档解析异常：{exc}"}, status_code=500)
 
-    idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
     added: list[dict[str, Any]] = []
     wb_sync_reports: list[dict[str, Any]] = []
 
@@ -296,16 +537,19 @@ async def api_cloud_docs_import(request: Request) -> JSONResponse:
             "line_count": item["line_count"],
             "preview": item["preview"],
             "uploaded_at": datetime.now().strftime("%m-%d %H:%M"),
-            "parsed_file": str(parsed_md_path),
-            "tree_file": str(tree_json_path),
+            "parsed_file": f"uploads_parsed/{doc_id}.md",
+            "tree_file": f"uploads_parsed/{doc_id}_tree.json",
             "worldbook_folder": wb_info["folder_rel"] if wb_info else "",
             "localize_images": localize_images,
             "localized_image_count": item.get("localized_image_count", 0),
         }
-        idx.insert(0, meta)
         added.append(meta)
 
-    save_json_file(UPLOADS_INDEX_FILE, idx)
+    with _UPLOADS_INDEX_LOCK:
+        idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
+        for m in reversed(added):
+            idx.insert(0, m)
+        save_json_file(UPLOADS_INDEX_FILE, idx)
     return JSONResponse(
         {
             "ok": True,
@@ -320,22 +564,29 @@ async def api_cloud_docs_sync_worldbook(request: Request) -> JSONResponse:
     body = await request.json()
     doc_id = str(body.get("doc_id") or "").strip()
     folder_override = str(body.get("worldbook_folder") or "").strip()
-    idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
-    target = next((u for u in idx if u.get("id") == doc_id), None)
+    with _UPLOADS_INDEX_LOCK:
+        idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
+        target = next((u for u in idx if u.get("id") == doc_id), None)
     if not target:
         return JSONResponse({"ok": False, "error": "未找到该云文档记录"}, status_code=404)
 
     pages_tree: list[dict[str, Any]] = []
-    tf = Path(target.get("tree_file") or "")
-    if tf.is_file():
+    tf = _resolve_safe_upload_parsed_file(str(target.get("tree_file") or ""), f"{doc_id}_tree.json")
+    if tf and tf.is_file():
         try:
-            pages_tree = json.loads(tf.read_text(encoding="utf-8"))
+            raw_tree = json.loads(tf.read_text(encoding="utf-8"))
+            if isinstance(raw_tree, list):
+                pages_tree = [n for n in raw_tree if isinstance(n, dict)]
+            elif isinstance(raw_tree, dict) and isinstance(raw_tree.get("pages"), list):
+                pages_tree = [n for n in raw_tree["pages"] if isinstance(n, dict)]
+            else:
+                pages_tree = []
         except Exception:
             pages_tree = []
 
     if not pages_tree:
-        pf = Path(target.get("parsed_file") or "")
-        if not pf.is_file():
+        pf = _resolve_safe_upload_parsed_file(str(target.get("parsed_file") or ""), f"{doc_id}.md")
+        if not pf or not pf.is_file():
             return JSONResponse({"ok": False, "error": "云文档本地缓存不存在"}, status_code=404)
         md_txt = pf.read_text(encoding="utf-8", errors="replace")
         pages_tree = [
@@ -354,8 +605,13 @@ async def api_cloud_docs_sync_worldbook(request: Request) -> JSONResponse:
         pages_tree,
         folder_override,
     )
-    target["worldbook_folder"] = wb_info["folder_rel"]
-    save_json_file(UPLOADS_INDEX_FILE, idx)
+    with _UPLOADS_INDEX_LOCK:
+        idx = load_json_file(UPLOADS_INDEX_FILE, [])
+        for u in idx:
+            if u.get("id") == doc_id:
+                u["worldbook_folder"] = wb_info["folder_rel"]
+                break
+        save_json_file(UPLOADS_INDEX_FILE, idx)
     log.info("手动转存云文档至多级世界书: %s -> %s (%d 篇)", target["file_name"], wb_info["folder_rel"], wb_info["file_count"])
     return JSONResponse({"ok": True, "worldbook": wb_info, "uploads": idx})
 
@@ -364,8 +620,11 @@ async def api_cloud_docs_refresh(request: Request) -> JSONResponse:
     """Pain point #09: 1-click incremental refresh of an imported cloud doc from its `source_url`."""
     body = await request.json()
     doc_id = str(body.get("doc_id") or "").strip()
-    idx: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
-    target = next((u for u in idx if u.get("id") == doc_id), None)
+    if not re.fullmatch(r"[0-9A-Za-z_-]{4,64}", doc_id):
+        return JSONResponse({"ok": False, "error": "非法的资料 ID"}, status_code=400)
+    with _UPLOADS_INDEX_LOCK:
+        idx_snap: list[dict[str, Any]] = load_json_file(UPLOADS_INDEX_FILE, [])
+        target = next((dict(u) for u in idx_snap if u.get("id") == doc_id), None)
     if not target:
         return JSONResponse({"ok": False, "error": "未找到该云文档记录"}, status_code=404)
     src_url = str(target.get("source_url") or "").strip()
@@ -388,23 +647,28 @@ async def api_cloud_docs_refresh(request: Request) -> JSONResponse:
 
     fresh = results[0]
     (WORKSPACE_DIR / "uploads_parsed").mkdir(parents=True, exist_ok=True)
-    parsed_md_path = Path(target.get("parsed_file") or (WORKSPACE_DIR / "uploads_parsed" / f"{doc_id}.md"))
-    tree_json_path = Path(target.get("tree_file") or (WORKSPACE_DIR / "uploads_parsed" / f"{doc_id}_tree.json"))
+    parsed_md_path = _resolve_safe_upload_parsed_file(str(target.get("parsed_file") or ""), f"{doc_id}.md")
+    tree_json_path = _resolve_safe_upload_parsed_file(str(target.get("tree_file") or ""), f"{doc_id}_tree.json")
+    if parsed_md_path is None or tree_json_path is None:
+        return JSONResponse({"ok": False, "error": "云文档本地缓存路径校验失败"}, status_code=400)
     parsed_md_path.write_text(fresh["markdown"], encoding="utf-8")
     pages_tree = fresh.get("pages_tree") or []
     tree_json_path.write_text(json.dumps(pages_tree, ensure_ascii=False, indent=2), encoding="utf-8")
 
     old_chars = int(target.get("char_count") or 0)
-    target["file_name"] = fresh["title"] or target["file_name"]
-    target["layer_count"] = fresh["layer_count"]
-    target["page_count"] = fresh["page_count"]
-    target["char_count"] = fresh["char_count"]
-    target["line_count"] = fresh["line_count"]
-    target["preview"] = fresh["preview"]
-    target["uploaded_at"] = f"刷新于 {datetime.now().strftime('%m-%d %H:%M')}"
-    target["parsed_file"] = str(parsed_md_path)
-    target["tree_file"] = str(tree_json_path)
-    target["localized_image_count"] = fresh.get("localized_image_count", 0)
+    updated_fields = {
+        "file_name": fresh["title"] or target["file_name"],
+        "layer_count": fresh["layer_count"],
+        "page_count": fresh["page_count"],
+        "char_count": fresh["char_count"],
+        "line_count": fresh["line_count"],
+        "preview": fresh["preview"],
+        "uploaded_at": f"刷新于 {datetime.now().strftime('%m-%d %H:%M')}",
+        "parsed_file": f"uploads_parsed/{parsed_md_path.name}",
+        "tree_file": f"uploads_parsed/{tree_json_path.name}",
+        "localized_image_count": fresh.get("localized_image_count", 0),
+    }
+    target.update(updated_fields)
 
     wb_info = None
     bound_wb = str(target.get("worldbook_folder") or "").strip()
@@ -417,7 +681,13 @@ async def api_cloud_docs_refresh(request: Request) -> JSONResponse:
             folder_name_only,
         )
 
-    save_json_file(UPLOADS_INDEX_FILE, idx)
+    with _UPLOADS_INDEX_LOCK:
+        idx = load_json_file(UPLOADS_INDEX_FILE, [])
+        for u in idx:
+            if u.get("id") == doc_id:
+                u.update(updated_fields)
+                break
+        save_json_file(UPLOADS_INDEX_FILE, idx)
     log.info(
         "已在线刷新云文档: %s (%d -> %d 字, 世界书同步=%s)",
         target["file_name"],
@@ -526,22 +796,59 @@ async def api_agy_config_get(request: Request) -> JSONResponse:
 
 async def api_agy_config_post(request: Request) -> JSONResponse:
     body = await request.json()
-    st = await AGY_BRIDGE.update_settings(
-        provider=body.get("provider"),
-        model=body.get("model"),
-        base_url=body.get("base_url"),
-        api_key=body.get("api_key"),
-        dsh_provider=body.get("dsh_provider"),
-        dsh_reasoning_effort=body.get("dsh_reasoning_effort"),
-    )
+    try:
+        st = await AGY_BRIDGE.update_settings(
+            provider=body.get("provider"),
+            model=body.get("model"),
+            base_url=body.get("base_url"),
+            api_key=body.get("api_key"),
+            dsh_provider=body.get("dsh_provider"),
+            dsh_reasoning_effort=body.get("dsh_reasoning_effort"),
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     log.info("AI 引擎设置更新: provider=%s | model=%s | ready=%s", st["provider"], st["model"], st["has_api_key"])
     return JSONResponse({"ok": True, **st})
 
 
+def _cancel_chat_jobs(target_job_id: str = "") -> int:
+    """Signal one or all active AI chat jobs to stop immediately and brake underlying engines."""
+    stopped_cnt = 0
+    targets = [target_job_id] if target_job_id else list(CHAT_JOBS.keys())
+    for jid in targets:
+        job = CHAT_JOBS.get(jid)
+        if not job or job.get("done"):
+            continue
+        job["stopped"] = True
+        job["status"] = "已手动停止 AI 思考（后台引擎已同步刹车）"
+        ev_obj = job.get("_cancel_event")
+        if isinstance(ev_obj, asyncio.Event) and not ev_obj.is_set():
+            ev_obj.set()
+            stopped_cnt += 1
+    stopped_cnt += AGY_BRIDGE.request_cancel_active()
+    return stopped_cnt
+
+
 async def api_agy_reset(request: Request) -> JSONResponse:
+    _cancel_chat_jobs()
     await AGY_BRIDGE.reset_session()
     log.info("已重置 AI 对话上下文会话")
     return JSONResponse({"ok": True})
+
+
+async def api_agy_chat_stop(request: Request) -> JSONResponse:
+    """Emergency brake endpoint: immediately stop active AI generation & cancel underlying engine work."""
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw and raw.strip() else {}
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+    target_jid = str(body.get("job_id") or "").strip()
+    stopped_cnt = _cancel_chat_jobs(target_jid)
+    log.info("收到手动停止 AI 生成指令: job_id=%s | 触发刹停=%d", target_jid or "ALL", stopped_cnt)
+    return JSONResponse({"ok": True, "stopped": True, "job_id": target_jid, "cancelled_count": stopped_cnt})
 
 
 def _format_session_log_block(
@@ -610,30 +917,102 @@ async def _resolve_log_ref_to_block(
             return None, []
         ext = wp.suffix.lower()
         if ext == ".json":
-            data = json.loads(wp.read_text(encoding="utf-8", errors="replace"))
-            msgs = data.get("messages") or []
+            from backend.block3_writing_routes import read_workspace_text_auto
+
+            data = json.loads(read_workspace_text_auto(wp))
+            msgs = data if isinstance(data, list) else (data.get("messages") or [] if isinstance(data, dict) else [])
             lines_j: list[str] = []
+
+            # Attach archived character status summary (HP/MP/SAN deltas & current states) if present
+            if isinstance(data, dict):
+                c_states = data.get("character_states")
+                s_changes = data.get("status_changes")
+                summary_parts: list[str] = []
+                if isinstance(c_states, dict) and c_states:
+                    summary_parts.append("【角色状态汇总】")
+                    for cname, cinfo in c_states.items():
+                        if isinstance(cinfo, dict):
+                            st_map = cinfo.get("stats") or cinfo.get("current_stats") or {}
+                            if isinstance(st_map, dict) and st_map:
+                                st_s = " / ".join(f"{k}:{v}" for k, v in st_map.items())
+                                summary_parts.append(f"- {cname}: {st_s}")
+                            elif cinfo.get("current_card"):
+                                summary_parts.append(f"- {cname}: {cinfo['current_card']}")
+                        elif cinfo:
+                            summary_parts.append(f"- {cname}: {cinfo}")
+                elif isinstance(c_states, list) and c_states:
+                    summary_parts.append("【角色状态汇总】")
+                    for cs in c_states:
+                        if not isinstance(cs, dict):
+                            continue
+                        ch_name = str(cs.get("character") or cs.get("name") or "未知角色")
+                        init_c = str(cs.get("initial_card") or "").strip()
+                        fin_c = str(cs.get("final_card") or cs.get("current_card") or "").strip()
+                        nd = cs.get("net_deltas") or []
+                        nd_s = ", ".join(str(x) for x in nd if x) if isinstance(nd, list) else str(nd or "")
+                        if init_c or fin_c:
+                            card_part = f"{init_c} -> {fin_c}" if (init_c and fin_c and init_c != fin_c) else (fin_c or init_c)
+                            summary_parts.append(f"- {ch_name}: {card_part} ({nd_s or '无变化'})")
+                        elif nd_s:
+                            summary_parts.append(f"- {ch_name}: {nd_s}")
+                if isinstance(s_changes, list) and s_changes:
+                    summary_parts.append("【战损与状态变动记录】")
+                    for ev in s_changes[:40]:
+                        if isinstance(ev, dict):
+                            d_str = "，".join(ev.get("deltas") or []) or str(ev.get("new_card") or "")
+                            summary_parts.append(f"- [{ev.get('time','')}] {ev.get('character','')}: {d_str}")
+                if summary_parts:
+                    lines_j.extend(summary_parts)
+                    lines_j.append("")
+
+            def _append_fwd_lines(fwd_obj: dict[str, Any], depth: int = 1) -> None:
+                if depth > 4:
+                    return
+                indent = "    " * depth
+                f_msgs = fwd_obj.get("messages") or []
+                if f_msgs:
+                    for sm in f_msgs:
+                        if not isinstance(sm, dict):
+                            continue
+                        stxt = str(sm.get("text") or "")
+                        snested = sm.get("forward")
+                        s_has_nested = isinstance(snested, dict) and bool(snested.get("messages") or snested.get("preview_lines"))
+                        if qq_log_version == "clean" and not sm.get("images") and not s_has_nested and QQ_STORE._is_ooc_line(stxt):
+                            continue
+                        lines_j.append(f"{indent}├─ [{sm.get('time','')}] <{sm.get('sender_name','群成员')}>: {stxt}")
+                        if s_has_nested:
+                            _append_fwd_lines(snested, depth + 1)
+                else:
+                    for pl in fwd_obj.get("preview_lines") or []:
+                        pl_s = str(pl or "").strip()
+                        if pl_s:
+                            lines_j.append(f"{indent}├─ {pl_s}")
+
             for m in msgs:
-                txt = m.get("text") or ""
-                if qq_log_version == "clean" and not m.get("images") and not m.get("forward") and QQ_STORE._is_ooc_line(txt):
+                if not isinstance(m, dict):
+                    continue
+                txt = str(m.get("text") or "")
+                fwd = m.get("forward")
+                has_fwd = isinstance(fwd, dict) and bool(fwd.get("messages") or fwd.get("preview_lines"))
+                if qq_log_version == "clean" and not m.get("images") and not has_fwd and QQ_STORE._is_ooc_line(txt):
                     continue
                 lines_j.append(f"[{m.get('time','')}] <{m.get('sender_name','')}>: {txt}")
-                fwd = m.get("forward")
-                if isinstance(fwd, dict) and fwd.get("messages"):
-                    for sm in fwd["messages"]:
-                        lines_j.append(f"    ├─ [{sm.get('time','')}] <{sm.get('sender_name','')}>: {sm.get('text','')}")
+                if has_fwd:
+                    _append_fwd_lines(fwd, 1)
             j_txt = "\n".join(lines_j)
             return {
                 "title": f"归档 JSON 跑团记录：{rel_p}",
                 "content": slice_relevant_chunks(j_txt, user_msg, max_chars=28000),
             }, []
-        if ext in (".doc", ".html", ".htm", ".mht", ".docx"):
-            parsed = await asyncio.to_thread(ingest_file, wp)
+        if ext in (".doc", ".html", ".htm", ".mht", ".mhtml", ".docx", ".pdf", ".xlsx"):
+            parsed = await ingest_workspace_file_cached(wp)
             return {
                 "title": f"归档富文本跑团记录：{rel_p}",
                 "content": slice_relevant_chunks(parsed["text"], user_msg, max_chars=28000),
             }, []
-        raw_txt = wp.read_text(encoding="utf-8", errors="replace")
+        from backend.block3_writing_routes import read_workspace_text_auto
+
+        raw_txt = read_workspace_text_auto(wp)
         return {
             "title": f"归档跑团记录：{rel_p}",
             "content": slice_relevant_chunks(raw_txt, user_msg, max_chars=28000),
@@ -643,8 +1022,8 @@ async def _resolve_log_ref_to_block(
         uploads_idx = {u["id"]: u for u in load_json_file(UPLOADS_INDEX_FILE, [])}
         u_meta = uploads_idx.get(uid)
         if u_meta:
-            pf = Path(u_meta.get("parsed_file") or "")
-            if pf.is_file():
+            pf = _resolve_safe_upload_parsed_file(str(u_meta.get("parsed_file") or ""), f"{uid}.md")
+            if pf and pf.is_file():
                 u_txt = pf.read_text(encoding="utf-8", errors="replace")
                 return {
                     "title": f"外部上传跑团记录：{u_meta['file_name']}",
@@ -663,6 +1042,7 @@ async def api_agy_job_get(request: Request) -> JSONResponse:
             "ok": True,
             "job_id": job_id,
             "done": job["done"],
+            "stopped": bool(job.get("stopped")),
             "status": job["status"],
             "thoughts": "".join(job["thoughts"]),
             "tools": job["tools"],
@@ -670,6 +1050,99 @@ async def api_agy_job_get(request: Request) -> JSONResponse:
             "error": job["error"],
         }
     )
+
+
+MAX_TOTAL_MOUNTED_CHARS = 96_000
+
+
+def _score_and_slice_mounted_candidates_sync(
+    candidates: list[dict[str, Any]],
+    user_msg: str,
+    total_budget: int,
+) -> list[dict[str, str]]:
+    """Rank mounted workspace/upload docs by relevance to `user_msg` and pack within `total_budget` chars."""
+    from backend.doc_ingestor import _extract_weighted_query_tokens
+
+    if not candidates:
+        return []
+
+    w_tokens = _extract_weighted_query_tokens(user_msg)
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, item in enumerate(candidates):
+        txt = item.get("text") or ""
+        if not txt.strip():
+            continue
+        title_low = str(item.get("title") or "").lower()
+        sample_low = txt[:60000].lower()
+        sc = 0
+        if w_tokens:
+            distinct_hits = 0
+            for tok, w in w_tokens:
+                t_hits = title_low.count(tok)
+                b_hits = sample_low.count(tok)
+                if t_hits or b_hits:
+                    distinct_hits += 1
+                    sc += min(t_hits, 3) * (w * 4) + min(b_hits, 6) * w
+            sc += distinct_hits * 2
+        scored.append((sc, -idx, item))
+
+    # Keep original order when query has no tokens, otherwise rank highest relevance first
+    if w_tokens:
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    hard_budget = max(0, int(total_budget))
+    if hard_budget < 200:
+        return []
+    # Reserve space for overflow directory index when many docs are mounted so total stays strictly <= total_budget
+    reserve_for_index = min(2600, hard_budget // 10) if len(scored) > 6 else 0
+    budget = hard_budget - reserve_for_index
+    used_content = 0
+    out_blocks: list[dict[str, str]] = []
+    overflow_titles: list[str] = []
+    total_items = len(scored)
+
+    for pos, (_sc, _neg_i, item) in enumerate(scored):
+        remaining_items = max(1, total_items - pos)
+        if budget < 600:
+            overflow_titles.append(str(item.get("short_name") or item.get("title") or "未命名文档"))
+            continue
+        default_cap = int(item.get("default_cap") or 22000)
+        if total_items <= 4:
+            per_cap = min(default_cap, budget)
+        else:
+            # Dynamically share budget so top relevant docs get rich excerpts without starving peers
+            dynamic_share = max(1800, min(default_cap, int((budget / min(remaining_items, 8)) * 1.35)))
+            per_cap = min(default_cap, dynamic_share, budget)
+        sliced = slice_relevant_chunks(item["text"], user_msg, max_chars=per_cap)
+        if len(sliced) > budget:
+            keep_n = max(0, budget - 2)
+            sliced = (sliced[:keep_n] + "\n…") if keep_n > 0 else ""
+        if not sliced:
+            overflow_titles.append(str(item.get("short_name") or item.get("title") or "未命名文档"))
+            continue
+        out_blocks.append({"title": item["title"], "content": sliced})
+        budget -= len(sliced)
+        used_content += len(sliced)
+
+    if overflow_titles:
+        idx_budget = max(0, hard_budget - used_content)
+        if idx_budget >= 80:
+            shown = overflow_titles[:80]
+            extra_note = f"\n…等共 {len(overflow_titles)} 篇" if len(overflow_titles) > 80 else ""
+            idx_body = (
+                "以下已勾选参考资料因总字数超出单轮安全预算未展开正文，如需细查其中某篇请直接在提问中点名其标题或关键词：\n- "
+                + "\n- ".join(shown)
+                + extra_note
+            )
+            if len(idx_body) > idx_budget:
+                idx_body = idx_body[: max(0, idx_budget - 2)] + "\n…"
+            out_blocks.append(
+                {
+                    "title": f"其余已挂载资料目录索引（共 {len(overflow_titles)} 篇，受上下文总预算保护未展开全文）",
+                    "content": idx_body,
+                }
+            )
+    return out_blocks
 
 
 async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -685,6 +1158,7 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
 
     context_blocks: list[dict[str, str]] = []
     image_paths: list[str] = []
+    used_chars = 0
 
     if mount_qq_log:
         refs_to_load = selected_log_refs if selected_log_refs else ["active"]
@@ -696,7 +1170,14 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
             try:
                 blk, imgs_found = await _resolve_log_ref_to_block(ref, qq_log_version, user_msg, mount_qq_images)
                 if blk:
+                    rem_log = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
+                    if len(blk["content"]) > rem_log:
+                        if rem_log >= 200:
+                            blk = {**blk, "content": blk["content"][: max(0, rem_log - 2)] + "\n…"}
+                        else:
+                            continue
                     context_blocks.append(blk)
+                    used_chars += len(blk["content"])
                 for ip in imgs_found:
                     if ip not in image_paths:
                         image_paths.append(ip)
@@ -704,55 +1185,111 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
                 log.warning("解析挂载 Log 引用失败 (%s): %s", ref, exc)
 
     if mount_active_md and active_md_content.strip():
-        context_blocks.append(
-            {
-                "title": f"板块三当前打开的创作文档：{active_md_title or '未命名草稿.md'}",
-                "content": slice_relevant_chunks(active_md_content, user_msg, max_chars=20000),
-            }
-        )
+        rem_act = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
+        if rem_act >= 200:
+            act_cap = min(20000, rem_act)
+            act_sliced = await asyncio.to_thread(slice_relevant_chunks, active_md_content, user_msg, act_cap)
+            if len(act_sliced) > rem_act:
+                act_sliced = act_sliced[: max(0, rem_act - 2)] + "\n…"
+            context_blocks.append(
+                {
+                    "title": f"板块三当前打开的创作文档：{active_md_title or '未命名草稿.md'}",
+                    "content": act_sliced,
+                }
+            )
+            used_chars += len(act_sliced)
 
+    # Collect workspace & uploaded reference documents without blocking the event loop, then rank & pack under global budget
+    ref_candidates: list[dict[str, Any]] = []
+    heavy_ws_paths: list[tuple[str, Path]] = []
+    plain_ws_paths: list[tuple[str, Path]] = []
     for rel_wp in checked_workspace_paths:
         try:
             wp = safe_workspace_path(rel_wp)
-            if wp.is_file():
-                if wp.suffix.lower() in {".pdf", ".docx", ".xlsx", ".doc", ".mht", ".html"}:
-                    parsed_wp = await asyncio.to_thread(ingest_file, wp)
-                    w_txt = parsed_wp["text"]
-                else:
-                    w_txt = wp.read_text(encoding="utf-8", errors="replace")
-                context_blocks.append(
-                    {
-                        "title": f"工作区参考文档：{rel_wp}",
-                        "content": slice_relevant_chunks(w_txt, user_msg, max_chars=22000),
-                    }
-                )
+            if not wp.is_file():
+                continue
+            if wp.suffix.lower() in {".pdf", ".docx", ".xlsx", ".doc", ".mht", ".mhtml", ".html", ".htm"}:
+                heavy_ws_paths.append((rel_wp, wp))
+            else:
+                plain_ws_paths.append((rel_wp, wp))
         except Exception:
             pass
 
-    if checked_upload_ids:
-        uploads_idx = {u["id"]: u for u in load_json_file(UPLOADS_INDEX_FILE, [])}
-        for uid in checked_upload_ids:
-            u_meta = uploads_idx.get(uid)
-            if not u_meta:
-                continue
-            pf = Path(u_meta.get("parsed_file") or "")
-            if pf.is_file():
-                u_txt = pf.read_text(encoding="utf-8", errors="replace")
-                if u_meta.get("is_cloud_doc"):
-                    c_title = (
-                        f"云文档 ({u_meta.get('platform_label','在线文档')} · "
-                        f"{u_meta.get('layer_count',1)}层{u_meta.get('page_count',1)}页)：{u_meta['file_name']}"
+    for rel_wp, wp in heavy_ws_paths:
+        try:
+            parsed_wp = await ingest_workspace_file_cached(wp)
+            ref_candidates.append(
+                {
+                    "title": f"工作区参考文档：{rel_wp}",
+                    "short_name": rel_wp,
+                    "text": parsed_wp["text"],
+                    "default_cap": 22000,
+                }
+            )
+        except Exception:
+            pass
+
+    if plain_ws_paths:
+        def _read_plain_ws_batch(items: list[tuple[str, Path]]) -> list[dict[str, Any]]:
+            from backend.block3_writing_routes import read_workspace_text_auto
+
+            out_c: list[dict[str, Any]] = []
+            for rel_s, fpath in items:
+                try:
+                    out_c.append(
+                        {
+                            "title": f"工作区参考文档：{rel_s}",
+                            "short_name": rel_s,
+                            "text": read_workspace_text_auto(fpath),
+                            "default_cap": 22000,
+                        }
                     )
-                    max_c = 30000
-                else:
-                    c_title = f"上传资料 ({u_meta['doc_kind']})：{u_meta['file_name']}"
-                    max_c = 22000
-                context_blocks.append(
-                    {
-                        "title": c_title,
-                        "content": slice_relevant_chunks(u_txt, user_msg, max_chars=max_c),
-                    }
-                )
+                except Exception:
+                    pass
+            return out_c
+
+        ref_candidates.extend(await asyncio.to_thread(_read_plain_ws_batch, plain_ws_paths))
+
+    if checked_upload_ids:
+        def _read_uploads_batch(uids: list[str]) -> list[dict[str, Any]]:
+            uploads_idx = {u["id"]: u for u in load_json_file(UPLOADS_INDEX_FILE, [])}
+            out_u: list[dict[str, Any]] = []
+            for uid in uids:
+                u_meta = uploads_idx.get(uid)
+                if not u_meta:
+                    continue
+                pf = _resolve_safe_upload_parsed_file(str(u_meta.get("parsed_file") or ""), f"{uid}.md")
+                if pf and pf.is_file():
+                    try:
+                        u_txt = pf.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if u_meta.get("is_cloud_doc"):
+                        c_title = (
+                            f"云文档 ({u_meta.get('platform_label','在线文档')} · "
+                            f"{u_meta.get('layer_count',1)}层{u_meta.get('page_count',1)}页)：{u_meta['file_name']}"
+                        )
+                        max_c = 30000
+                    else:
+                        c_title = f"上传资料 ({u_meta['doc_kind']})：{u_meta['file_name']}"
+                        max_c = 22000
+                    out_u.append(
+                        {
+                            "title": c_title,
+                            "short_name": str(u_meta.get("file_name") or uid),
+                            "text": u_txt,
+                            "default_cap": max_c,
+                        }
+                    )
+            return out_u
+
+        ref_candidates.extend(await asyncio.to_thread(_read_uploads_batch, checked_upload_ids))
+
+    if ref_candidates:
+        rem_budget = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
+        if rem_budget >= 200:
+            packed = await asyncio.to_thread(_score_and_slice_mounted_candidates_sync, ref_candidates, user_msg, rem_budget)
+            context_blocks.extend(packed)
 
     return context_blocks, image_paths
 
@@ -802,34 +1339,45 @@ async def api_agy_export_web_prompt(request: Request) -> JSONResponse:
 async def api_agy_chat_stream(request: Request) -> Response:
     body = await request.json()
     user_msg = str(body.get("message") or "").strip()
+    eco_mode = bool(body.get("eco_mode", True))
     context_blocks, image_paths = await _assemble_mounted_context(body, user_msg)
 
     job_id = f"job_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
     q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    cancel_event = asyncio.Event()
     job_state: dict[str, Any] = {
         "done": False,
+        "stopped": False,
         "status": f"已同步 {len(context_blocks)} 份挂载资料，正在唤醒引擎...",
         "thoughts": [],
         "tools": [],
         "tokens": [],
         "error": "",
+        "_cancel_event": cancel_event,
     }
     CHAT_JOBS[job_id] = job_state
     while len(CHAT_JOBS) > 25:
         CHAT_JOBS.pop(next(iter(CHAT_JOBS)), None)
 
     log.info(
-        "发起 AI 对话任务: job=%s | 挂载块=%d | 附带图片=%d | 提问=%s",
+        "发起 AI 对话任务: job=%s | 挂载块=%d | 附带图片=%d | 省流直答=%s | 提问=%s",
         job_id,
         len(context_blocks),
         len(image_paths),
+        eco_mode,
         user_msg[:60],
     )
 
     async def _produce() -> None:
         t0 = time.perf_counter()
         try:
-            async for ev in AGY_BRIDGE.stream_chat(user_msg, context_blocks, image_paths=image_paths):
+            async for ev in AGY_BRIDGE.stream_chat(
+                user_msg,
+                context_blocks,
+                image_paths=image_paths,
+                eco_mode=eco_mode,
+                cancel_event=cancel_event,
+            ):
                 et = ev.get("type")
                 if et == "status":
                     job_state["status"] = str(ev.get("text") or "")
@@ -839,7 +1387,12 @@ async def api_agy_chat_stream(request: Request) -> Response:
                     job_state["tools"].append({"name": ev.get("name", "tool")})
                 elif et == "token":
                     job_state["tokens"].append(str(ev.get("text") or ""))
+                elif et == "stopped":
+                    job_state["stopped"] = True
+                    job_state["status"] = str(ev.get("message") or "已手动停止生成")
                 elif et == "done":
+                    if ev.get("stopped"):
+                        job_state["stopped"] = True
                     if not job_state["tokens"] and ev.get("full_text"):
                         job_state["tokens"].append(str(ev["full_text"]))
                 elif et == "error":
@@ -847,11 +1400,15 @@ async def api_agy_chat_stream(request: Request) -> Response:
                     log.warning("AI 对话返回错误 (job=%s): %s", job_id, job_state["error"])
                 await q.put(ev)
             log.info(
-                "AI 对话完成: job=%s | 回复字数=%d | 耗时=%.1fs",
+                "AI 对话完成: job=%s | 手动停止=%s | 回复字数=%d | 耗时=%.1fs",
                 job_id,
+                job_state["stopped"],
                 len("".join(job_state["tokens"])),
                 time.perf_counter() - t0,
             )
+        except asyncio.CancelledError:
+            job_state["stopped"] = True
+            await q.put({"type": "stopped", "message": "已手动停止生成"})
         except Exception as exc:
             err_s = f"{type(exc).__name__}: {exc}"
             job_state["error"] = err_s
@@ -861,7 +1418,8 @@ async def api_agy_chat_stream(request: Request) -> Response:
             job_state["done"] = True
             await q.put(None)
 
-    asyncio.create_task(_produce())
+    prod_task = asyncio.create_task(_produce())
+    job_state["_task"] = prod_task
 
     async def _sse_bytes_gen():
         first_ev = {"type": "job", "job_id": job_id, "text": job_state["status"]}
@@ -900,6 +1458,7 @@ BLOCK4_ROUTES = [
     Route("/api/agy/test-connection", api_agy_test_connection, methods=["POST"]),
     Route("/api/agy/export-web-prompt", api_agy_export_web_prompt, methods=["POST"]),
     Route("/api/agy/reset", api_agy_reset, methods=["POST"]),
+    Route("/api/agy/stop", api_agy_chat_stop, methods=["POST"]),
     Route("/api/agy/chat-stream", api_agy_chat_stream, methods=["POST"]),
     Route("/api/agy/job/{job_id}", api_agy_job_get, methods=["GET"]),
 ]

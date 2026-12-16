@@ -125,11 +125,14 @@ def _render_single_preset_icon(
     return im
 
 
-def ensure_preset_icons(icon_lib_dir: Path) -> int:
-    """Create starter TRPG & writing icons inside `图标库/` if they don't already exist."""
+def ensure_preset_icons(icon_lib_dir: Path, dismissed_names: set[str] | None = None) -> int:
+    """Create starter TRPG & writing icons inside `图标库/` if they don't already exist or weren't dismissed."""
     icon_lib_dir.mkdir(parents=True, exist_ok=True)
+    dismissed = dismissed_names or set()
     created = 0
     for fname, c_top, c_bot, motif, txt in PRESET_SPECS:
+        if fname in dismissed:
+            continue
         dst = icon_lib_dir / fname
         if dst.is_file():
             continue

@@ -20,7 +20,7 @@ import re
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = STUDIO_ROOT / "config"
@@ -39,11 +39,159 @@ _HOOK_THREAD_STARTED = False
 _TRAY_THREAD_STARTED = False
 _TRAY_ICON_ACTIVE = False
 _TRAY_HWND: int = 0
+_TRAY_CURRENT_HICON: int = 0
+_TRAY_CURRENT_HICON_OWNED = False
 _HIDDEN_STUDIO_HWNDS: set[int] = set()
 _CACHED_STUDIO_HWNDS: set[int] = set()
 _HOOK_REF_THREAD_STARTED = False
 _SHUTTING_DOWN = False
 _HOOK_LOCK = threading.Lock()
+_SETTINGS_IO_LOCK = threading.RLock()
+_SHUTDOWN_HOOKS: list[Callable[[], Any]] = []
+
+WM_APP_TRAY_SHOW = 0x8001
+WM_APP_TRAY_HIDE = 0x8002
+WM_APP_TRAY_REFRESH_ICON = 0x8003
+
+_WIN32_APIS_LOCK = threading.Lock()
+_WIN32_APIS_CACHE: tuple[Any, Any, Any, Any] | None = None
+
+
+def _get_win32_apis() -> tuple[Any, Any, Any, Any]:
+    """Return `(user32, kernel32, shell32, dwmapi)` with full 64-bit `argtypes`/`restype` declarations."""
+    global _WIN32_APIS_CACHE
+    if _WIN32_APIS_CACHE is not None:
+        return _WIN32_APIS_CACHE
+    with _WIN32_APIS_LOCK:
+        if _WIN32_APIS_CACHE is not None:
+            return _WIN32_APIS_CACHE
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+
+        LRESULT = ctypes.c_ssize_t
+
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            wintypes.HINSTANCE,
+            wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        user32.LoadIconW.restype = wintypes.HICON
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        user32.CreatePopupMenu.argtypes = []
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            ctypes.c_void_p,
+        ]
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.DestroyMenu.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindowAsync.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+        ]
+        user32.SendMessageTimeoutW.restype = LRESULT
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+        user32.DispatchMessageW.restype = LRESULT
+
+        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+        dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        _WIN32_APIS_CACHE = (user32, kernel32, shell32, dwmapi)
+        return _WIN32_APIS_CACHE
+
+
+def register_shutdown_hook(fn: Callable[[], Any]) -> None:
+    """Register a synchronous cleanup callback invoked before `os._exit(0)` during window shutdown."""
+    with _HOOK_LOCK:
+        if fn not in _SHUTDOWN_HOOKS:
+            _SHUTDOWN_HOOKS.append(fn)
+
+
+def _run_shutdown_hooks() -> None:
+    with _HOOK_LOCK:
+        hooks = list(_SHUTDOWN_HOOKS)
+    for fn in hooks:
+        try:
+            fn()
+        except Exception:
+            pass
 
 _BROWSER_SUFFIX_TOKENS = (
     "- google chrome",
@@ -98,33 +246,34 @@ def load_studio_settings() -> dict[str, Any]:
         "dismissed_update_version": "",
         "last_update_check_ts": 0.0,
     }
-    if SETTINGS_FILE.is_file():
-        try:
-            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                asm = int(raw.get("auto_save_minutes", 2))
-                defaults["auto_save_minutes"] = asm if asm in VALID_AUTO_SAVE else 2
-                defaults["close_to_minimize"] = bool(raw.get("close_to_minimize", False))
-                defaults["minimize_to_tray"] = bool(raw.get("minimize_to_tray", False))
-                tm = str(raw.get("theme_mode") or "light").lower()
-                defaults["theme_mode"] = tm if tm in VALID_THEMES else "light"
-                fs = str(raw.get("font_scale") or "normal").lower()
-                defaults["font_scale"] = fs if fs in VALID_FONT_SCALES else "normal"
-                sk = str(raw.get("stat_keywords") or "").strip()
-                if sk:
-                    defaults["stat_keywords"] = sk
-                dk = str(raw.get("dice_keywords") or "").strip()
-                if dk:
-                    defaults["dice_keywords"] = dk
-                defaults["custom_qq_db_dir"] = str(raw.get("custom_qq_db_dir") or "").strip()
-                defaults["dismissed_welcome"] = bool(raw.get("dismissed_welcome", False))
-                defaults["dismissed_update_version"] = str(raw.get("dismissed_update_version") or "").lstrip("vV").strip()
-                try:
-                    defaults["last_update_check_ts"] = float(raw.get("last_update_check_ts") or 0.0)
-                except Exception:
-                    defaults["last_update_check_ts"] = 0.0
-        except Exception:
-            pass
+    with _SETTINGS_IO_LOCK:
+        if SETTINGS_FILE.is_file():
+            try:
+                raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    asm = int(raw.get("auto_save_minutes", 2))
+                    defaults["auto_save_minutes"] = asm if asm in VALID_AUTO_SAVE else 2
+                    defaults["close_to_minimize"] = bool(raw.get("close_to_minimize", False))
+                    defaults["minimize_to_tray"] = bool(raw.get("minimize_to_tray", False))
+                    tm = str(raw.get("theme_mode") or "light").lower()
+                    defaults["theme_mode"] = tm if tm in VALID_THEMES else "light"
+                    fs = str(raw.get("font_scale") or "normal").lower()
+                    defaults["font_scale"] = fs if fs in VALID_FONT_SCALES else "normal"
+                    sk = str(raw.get("stat_keywords") or "").strip()
+                    if sk:
+                        defaults["stat_keywords"] = sk
+                    dk = str(raw.get("dice_keywords") or "").strip()
+                    if dk:
+                        defaults["dice_keywords"] = dk
+                    defaults["custom_qq_db_dir"] = str(raw.get("custom_qq_db_dir") or "").strip()
+                    defaults["dismissed_welcome"] = bool(raw.get("dismissed_welcome", False))
+                    defaults["dismissed_update_version"] = str(raw.get("dismissed_update_version") or "").lstrip("vV").strip()
+                    try:
+                        defaults["last_update_check_ts"] = float(raw.get("last_update_check_ts") or 0.0)
+                    except Exception:
+                        defaults["last_update_check_ts"] = 0.0
+            except Exception:
+                pass
     return defaults
 
 
@@ -145,48 +294,53 @@ def build_dice_regex(settings: dict[str, Any] | None = None) -> re.Pattern[str]:
 
 
 def save_studio_settings(updates: dict[str, Any]) -> dict[str, Any]:
-    cur = load_studio_settings()
-    if "auto_save_minutes" in updates and updates["auto_save_minutes"] is not None:
-        try:
-            asm = int(updates["auto_save_minutes"])
-            if asm in VALID_AUTO_SAVE:
-                cur["auto_save_minutes"] = asm
-        except Exception:
-            pass
-    if "close_to_minimize" in updates and updates["close_to_minimize"] is not None:
-        cur["close_to_minimize"] = bool(updates["close_to_minimize"])
-    if "minimize_to_tray" in updates and updates["minimize_to_tray"] is not None:
-        cur["minimize_to_tray"] = bool(updates["minimize_to_tray"])
-    if "theme_mode" in updates and updates["theme_mode"] is not None:
-        tm = str(updates["theme_mode"]).lower().strip()
-        if tm in VALID_THEMES:
-            cur["theme_mode"] = tm
-    if "font_scale" in updates and updates["font_scale"] is not None:
-        fs = str(updates["font_scale"]).lower().strip()
-        if fs in VALID_FONT_SCALES:
-            cur["font_scale"] = fs
-    if "stat_keywords" in updates and updates["stat_keywords"] is not None:
-        val = str(updates["stat_keywords"]).strip()
-        cur["stat_keywords"] = DEFAULT_STAT_KEYWORDS if val == "__RESET__" or not val else val
-    if "dice_keywords" in updates and updates["dice_keywords"] is not None:
-        val = str(updates["dice_keywords"]).strip()
-        cur["dice_keywords"] = DEFAULT_DICE_KEYWORDS if val == "__RESET__" or not val else val
-    if "custom_qq_db_dir" in updates and updates["custom_qq_db_dir"] is not None:
-        cur["custom_qq_db_dir"] = str(updates["custom_qq_db_dir"]).strip()
-    if "dismissed_welcome" in updates and updates["dismissed_welcome"] is not None:
-        cur["dismissed_welcome"] = bool(updates["dismissed_welcome"])
-    if "dismissed_update_version" in updates and updates["dismissed_update_version"] is not None:
-        cur["dismissed_update_version"] = str(updates["dismissed_update_version"]).lstrip("vV").strip()
-    if "last_update_check_ts" in updates and updates["last_update_check_ts"] is not None:
-        try:
-            cur["last_update_check_ts"] = float(updates["last_update_check_ts"])
-        except Exception:
-            pass
+    with _SETTINGS_IO_LOCK:
+        cur = load_studio_settings()
+        if "auto_save_minutes" in updates and updates["auto_save_minutes"] is not None:
+            try:
+                asm = int(updates["auto_save_minutes"])
+                if asm in VALID_AUTO_SAVE:
+                    cur["auto_save_minutes"] = asm
+            except Exception:
+                pass
+        if "close_to_minimize" in updates and updates["close_to_minimize"] is not None:
+            cur["close_to_minimize"] = bool(updates["close_to_minimize"])
+        if "minimize_to_tray" in updates and updates["minimize_to_tray"] is not None:
+            cur["minimize_to_tray"] = bool(updates["minimize_to_tray"])
+        if "theme_mode" in updates and updates["theme_mode"] is not None:
+            tm = str(updates["theme_mode"]).lower().strip()
+            if tm in VALID_THEMES:
+                cur["theme_mode"] = tm
+        if "font_scale" in updates and updates["font_scale"] is not None:
+            fs = str(updates["font_scale"]).lower().strip()
+            if fs in VALID_FONT_SCALES:
+                cur["font_scale"] = fs
+        if "stat_keywords" in updates and updates["stat_keywords"] is not None:
+            val = str(updates["stat_keywords"]).strip()
+            cur["stat_keywords"] = DEFAULT_STAT_KEYWORDS if val == "__RESET__" or not val else val
+        if "dice_keywords" in updates and updates["dice_keywords"] is not None:
+            val = str(updates["dice_keywords"]).strip()
+            cur["dice_keywords"] = DEFAULT_DICE_KEYWORDS if val == "__RESET__" or not val else val
+        if "custom_qq_db_dir" in updates and updates["custom_qq_db_dir"] is not None:
+            cur["custom_qq_db_dir"] = str(updates["custom_qq_db_dir"]).strip()
+        if "dismissed_welcome" in updates and updates["dismissed_welcome"] is not None:
+            cur["dismissed_welcome"] = bool(updates["dismissed_welcome"])
+        if "dismissed_update_version" in updates and updates["dismissed_update_version"] is not None:
+            cur["dismissed_update_version"] = str(updates["dismissed_update_version"]).lstrip("vV").strip()
+        if "last_update_check_ts" in updates and updates["last_update_check_ts"] is not None:
+            try:
+                cur["last_update_check_ts"] = float(updates["last_update_check_ts"])
+            except Exception:
+                pass
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_p = SETTINGS_FILE.with_suffix(".json.tmp")
-    tmp_p.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_p, SETTINGS_FILE)
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_p = SETTINGS_FILE.with_name(f".{SETTINGS_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp_p.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_p, SETTINGS_FILE)
+        except Exception:
+            tmp_p.unlink(missing_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
 
     apply_window_dark_titlebar(cur["theme_mode"] == "dark")
     apply_close_and_tray_guards(cur["close_to_minimize"], cur["minimize_to_tray"])
@@ -196,7 +350,7 @@ def save_studio_settings(updates: dict[str, Any]) -> dict[str, Any]:
 def find_studio_hwnds(include_hidden: bool = False) -> list[int]:
     if os.name != "nt":
         return []
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     if include_hidden:
         # Prune any stale HWNDs that were already destroyed
@@ -231,8 +385,7 @@ def apply_window_dark_titlebar(dark: bool) -> int:
     if os.name != "nt":
         return 0
     try:
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32, _kernel32, _shell32, dwmapi = _get_win32_apis()
         val = ctypes.c_int(1 if dark else 0)
         cnt = 0
         for hwnd in find_studio_hwnds(include_hidden=True):
@@ -251,7 +404,7 @@ def apply_window_dark_titlebar(dark: bool) -> int:
 def restore_studio_window_from_tray() -> int:
     if os.name != "nt":
         return 0
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
     SW_SHOW = 5
     SW_RESTORE = 9
     cnt = 0
@@ -268,7 +421,7 @@ def restore_studio_window_from_tray() -> int:
 def minimize_studio_window() -> int:
     if os.name != "nt":
         return 0
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
     SW_HIDE = 0
     SW_MINIMIZE = 6
     cnt = 0
@@ -288,7 +441,7 @@ def remove_tray_icon() -> bool:
     if os.name != "nt" or not _TRAY_HWND:
         return False
     try:
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        _user32, _kernel32, shell32, _dwmapi = _get_win32_apis()
         nid = _NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
         nid.hWnd = wintypes.HWND(_TRAY_HWND)
@@ -300,18 +453,32 @@ def remove_tray_icon() -> bool:
         return False
 
 
+def refresh_tray_icon() -> bool:
+    """Ask the tray host thread to reload `app_icon.ico` and apply `NIM_MODIFY` cleanly."""
+    if os.name != "nt" or not _TRAY_HWND or not _TRAY_ICON_ACTIVE:
+        return False
+    try:
+        user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
+        return bool(user32.PostMessageW(wintypes.HWND(_TRAY_HWND), WM_APP_TRAY_REFRESH_ICON, 0, 0))
+    except Exception:
+        return False
+
+
 def force_close_studio_window(terminate_backend: bool = True, exit_delay_sec: float = 0.35) -> int:
-    """Close all Studio `--app` windows, remove tray icon, and terminate the background Uvicorn process cleanly."""
+    """Close all Studio `--app` windows, remove tray icon, run child-process shutdown hooks, and terminate cleanly."""
     global _CLOSE_TO_MINIMIZE_ENABLED, _MINIMIZE_TO_TRAY_ENABLED, _SHUTTING_DOWN
     if os.name != "nt":
         if terminate_backend:
-            threading.Thread(target=lambda: (time.sleep(exit_delay_sec), os._exit(0)), daemon=True).start()
+            threading.Thread(
+                target=lambda: (_run_shutdown_hooks(), time.sleep(exit_delay_sec), os._exit(0)),
+                daemon=True,
+            ).start()
         return 0
     _CLOSE_TO_MINIMIZE_ENABLED = False
     if terminate_backend:
         _MINIMIZE_TO_TRAY_ENABLED = False
         _SHUTTING_DOWN = True
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
     WM_CLOSE = 0x0010
     cnt = 0
     for hwnd in find_studio_hwnds(include_hidden=True):
@@ -325,6 +492,7 @@ def force_close_studio_window(terminate_backend: bool = True, exit_delay_sec: fl
         tok_f.unlink(missing_ok=True)
 
         def _terminate_proc() -> None:
+            _run_shutdown_hooks()
             time.sleep(max(0.05, exit_delay_sec))
             remove_tray_icon()
             os._exit(0)
@@ -385,7 +553,7 @@ def show_tray_balloon(title: str, message: str) -> bool:
     if os.name != "nt" or not _TRAY_HWND or not _MINIMIZE_TO_TRAY_ENABLED:
         return False
     try:
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        _user32, _kernel32, shell32, _dwmapi = _get_win32_apis()
         nid = _NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
         nid.hWnd = wintypes.HWND(_TRAY_HWND)
@@ -399,11 +567,21 @@ def show_tray_balloon(title: str, message: str) -> bool:
         return False
 
 
+def _load_tray_hicon(user32: Any) -> tuple[int, bool]:
+    """Load the current Studio `.ico` for system tray display (returns `(hicon, owned_by_us)`)."""
+    ico_file = CONFIG_DIR / "app_icon.ico"
+    if ico_file.is_file():
+        h = user32.LoadImageW(None, str(ico_file.resolve()), 1, 16, 16, 0x0010)
+        if h:
+            return int(h), True
+    # Fallback to standard Windows application icon (IDI_APPLICATION = 32512)
+    h_def = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+    return int(h_def or 0), False
+
+
 def _run_win32_tray_loop() -> None:
-    global _TRAY_HWND
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    global _TRAY_HWND, _TRAY_ICON_ACTIVE, _TRAY_CURRENT_HICON, _TRAY_CURRENT_HICON_OWNED
+    user32, kernel32, shell32, _dwmapi = _get_win32_apis()
 
     WM_TRAY = 0x0400 + 55
     WM_LBUTTONUP = 0x0202
@@ -431,8 +609,44 @@ def _run_win32_tray_loop() -> None:
     class POINT(ctypes.Structure):
         _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.DefWindowProcW.restype = LRESULT
+    def _apply_tray_icon(target_hwnd: int, action: str) -> None:
+        global _TRAY_ICON_ACTIVE, _TRAY_CURRENT_HICON, _TRAY_CURRENT_HICON_OWNED
+        if action == "hide":
+            if _TRAY_ICON_ACTIVE:
+                nid = _NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+                nid.hWnd = wintypes.HWND(target_hwnd)
+                nid.uID = 1001
+                shell32.Shell_NotifyIconW(0x0002, ctypes.byref(nid))  # NIM_DELETE
+                _TRAY_ICON_ACTIVE = False
+            if _TRAY_CURRENT_HICON and _TRAY_CURRENT_HICON_OWNED:
+                user32.DestroyIcon(wintypes.HICON(_TRAY_CURRENT_HICON))
+            _TRAY_CURRENT_HICON = 0
+            _TRAY_CURRENT_HICON_OWNED = False
+            return
+
+        new_hicon, new_owned = _load_tray_hicon(user32)
+        old_hicon, old_owned = _TRAY_CURRENT_HICON, _TRAY_CURRENT_HICON_OWNED
+
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = wintypes.HWND(target_hwnd)
+        nid.uID = 1001
+        nid.uFlags = 0x0001 | 0x0002 | 0x0004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = wintypes.HICON(new_hicon)
+        nid.szTip = "Trpg is all you need · 跑团工作台（点击打开窗口）"
+
+        if action == "show" or not _TRAY_ICON_ACTIVE:
+            shell32.Shell_NotifyIconW(0x0000, ctypes.byref(nid))  # NIM_ADD
+            _TRAY_ICON_ACTIVE = True
+        else:
+            shell32.Shell_NotifyIconW(0x0001, ctypes.byref(nid))  # NIM_MODIFY
+
+        _TRAY_CURRENT_HICON = new_hicon
+        _TRAY_CURRENT_HICON_OWNED = new_owned
+        if old_hicon and old_owned and old_hicon != new_hicon:
+            user32.DestroyIcon(wintypes.HICON(old_hicon))
 
     @WNDPROC
     def _tray_wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
@@ -463,6 +677,16 @@ def _run_win32_tray_loop() -> None:
             elif cid == 2002:
                 force_close_studio_window()
             return 0
+        elif msg == WM_APP_TRAY_SHOW:
+            _apply_tray_icon(int(hwnd), "show")
+            return 0
+        elif msg == WM_APP_TRAY_HIDE:
+            _apply_tray_icon(int(hwnd), "hide")
+            return 0
+        elif msg == WM_APP_TRAY_REFRESH_ICON:
+            if _TRAY_ICON_ACTIVE:
+                _apply_tray_icon(int(hwnd), "refresh")
+            return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     hinst = kernel32.GetModuleHandleW(None)
@@ -478,22 +702,8 @@ def _run_win32_tray_loop() -> None:
         return
     _TRAY_HWND = int(hwnd)
 
-    ico_file = CONFIG_DIR / "app_icon.ico"
-    user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-    user32.LoadImageW.restype = wintypes.HANDLE
-    hicon = user32.LoadImageW(None, str(ico_file.resolve()), 1, 16, 16, 0x0010) if ico_file.is_file() else user32.LoadIconW(None, 32512)
-
-    nid = _NOTIFYICONDATAW()
-    nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
-    nid.hWnd = hwnd
-    nid.uID = 1001
-    nid.uFlags = 0x0001 | 0x0002 | 0x0004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
-    nid.uCallbackMessage = WM_TRAY
-    nid.hIcon = hicon
-    nid.szTip = "Trpg is all you need · 跑团工作台（点击打开窗口）"
-    global _TRAY_ICON_ACTIVE
-    shell32.Shell_NotifyIconW(0x0000, ctypes.byref(nid))  # NIM_ADD
-    _TRAY_ICON_ACTIVE = True
+    if _MINIMIZE_TO_TRAY_ENABLED:
+        _apply_tray_icon(_TRAY_HWND, "show")
 
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
@@ -632,9 +842,19 @@ def apply_close_and_tray_guards(close_to_min: bool, min_to_tray: bool) -> None:
                 threading.Thread(target=_run_win32_mouse_close_guard_loop, name="studio_close_guard", daemon=True).start()
         else:
             _CACHED_STUDIO_HWNDS = set()
-        if _MINIMIZE_TO_TRAY_ENABLED and not _TRAY_THREAD_STARTED:
-            _TRAY_THREAD_STARTED = True
-            threading.Thread(target=_run_win32_tray_loop, name="studio_tray_host", daemon=True).start()
+        if _MINIMIZE_TO_TRAY_ENABLED:
+            if not _TRAY_THREAD_STARTED:
+                _TRAY_THREAD_STARTED = True
+                threading.Thread(target=_run_win32_tray_loop, name="studio_tray_host", daemon=True).start()
+            elif _TRAY_HWND and not _TRAY_ICON_ACTIVE:
+                user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
+                user32.PostMessageW(wintypes.HWND(_TRAY_HWND), WM_APP_TRAY_SHOW, 0, 0)
+        else:
+            if _TRAY_HWND and _TRAY_ICON_ACTIVE:
+                user32, _kernel32, _shell32, _dwmapi = _get_win32_apis()
+                user32.PostMessageW(wintypes.HWND(_TRAY_HWND), WM_APP_TRAY_HIDE, 0, 0)
+            if _HIDDEN_STUDIO_HWNDS:
+                restore_studio_window_from_tray()
 
 
 def init_settings_on_startup() -> dict[str, Any]:

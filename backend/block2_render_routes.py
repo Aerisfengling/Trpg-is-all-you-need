@@ -37,6 +37,7 @@ from backend.log_renderer import (
     write_word_mhtml_doc_to_file,
 )
 from backend.logger_setup import get_block_logger
+from backend.worker_supervisor import WORKER_SUPERVISOR
 from backend.state import (
     ACTIVE_SESSION,
     PROFILES_FILE,
@@ -61,8 +62,10 @@ def format_markdown_dual_lines(
     img_path_map: dict[str, str],
     hide_raw_commands: bool = False,
     hide_timestamps: bool = False,
+    hide_qq_uin: bool = True,
     normalize_cn_punct: bool = False,
     include_private_whispers: bool = True,
+    suppress_unmapped_file_links: bool = False,
 ) -> tuple[int, str]:
     """Render Markdown log lines with offline image links (`![](../assets/xxx.gif)`), whisper cards & collapsible forward dialogs."""
     kept_count = 0
@@ -70,14 +73,23 @@ def format_markdown_dual_lines(
     out_lines: list[str] = []
     has_mixed_whisper = any(not m.get("is_private_chat") for m in messages) and any(bool(m.get("is_private_chat")) for m in messages)
 
+    def _with_qq_uin(name_s: str, msg_obj: dict[str, Any]) -> str:
+        if hide_qq_uin:
+            return name_s
+        u_s = str(msg_obj.get("sender_uin") or "").strip()
+        return f"{name_s}(QQ:{u_s})" if u_s else name_s
+
     def html_esc(s: str) -> str:
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    def _render_md_forward(fwd: dict[str, Any]) -> str:
+    def _render_md_forward(fwd: dict[str, Any], depth: int = 0) -> str:
+        if depth >= 4:
+            return "> *(嵌套转发层级过深，已省略)*"
         f_title = html_esc(str(fwd.get("title") or "合并转发的聊天记录"))
         f_msgs = fwd.get("messages") or []
         f_prev = fwd.get("preview_lines") or []
         f_cnt = int(fwd.get("count") or len(f_msgs) or len(f_prev))
+        prefix = "> " * (depth + 1)
         sub_blocks: list[str] = [
             f"<details>\n<summary>💬 <b>{f_title}</b>（点击展开查看 {f_cnt} 条内置对话）</summary>\n"
         ]
@@ -85,21 +97,38 @@ def format_markdown_dual_lines(
             for sm in f_msgs:
                 sf_name = sm.get("sender_name") or sm.get("sender_uin") or "群成员"
                 sb_name, _ = QQ_STORE._parse_trpg_status_card(sf_name)
-                s_disp = (sb_name or sf_name) if speaker_style == "clean_name" else sf_name
+                s_disp = _with_qq_uin((sb_name or sf_name) if speaker_style == "clean_name" else sf_name, sm)
+                s_imgs = sm.get("images") or []
+                s_nested_fwd = sm.get("forward")
+                s_has_nested = isinstance(s_nested_fwd, dict) and bool(s_nested_fwd.get("messages") or s_nested_fwd.get("preview_lines"))
+                s_raw_txt = sm.get("text") or ""
+                if hide_raw_commands and not s_imgs and not s_has_nested and is_raw_dice_command_line(s_raw_txt):
+                    continue
+                if target_mode == "ic_only" and not s_imgs and not s_has_nested and QQ_STORE._is_ooc_line(s_raw_txt):
+                    continue
                 s_hms = (sm.get("time") or "").split(" ")[-1]
                 s_ts_md = "" if hide_timestamps else f"`{s_hms}` "
-                s_txt = re.sub(r"\[(?:图片|表情图)#\d+[^\]]*\]", "", sm.get("text") or "").strip()
-                sub_blocks.append(f"> {s_ts_md}**{s_disp}**: {s_txt}")
-                for sim in sm.get("images") or []:
+                s_txt = re.sub(r"\[(?:图片|表情图)#\d+[^\]]*\]", "", s_raw_txt)
+                if s_has_nested:
+                    s_txt = re.sub(r"\[合并转发[^\]]*\]", "", s_txt)
+                s_txt = s_txt.strip()
+                if normalize_cn_punct:
+                    s_txt = normalize_chinese_punctuation(s_txt)
+                if s_txt or not s_has_nested:
+                    sub_blocks.append(f"{prefix}{s_ts_md}**{s_disp}**: {s_txt}")
+                for sim in s_imgs:
                     slp = str(sim.get("local_path") or "").strip()
                     srel = img_path_map.get(slp)
                     if srel:
-                        sub_blocks.append(f"> ![内置对话图片]({srel})")
-                    elif slp:
-                        sub_blocks.append(f"> ![内置对话图片](file:///{slp.replace(chr(92), '/')})")
+                        sub_blocks.append(f"{prefix}![内置对话图片]({srel})")
+                    elif slp and not suppress_unmapped_file_links:
+                        sub_blocks.append(f"{prefix}![内置对话图片](file:///{slp.replace(chr(92), '/')})")
+                if s_has_nested:
+                    sub_blocks.append(_render_md_forward(s_nested_fwd, depth + 1))
         else:
             for pl in f_prev:
-                sub_blocks.append(f"> {pl}")
+                pl_txt = normalize_chinese_punctuation(str(pl)) if normalize_cn_punct else str(pl)
+                sub_blocks.append(f"{prefix}{pl_txt}")
         sub_blocks.append("\n</details>")
         return "\n".join(sub_blocks)
 
@@ -134,7 +163,7 @@ def format_markdown_dual_lines(
             continue
 
         kept_count += 1
-        disp_spk = clean_sname if speaker_style == "clean_name" else full_sname
+        disp_spk = _with_qq_uin(clean_sname if speaker_style == "clean_name" else full_sname, m)
         clean_txt = re.sub(r"\[(?:图片|表情图)#\d+[^\]]*\]", "", txt)
         if has_fwd:
             clean_txt = re.sub(r"\[合并转发[^\]]*\]", "", clean_txt)
@@ -159,7 +188,8 @@ def format_markdown_dual_lines(
             if rel_img:
                 out_lines.append(f"  ![群图片]({rel_img})")
             elif lp:
-                out_lines.append(f"  ![群图片](file:///{lp.replace(chr(92), '/')})")
+                if not suppress_unmapped_file_links:
+                    out_lines.append(f"  ![群图片](file:///{lp.replace(chr(92), '/')})")
             else:
                 out_lines.append("  `[未缓存图片]`")
 
@@ -172,14 +202,36 @@ def format_markdown_dual_lines(
 async def api_profile_get(request: Request) -> JSONResponse:
     chat_id = request.path_params["chat_id"]
     all_profiles = load_json_file(PROFILES_FILE, {})
-    prof = all_profiles.get(chat_id) or {
-        "speaker_colors": {},
-        "unfiltered_senders": ["self"],
-        "speaker_style": "clean_name",
-        "inject_status_events": True,
-        "dark_theme": False,
-        "hide_timestamps": False,
-    }
+    prof = all_profiles.get(chat_id)
+    if not prof and "," in chat_id:
+        merged_colors: dict[str, str] = {}
+        for sub_id in [x.strip() for x in chat_id.split(",") if x.strip()]:
+            sub_p = all_profiles.get(sub_id)
+            if isinstance(sub_p, dict) and isinstance(sub_p.get("speaker_colors"), dict):
+                for sk, sv in sub_p["speaker_colors"].items():
+                    if sv and sk not in merged_colors:
+                        merged_colors[sk] = sv
+        prof = {
+            "speaker_colors": merged_colors,
+            "unfiltered_senders": ["self"],
+            "speaker_style": "clean_name",
+            "inject_status_events": True,
+            "dark_theme": False,
+            "hide_timestamps": False,
+            "hide_qq_uin": True,
+        }
+    if not prof:
+        prof = {
+            "speaker_colors": {},
+            "unfiltered_senders": ["self"],
+            "speaker_style": "clean_name",
+            "inject_status_events": True,
+            "dark_theme": False,
+            "hide_timestamps": False,
+            "hide_qq_uin": True,
+        }
+    else:
+        prof = dict(prof)
     if ACTIVE_SESSION["loaded"]:
         prof["speaker_colors"] = assign_speaker_colors(
             list(ACTIVE_SESSION["speakers"].keys()),
@@ -191,6 +243,17 @@ async def api_profile_get(request: Request) -> JSONResponse:
 async def api_profile_save(request: Request) -> JSONResponse:
     chat_id = request.path_params["chat_id"]
     body = await request.json()
+    from backend.log_renderer import _sanitize_hex_color
+
+    raw_cols = body.get("speaker_colors")
+    if isinstance(raw_cols, dict):
+        sanitized_cols: dict[str, str] = {}
+        for k, v in raw_cols.items():
+            clean_c = _sanitize_hex_color(v, "")
+            if clean_c:
+                sanitized_cols[str(k)] = clean_c
+        body = dict(body)
+        body["speaker_colors"] = sanitized_cols
     all_profiles = load_json_file(PROFILES_FILE, {})
     all_profiles[chat_id] = body
     save_json_file(PROFILES_FILE, all_profiles)
@@ -219,6 +282,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
     expand_forwards = bool(body.get("expand_forwards", False))
     hide_raw_cmds = bool(body.get("hide_raw_commands", False))
     hide_timestamps = bool(body.get("hide_timestamps", False))
+    hide_qq_uin = bool(body.get("hide_qq_uin", True))
     dice_badges = bool(body.get("highlight_dice_badges", True))
     norm_punct = bool(body.get("normalize_cn_punct", False))
     inc_whispers = bool(body.get("include_private_whispers", True))
@@ -240,6 +304,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
         warm_theme=warm_theme,
         hide_raw_commands=hide_raw_cmds,
         hide_timestamps=hide_timestamps,
+        hide_qq_uin=hide_qq_uin,
         highlight_dice_badges=dice_badges,
         normalize_cn_punct=norm_punct,
         include_private_whispers=inc_whispers,
@@ -250,14 +315,29 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
 
     full_cnt = len(msgs)
     clean_cnt = 0
+    filtered_ooc_cnt = 0
+    filtered_cmd_cnt = 0
+    filtered_whisper_cnt = 0
     for m in msgs:
+        if m.get("is_private_chat") and not inc_whispers:
+            filtered_whisper_cnt += 1
+            continue
         txt = m.get("text") or ""
         imgs = m.get("images") or []
         fls = m.get("files") or []
         has_fwd = isinstance(m.get("forward"), dict)
+        if hide_raw_cmds and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
+            filtered_cmd_cnt += 1
+            continue
         base_n, _ = QQ_STORE._parse_trpg_status_card(m.get("sender_name") or "")
-        if imgs or fls or has_fwd or not QQ_STORE._is_ooc_line(txt) or QQ_STORE._is_sender_exempt(m, base_n, exempt_tokens):
-            clean_cnt += 1
+        is_ex = QQ_STORE._is_sender_exempt(m, base_n, exempt_tokens)
+        is_ooc = QQ_STORE._is_ooc_line(txt) if not has_fwd else False
+        if filter_mode == "ic_only" and not is_ex and not imgs and not fls and not has_fwd and is_ooc:
+            filtered_ooc_cnt += 1
+            continue
+        if filter_mode == "media_only" and not imgs and not fls and not has_fwd:
+            continue
+        clean_cnt += 1
 
     return JSONResponse(
         {
@@ -266,7 +346,9 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
             "speaker_colors": colors,
             "full_count": full_cnt,
             "clean_count": clean_cnt,
-            "filtered_ooc_count": full_cnt - clean_cnt,
+            "filtered_ooc_count": filtered_ooc_cnt,
+            "filtered_cmd_count": filtered_cmd_cnt,
+            "filtered_whisper_count": filtered_whisper_cnt,
         }
     )
 
@@ -290,22 +372,28 @@ async def api_log_export(request: Request) -> JSONResponse:
     warm_theme = (not dark_theme) and bool(body.get("warm_theme", studio_st.get("theme_mode") == "warm"))
     archive_imgs = bool(body.get("archive_images", True))
     compress_imgs = bool(body.get("compress_images", True))
-    min_img_kb = int(body.get("min_image_kb") or 0)
+    try:
+        min_img_kb = max(0, int(body.get("min_image_kb") or 0))
+    except (ValueError, TypeError):
+        min_img_kb = 0
     hide_raw_cmds = bool(body.get("hide_raw_commands", False))
     hide_timestamps = bool(body.get("hide_timestamps", False))
+    hide_qq_uin = bool(body.get("hide_qq_uin", True))
     dice_badges = bool(body.get("highlight_dice_badges", True))
     norm_punct = bool(body.get("normalize_cn_punct", False))
     inc_whispers = bool(body.get("include_private_whispers", True))
     custom_dice_re = build_dice_regex(studio_st)
 
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M")
-    safe_chat = re.sub(r'[\\/:*?"<>|\s]+', "_", ACTIVE_SESSION["chat_name"])[:36] or "跑团记录"
+    safe_chat = re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', "_", ACTIVE_SESSION["chat_name"])[:36].strip(". _") or "跑团记录"
     raw_stem_in = str(body.get("file_stem") or "").strip()
     if raw_stem_in:
         raw_stem_in = re.sub(r"\.(?:md|html|htm|pdf|doc|docx|xlsx|txt)$", "", raw_stem_in, flags=re.IGNORECASE).strip()
-    stem = re.sub(r'[\\/:*?"<>|]+', "_", raw_stem_in or f"{safe_chat}_{ts_tag}")
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", raw_stem_in).strip(". _")[:80].strip(". _") or f"{safe_chat}_{ts_tag}"
+    if stem.split(".", 1)[0].upper() in {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}:
+        return JSONResponse({"ok": False, "error": f"禁止使用系统保留名作为导出文件名: {stem}"}, status_code=400)
 
-    logs_dir = WORKSPACE_DIR / "logs"
+    logs_dir = (WORKSPACE_DIR / "logs").resolve()
     assets_dir = WORKSPACE_DIR / "assets"
     logs_dir.mkdir(parents=True, exist_ok=True)
     msgs = ACTIVE_SESSION["messages"]
@@ -320,6 +408,7 @@ async def api_log_export(request: Request) -> JSONResponse:
     saved_files: list[dict[str, Any]] = []
 
     if export_kind == "dual_md":
+        suppress_filtered_file_links = bool(archive_imgs and min_img_kb > 0)
         full_cnt, full_md = format_markdown_dual_lines(
             msgs,
             ev_map,
@@ -330,8 +419,10 @@ async def api_log_export(request: Request) -> JSONResponse:
             img_path_map=img_map,
             hide_raw_commands=hide_raw_cmds,
             hide_timestamps=hide_timestamps,
+            hide_qq_uin=hide_qq_uin,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
+            suppress_unmapped_file_links=suppress_filtered_file_links,
         )
         clean_cnt, clean_md = format_markdown_dual_lines(
             msgs,
@@ -343,8 +434,10 @@ async def api_log_export(request: Request) -> JSONResponse:
             img_path_map=img_map,
             hide_raw_commands=hide_raw_cmds,
             hide_timestamps=hide_timestamps,
+            hide_qq_uin=hide_qq_uin,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
+            suppress_unmapped_file_links=suppress_filtered_file_links,
         )
         header = f"# {ACTIVE_SESSION['chat_name']} — 跑团记录\n\n- 时间范围：`{ACTIVE_SESSION['period_label']}`\n- 状态变更捕获：`{len(ACTIVE_SESSION['status_changes'])}` 次\n\n---\n\n"
         p_full = logs_dir / f"{stem}_有括号有图.md"
@@ -376,6 +469,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             warm_theme=warm_theme,
             hide_raw_commands=hide_raw_cmds,
             hide_timestamps=hide_timestamps,
+            hide_qq_uin=hide_qq_uin,
             highlight_dice_badges=dice_badges,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
@@ -405,6 +499,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             inject_status_events=inject_status,
             hide_raw_commands=hide_raw_cmds,
             hide_timestamps=hide_timestamps,
+            hide_qq_uin=hide_qq_uin,
             highlight_dice_badges=dice_badges,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
@@ -438,6 +533,7 @@ async def api_log_export(request: Request) -> JSONResponse:
                 warm_theme=warm_theme,
                 hide_raw_commands=hide_raw_cmds,
                 hide_timestamps=hide_timestamps,
+                hide_qq_uin=hide_qq_uin,
                 highlight_dice_badges=dice_badges,
                 normalize_cn_punct=norm_punct,
                 include_private_whispers=inc_whispers,
@@ -448,7 +544,17 @@ async def api_log_export(request: Request) -> JSONResponse:
                 expand_forwards_by_default=True,
                 interactive_toolbar=False,
             )
-            await render_html_file_to_pdf_file_async(tmp_html_p, out_p, doc_title=doc_title)
+            wres = await WORKER_SUPERVISOR.run_task(
+                "render_pdf",
+                {"html_path": str(tmp_html_p), "out_pdf_path": str(out_p), "doc_title": doc_title},
+                timeout_sec=180.0,
+            )
+            if int(wres.get("written_bytes", 0)) <= 0 or not out_p.is_file() or out_p.stat().st_size <= 0:
+                out_p.unlink(missing_ok=True)
+                raise RuntimeError("生成的 PDF 文件为空")
+        except Exception:
+            out_p.unlink(missing_ok=True)
+            raise
         finally:
             tmp_html_p.unlink(missing_ok=True)
         saved_files.append({"label": "A4 印刷级 PDF (.pdf)", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": len(msgs)})
@@ -468,32 +574,70 @@ async def api_log_export(request: Request) -> JSONResponse:
             hide_timestamps=hide_timestamps,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
+            custom_dice_re=custom_dice_re,
         )
         out_p = logs_dir / f"{stem}_Replay视频配音台本.xlsx"
         out_p.write_bytes(xlsx_bytes)
         saved_files.append({"label": "B站视频配音台本 (.xlsx)", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": row_cnt})
 
     elif export_kind == "sealdice_txt":
+        filter_mode = str(body.get("filter_mode") or "ic_only")
         lines_sd: list[str] = []
         for m in msgs:
-            dt_slash = m["time"].replace("-", "/")
-            uin_tag = f"({m['sender_uin']})" if m.get("sender_uin") else ""
+            if m.get("is_private_chat") and not inc_whispers:
+                continue
+            txt = m.get("text") or ""
+            imgs = m.get("images") or []
+            fls = m.get("files") or []
+            fwd = m.get("forward")
+            has_fwd = isinstance(fwd, dict) and bool(fwd.get("messages"))
             full_s = m.get("sender_name") or "未知"
             base_s, _ = QQ_STORE._parse_trpg_status_card(full_s)
-            dsp = base_s if speaker_style == "clean_name" else full_s
-            body_txt = m.get("text", "")
-            fwd = m.get("forward")
-            if isinstance(fwd, dict) and fwd.get("messages"):
-                sub_lines = [
-                    f"  | {sm.get('sender_name','群成员')} ({sm.get('time','')}): {sm.get('text','')}"
-                    for sm in fwd["messages"]
-                ]
-                body_txt = f"{body_txt}\n" + "\n".join(sub_lines)
+            clean_s = base_s or full_s
+
+            if hide_raw_cmds and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
+                continue
+            is_ooc = QQ_STORE._is_ooc_line(txt) if not has_fwd else False
+            is_ex = QQ_STORE._is_sender_exempt(m, clean_s, exempt_tokens)
+            if filter_mode == "ic_only" and not is_ex and not imgs and not fls and not has_fwd and is_ooc:
+                continue
+            if filter_mode == "media_only" and not imgs and not fls and not has_fwd:
+                continue
+
+            dt_slash = m["time"].replace("-", "/")
+            uin_tag = "" if hide_qq_uin else (f"(QQ:{m['sender_uin']})" if m.get("sender_uin") else "")
+            dsp = clean_s if speaker_style == "clean_name" else full_s
+            body_txt = normalize_chinese_punctuation(txt) if norm_punct else txt
+            if has_fwd:
+                def _render_txt_fwd(f_obj: dict[str, Any], depth: int = 1) -> list[str]:
+                    if depth > 4:
+                        return [f"{'  ' * depth}| (嵌套转发层级过深，已省略)"]
+                    lines_f: list[str] = []
+                    indent = "  " * depth
+                    for sm in f_obj.get("messages") or []:
+                        sm_txt = str(sm.get("text") or "")
+                        sm_nested = sm.get("forward")
+                        sm_has_nested = isinstance(sm_nested, dict) and bool(sm_nested.get("messages"))
+                        if hide_raw_cmds and not sm.get("images") and not sm_has_nested and is_raw_dice_command_line(sm_txt):
+                            continue
+                        if filter_mode == "ic_only" and not sm.get("images") and not sm_has_nested and QQ_STORE._is_ooc_line(sm_txt):
+                            continue
+                        if norm_punct:
+                            sm_txt = normalize_chinese_punctuation(sm_txt)
+                        sm_ts = "" if hide_timestamps else f" ({sm.get('time','')})"
+                        lines_f.append(f"{indent}| {sm.get('sender_name','群成员')}{sm_ts}: {sm_txt}")
+                        if sm_has_nested:
+                            lines_f.extend(_render_txt_fwd(sm_nested, depth + 1))
+                    return lines_f
+
+                sub_lines = _render_txt_fwd(fwd, 1)
+                if sub_lines:
+                    body_txt = f"{body_txt}\n" + "\n".join(sub_lines)
             header_sd = f"{dsp}{uin_tag}" if hide_timestamps else f"{dsp}{uin_tag} {dt_slash}"
             lines_sd.append(f"{header_sd}\n{body_txt}\n")
         out_p = logs_dir / f"{stem}_海豹标准格式.txt"
         out_p.write_text("\n".join(lines_sd), encoding="utf-8")
-        saved_files.append({"label": "海豹染色器兼容 TXT", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": len(msgs)})
+        saved_files.append({"label": "海豹染色器兼容 TXT", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": len(lines_sd)})
 
     gc.collect()
     log.info(

@@ -17,10 +17,13 @@ import io
 import os
 from pathlib import Path
 import platform
+import re
 import sys
 import tempfile
 import time
+from typing import Any
 import urllib.parse
+import webbrowser
 import zipfile
 
 from starlette.background import BackgroundTask
@@ -67,7 +70,136 @@ from backend.window_guard import (
     save_studio_settings,
 )
 
+import base64
+import re as _re
+
 log = get_block_logger("about")
+
+# ==============================================================================
+# 防爬 / 防刷保密社区反馈与交流群网关（严禁在源码或前端 HTML 明文直发链接与群号）
+# ==============================================================================
+_COMMUNITY_SHIELD_KEY = b"TrpgIsAllYouNeed_Aeris_Hakimi_Shield_v1"
+_COMMUNITY_SHARDS: dict[str, tuple[str, str]] = {
+    "qq_group": ("ZUNEV3xB", "dVlVbA=="),
+    "feedback_form": ("PAYEFzpJbkMINgwGYBQUSjwuCF0PHC0l", "ThsICgxwFzoFFQA3CAJyB0MqLStDCyQ="),
+    "progress_board": ("PAYEFzpJbkMINgwGYBQUSjwuCF0aGz", "otFUQtPwQJGz0xMyE9CSx0MCcmEg=="),
+}
+_PORTAL_RATE_STATE: dict[str, Any] = {"last_open_ts": 0.0, "window_start": 0.0, "window_hits": 0}
+
+
+def _decode_community_target(key_name: str) -> str:
+    parts = _COMMUNITY_SHARDS[key_name]
+    raw = base64.urlsafe_b64decode(("".join(parts)).encode("ascii"))
+    return bytes(b ^ _COMMUNITY_SHIELD_KEY[i % len(_COMMUNITY_SHIELD_KEY)] for i, b in enumerate(raw)).decode("utf-8")
+
+
+def _mask_group_id(gid: str) -> str:
+    if len(gid) <= 5:
+        return "••••"
+    return f"{gid[:3]}•••••{gid[-2:]}"
+
+
+def _build_sanitized_diag_text() -> str:
+    """Build a privacy-scrubbed diagnostic summary for pasting into the feedback form."""
+    lines = [
+        f"【软件版本】{APP_NAME} v{APP_VERSION}",
+        f"【操作系统】Windows {platform.release()} ({platform.version()}) / Python {platform.python_version()}",
+        f"【生成时间】{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+    ]
+    recent_errs: list[str] = []
+    if ERROR_LOG_FILE.is_file():
+        try:
+            tail = ERROR_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+            for ln in tail:
+                s = ln.strip()
+                if not s:
+                    continue
+                s = _re.sub(r"[A-Za-z]:\\Users\\[^\\/\s]+", "<USER_HOME>", s)
+                s = _re.sub(r"[A-Za-z]:/Users/[^\\/\s]+", "<USER_HOME>", s)
+                s = _re.sub(r"\b\d{6,12}\b", "<ID_MASKED>", s)
+                recent_errs.append(s[:220])
+        except Exception:
+            pass
+    if recent_errs:
+        lines.append("【最近报错摘要（已自动脱敏个人路径与号码）】")
+        lines.extend(recent_errs)
+    else:
+        lines.append("【最近报错摘要】当前 error.log 无报错记录")
+    return "\n".join(lines)
+
+
+async def api_app_community_portal(request: Request) -> JSONResponse:
+    """Human-triggered, rate-limited community & feedback portal.
+    Opens feedback form / progress board directly via OS browser so raw URLs are NEVER exposed in DOM or responses."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    if not isinstance(body, dict) or body.get("human_gesture") is not True:
+        return JSONResponse({"ok": False, "error": "仅允许通过软件内手动点击保密按钮触发"}, status_code=403)
+
+    action = str(body.get("action") or "").strip()
+    now = time.monotonic()
+
+    # Per-minute sliding guard against scripted local abuse
+    if now - float(_PORTAL_RATE_STATE["window_start"]) > 60.0:
+        _PORTAL_RATE_STATE["window_start"] = now
+        _PORTAL_RATE_STATE["window_hits"] = 0
+    _PORTAL_RATE_STATE["window_hits"] = int(_PORTAL_RATE_STATE["window_hits"]) + 1
+    if int(_PORTAL_RATE_STATE["window_hits"]) > 15:
+        return JSONResponse({"ok": False, "error": "操作过于频繁，请稍候片刻再试"}, status_code=429)
+
+    if action == "meta":
+        gid = _decode_community_target("qq_group")
+        return JSONResponse({"ok": True, "masked_group": _mask_group_id(gid)})
+
+    if action == "unlock_qq_group":
+        gid = _decode_community_target("qq_group")
+        wake_qq = bool(body.get("wake_qq"))
+        woke = False
+        if wake_qq and sys.platform == "win32":
+            if now - float(_PORTAL_RATE_STATE["last_open_ts"]) < 2.5:
+                return JSONResponse({"ok": False, "error": "点击过快，请等待 3 秒后再试"}, status_code=429)
+            _PORTAL_RATE_STATE["last_open_ts"] = now
+            try:
+                os.startfile(f"mqqapi://card/show_pslcard?src_type=internal&version=1&uin={gid}&card_type=group&source=qrcode")
+                woke = True
+            except Exception:
+                woke = False
+        log.info("用户手动解锁复制官方交流 QQ 群号 (wake_qq=%s)", woke)
+        return JSONResponse(
+            {
+                "ok": True,
+                "group_code": gid,
+                "masked_group": _mask_group_id(gid),
+                "woke_qq": woke,
+                "auto_hide_seconds": 15,
+            }
+        )
+
+    if action in ("open_feedback_form", "open_progress_board"):
+        if now - float(_PORTAL_RATE_STATE["last_open_ts"]) < 2.5:
+            return JSONResponse({"ok": False, "error": "安全防刷冷却中，请隔 3 秒再点"}, status_code=429)
+        _PORTAL_RATE_STATE["last_open_ts"] = now
+        shard_key = "feedback_form" if action == "open_feedback_form" else "progress_board"
+        target_url = _decode_community_target(shard_key)
+        opened = await asyncio.to_thread(webbrowser.open, target_url, 2)
+        label = "Bug 反馈与新功能收集表" if action == "open_feedback_form" else "已知问题与修复进度只读看板"
+        log.info("用户通过保密按钮安全唤起外部浏览器打开: %s (opened=%s)", label, opened)
+        return JSONResponse(
+            {
+                "ok": True,
+                "opened": bool(opened),
+                "message": f"已在您的默认浏览器中安全打开「{label}」（未直发裸链）",
+            }
+        )
+
+    if action == "diagnostic_summary":
+        diag = await asyncio.to_thread(_build_sanitized_diag_text)
+        return JSONResponse({"ok": True, "diagnostic_text": diag})
+
+    return JSONResponse({"ok": False, "error": "未知的保密通道动作"}, status_code=400)
 
 
 async def _schedule_win32_taskbar_reassert() -> None:
@@ -143,9 +275,12 @@ async def api_app_icon_upload(request: Request) -> JSONResponse:
         uf = files[0] if files else None
     if uf is None:
         return JSONResponse({"ok": False, "error": "请选择一张图片"}, status_code=400)
-    raw_bytes = await uf.read()
+    _max_icon_bytes = 20 * 1024 * 1024
+    raw_bytes = await uf.read(_max_icon_bytes + 1)
     if not raw_bytes:
         return JSONResponse({"ok": False, "error": "图片内容为空"}, status_code=400)
+    if len(raw_bytes) > _max_icon_bytes:
+        return JSONResponse({"ok": False, "error": "单张图标图片不能超过 20 MB"}, status_code=413)
     orig_name = str(getattr(uf, "filename", "app_icon.png") or "app_icon.png")
     try:
         res = await asyncio.to_thread(apply_custom_icon_bytes, raw_bytes, orig_name)
@@ -254,7 +389,11 @@ async def api_app_dismiss_update(request: Request) -> JSONResponse:
 
 
 async def api_app_system_logs(request: Request) -> JSONResponse:
-    limit = max(20, min(500, int(request.query_params.get("limit") or 120)))
+    try:
+        raw_lim = int(request.query_params.get("limit") or 120)
+    except (TypeError, ValueError):
+        raw_lim = 120
+    limit = max(20, min(500, raw_lim))
     tag = (request.query_params.get("tag") or "").strip()
     level = (request.query_params.get("level") or "").strip()
     entries = query_recent_logs(limit=limit, tag_filter=tag, level_filter=level)
@@ -344,6 +483,7 @@ def _build_full_backup_zip_to_file(out_zip_path: Path) -> int:
         "studio_settings.json",
         "github_config.json",
         "uploads_index.json",
+        "extensions_state.json",
         "app_icon.png",
         "app_icon.ico",
     }
@@ -368,6 +508,11 @@ def _build_full_backup_zip_to_file(out_zip_path: Path) -> int:
                 cp = CONFIG_DIR / nm
                 if cp.is_file():
                     zf.write(cp, arcname=f"config/{nm}")
+            ext_data_dir = CONFIG_DIR / "extension_data"
+            if ext_data_dir.is_dir():
+                for fp in ext_data_dir.iterdir():
+                    if fp.is_file() and fp.suffix.lower() == ".json":
+                        zf.write(fp, arcname=f"config/extension_data/{fp.name}")
     gc.collect()
     return out_zip_path.stat().st_size
 
@@ -395,30 +540,136 @@ async def api_app_backup_export(request: Request) -> Response:
     )
 
 
+_RESTORE_ALLOWED_CONFIG_FILES = {
+    "writing_meta.json",
+    "group_profiles.json",
+    "qq_chat_prefs.json",
+    "studio_settings.json",
+    "uploads_index.json",
+    "extensions_state.json",
+    "app_icon.png",
+    "app_icon.ico",
+}
+_RESTORE_ALLOWED_ICON_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"}
+_RESTORE_BLOCKED_EXEC_EXTS = {
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".msi", ".msp",
+    ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".ps1", ".psm1",
+    ".hta", ".lnk", ".reg", ".jar", ".py", ".pyw", ".cpl", ".msc",
+    ".dll", ".sys", ".cs", ".chm", ".scf", ".url",
+}
+_MAX_UPLOAD_BACKUP_ZIP_BYTES = 256 * 1024 * 1024
+_MAX_SINGLE_RESTORE_BYTES = 128 * 1024 * 1024
+_MAX_TOTAL_RESTORE_BYTES = 512 * 1024 * 1024
+_MAX_RESTORE_ENTRY_COUNT = 10_000
+
+
+_WIN_RESERVED_DEVICE_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+_WIN_INVALID_SEG_CHARS = set('<>:"/\\|?*')
+
+
 def _restore_backup_zip_bytes(raw_bytes: bytes) -> dict[str, int]:
     allowed_prefixes = ("workspace/", "图标库/", "config/")
-    blocked_cfg = {"ls_session_dpapi.json", "ai_settings.json"}
     restored_files = 0
-    studio_abs = STUDIO_ROOT.resolve()
+    skipped_files = 0
+    total_written = 0
+    from backend.state import normalize_resolved_path
+
+    studio_abs = normalize_resolved_path(STUDIO_ROOT)
 
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-        for info in zf.infolist():
+        entries = zf.infolist()
+        if len(entries) > _MAX_RESTORE_ENTRY_COUNT:
+            raise ValueError(f"备份包内条目数超过安全上限 ({_MAX_RESTORE_ENTRY_COUNT})")
+
+        for info in entries:
             if info.is_dir():
+                continue
+            # Reject ZIP symlinks (`S_IFLNK = 0o120000`)
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                skipped_files += 1
                 continue
             arc = info.filename.replace("\\", "/").lstrip("/")
             if not any(arc.startswith(p) for p in allowed_prefixes):
+                skipped_files += 1
                 continue
-            if ".." in Path(arc).parts:
+            raw_parts = [pt for pt in arc.split("/") if pt != ""]
+            clean_parts: list[str] = []
+            bad_seg = False
+            for seg in raw_parts:
+                seg_clean = seg.strip().rstrip(" .")
+                if (
+                    not seg_clean
+                    or seg_clean in (".", "..")
+                    or any(ch in _WIN_INVALID_SEG_CHARS or ord(ch) < 32 for ch in seg_clean)
+                    or seg_clean.split(".", 1)[0].upper() in _WIN_RESERVED_DEVICE_NAMES
+                ):
+                    bad_seg = True
+                    break
+                clean_parts.append(seg_clean)
+            if bad_seg or len(clean_parts) < 2:
+                skipped_files += 1
                 continue
-            if arc.startswith("config/") and Path(arc).name in blocked_cfg:
+
+            clean_arc = "/".join(clean_parts)
+            ext_low = Path(clean_parts[-1]).suffix.lower()
+            if clean_parts[0] == "config":
+                # Strict whitelist: flat portable config files OR `config/extension_data/<valid_ext_id>.json` (<= 2MB)
+                is_ext_data = (
+                    len(clean_parts) == 3
+                    and clean_parts[1] == "extension_data"
+                    and ext_low == ".json"
+                    and bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}\.json", clean_parts[2]))
+                    and info.file_size <= 2 * 1024 * 1024
+                )
+                if not is_ext_data and (len(clean_parts) != 2 or clean_parts[-1] not in _RESTORE_ALLOWED_CONFIG_FILES):
+                    skipped_files += 1
+                    continue
+            elif clean_parts[0] == "图标库":
+                if ext_low not in _RESTORE_ALLOWED_ICON_EXTS:
+                    skipped_files += 1
+                    continue
+            elif clean_parts[0] == "workspace":
+                if ext_low in _RESTORE_BLOCKED_EXEC_EXTS:
+                    skipped_files += 1
+                    continue
+            else:
+                skipped_files += 1
                 continue
-            dst = (STUDIO_ROOT / arc).resolve()
-            if not dst.is_relative_to(studio_abs):
+
+            if info.file_size > _MAX_SINGLE_RESTORE_BYTES:
+                raise ValueError(f"单文件体积超出安全恢复上限 (128MB): {clean_arc}")
+
+            dst = normalize_resolved_path(STUDIO_ROOT / clean_arc)
+            if not dst.is_relative_to(studio_abs) or dst == studio_abs:
+                skipped_files += 1
                 continue
+
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(zf.read(info))
+            tmp_dst = dst.with_name(f".{dst.name}.{os.getpid()}.restore.tmp")
+            file_written = 0
+            try:
+                with zf.open(info, "r") as src_fp, tmp_dst.open("wb") as out_fp:
+                    while True:
+                        chunk = src_fp.read(65536)
+                        if not chunk:
+                            break
+                        file_written += len(chunk)
+                        total_written += len(chunk)
+                        if file_written > _MAX_SINGLE_RESTORE_BYTES:
+                            raise ValueError(f"解压真实体积超出单文件安全上限 (128MB): {arc}")
+                        if total_written > _MAX_TOTAL_RESTORE_BYTES:
+                            raise ValueError("备份包解压总大小超出安全上限 (512MB)，已中止恢复")
+                        out_fp.write(chunk)
+                os.replace(tmp_dst, dst)
+            except Exception:
+                tmp_dst.unlink(missing_ok=True)
+                raise
             restored_files += 1
-    return {"restored_files": restored_files}
+    return {"restored_files": restored_files, "skipped_files": skipped_files}
 
 
 async def api_app_backup_restore(request: Request) -> JSONResponse:
@@ -426,11 +677,30 @@ async def api_app_backup_restore(request: Request) -> JSONResponse:
     uf = form.get("file")
     if uf is None:
         return JSONResponse({"ok": False, "error": "请选择备份 .zip 文件"}, status_code=400)
-    raw = await uf.read()
+    raw = await uf.read(_MAX_UPLOAD_BACKUP_ZIP_BYTES + 1)
+    if len(raw) > _MAX_UPLOAD_BACKUP_ZIP_BYTES:
+        return JSONResponse({"ok": False, "error": "备份压缩包超过 256MB 安全上传上限"}, status_code=400)
     if not raw or raw[:4] != b"PK\x03\x04":
         return JSONResponse({"ok": False, "error": "所选文件不是有效的 .zip 备份包"}, status_code=400)
     try:
         out = await asyncio.to_thread(_restore_backup_zip_bytes, raw)
+        # Hot-reload window/tray settings & rebuild custom app icon metadata/shortcuts/tray if restored
+        try:
+            from backend.window_guard import init_settings_on_startup
+
+            await asyncio.to_thread(init_settings_on_startup)
+        except Exception as exc_s:
+            log.warning("恢复备份后刷新窗口设置略过: %s", exc_s)
+        try:
+            from backend.icon_manager import ICON_PNG_PATH, rebuild_ico_from_existing_png, sync_shortcuts_and_taskbar
+
+            if ICON_PNG_PATH.is_file():
+                rebuilt = await asyncio.to_thread(rebuild_ico_from_existing_png)
+                if rebuilt and rebuilt.get("ico_path"):
+                    await asyncio.to_thread(sync_shortcuts_and_taskbar, Path(rebuilt["ico_path"]))
+                    out["icon_restored"] = True
+        except Exception as exc_i:
+            log.warning("恢复备份后重建自定义图标略过: %s", exc_i)
         log.info("已从备份包恢复工作台数据: 共还原 %d 个文件", out["restored_files"])
         return JSONResponse({"ok": True, **out})
     except Exception as exc:
@@ -457,6 +727,7 @@ ABOUT_ROUTES = [
     Route("/api/app/about", api_app_about_save, methods=["POST"]),
     Route("/api/app/check-update", api_app_check_update, methods=["GET"]),
     Route("/api/app/dismiss-update", api_app_dismiss_update, methods=["POST"]),
+    Route("/api/app/community-portal", api_app_community_portal, methods=["POST"]),
     Route("/api/app/system-logs", api_app_system_logs, methods=["GET"]),
     Route("/api/app/open-system-logs", api_app_open_system_logs, methods=["POST"]),
 ]

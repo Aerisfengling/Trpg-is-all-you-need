@@ -18,8 +18,8 @@ from typing import Any
 
 APP_NAME = "Trpg is all you need"
 APP_SUBTITLE = "Gm 全能跑团提取 · 染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台"
-APP_VERSION = "1.0.3"
-APP_RELEASE_DATE = "2026-12-15"
+APP_VERSION = "1.0.4"
+APP_RELEASE_DATE = "2026-12-16"
 
 # Permanently locked official GitHub repository endpoints (Immutable — cannot be modified via UI or API)
 OFFICIAL_GITHUB_REPO_URL = "https://github.com/Aerisfengling/Trpg-is-all-you-need"
@@ -56,8 +56,8 @@ PROJECT_INTRO: dict[str, Any] = {
             "desc": "采用 57KB 定长分块磁盘流式直写、重复贴图单次打包去重、超清截图智能瘦身（100% 保留 GIF 动图原画）与 CDP ReturnAsStream 流式打印引擎；支持隐藏 .r/.st 指令行、取消显示消息时间（纯净小说/剧本排版）、检定高亮徽章与中文引号规范化；提供「① 选格式 → ② 确认导出」两步防误触面板（双版 .md / 动图 .html / 印刷级 .pdf / Word .doc / 视频台本 .xlsx / 海豹 .txt）与「📋 复制文件发群」。",
         },
         {
-            "title": "③ Ctrl+K 全局秒搜、时光机版本历史、可点扇形命刻、所见即所得 & 战役时间轴",
-            "desc": "阅读优先且支持「阅读 ⇄ 编辑」段落双向精准锚定及可选「所见即所得」富文本模式；内置 Ctrl+K 全局模糊搜索、Ctrl+V 剪贴板截图直贴、右侧浮动章节目录（TOC）、底部双向反向链接、左键+1/右键-1 可交互圆形扇区命刻、20 版时光机历史回溯、目录树一键折叠、归档 Log 战役编年史时间轴，以及永久内置六大体系的「规则书资料」库与 16 款预设图标库。",
+            "title": "③ 多选批量管理、Ctrl+K 全局秒搜、时光机版本历史、可点扇形命刻 & 战役时间轴",
+            "desc": "阅读优先且支持「阅读 ⇄ 编辑」段落双向精准锚定及可选「所见即所得」富文本模式；目录树支持多选模式、Ctrl/Shift 连续点选、右键整夹全选、一键批量删除与批量挂载至 AI；内置 Ctrl+K 全局模糊搜索、Ctrl+V 剪贴板截图直贴、右侧浮动章节目录（TOC）、底部双向反向链接、左键+1/右键-1 可交互圆形扇区命刻、20 版时光机历史回溯、目录树一键折叠、归档 Log 战役编年史时间轴，以及永久内置六大体系的「规则书资料」库与 16 款预设图标库。",
         },
         {
             "title": "④ 四层零门槛全平台 AI 连接、云文档一键刷新、PDF 页码直跳 & 可移动悬浮暗骰窗",
@@ -87,6 +87,18 @@ OPEN_SOURCE_CREDITS: dict[str, Any] = {
 
 # Structured Changelog (newest first — automatically displayed in the `ⓘ 关于` panel)
 CHANGELOG_HISTORY: list[dict[str, Any]] = [
+    {
+        "version": "1.0.4",
+        "date": "2026-12-16",
+        "tag": "「分房通电」模块化架构升级 · 默认所见即所得编辑 · 写作多选批量管理 · 防爬保密反馈通道 & 多类稳定性集中加固",
+        "highlights": [
+            "「分房通电」按需模块化架构：前端拆分为轻量核心底座与五大按需加载房间（未打开的板块占 0 内存，首屏负担直降约 60%）；重型规则书/表格解析与 PDF 印刷升级为独立无黑框后台子车间运行（完活即退还 100% 内存且防卡死连坐）；设置内新增周边快捷工具开关与免连外网的本地 .zip 安全沙盒扩展仓。",
+            "写作体验升级（多选批量管理 & 默认所见即所得）：点击「编辑」现默认进入直观的所见即所得富文本模式，顶栏独立提供「</> 源码」切换按钮；左侧目录树新增「多选」模式、Ctrl/Shift 连选与右键整夹全选，支持一键批量删除或批量挂载至 AI。",
+            "防爬防刷「官方交流群 & 问题反馈」保密入口：左侧栏与关于页新增「🛡️ 反馈」保密面板，支持群号遮罩解锁复制、本机安全唤起反馈收集表/进度看板（不直发裸链防攻击）以及一键复制脱敏排错摘要。",
+            "跑团提取与 AI 体验进阶：新增板块一「👤 按人导出」（按发言人筛选导出聊天与人物记录）与板块二「隐藏发言人 QQ 号」开关；AI 聊天新增「🍃 省流直答」模式（大幅降低 Token 消耗）与红色「⏹ 停止」随时终止思考按钮；机械硬盘大群提取重构为两阶段顺序读库 + 内存图库索引，数万条多图群聊提取提速数十倍。",
+            "全链路四大类底层 Bug 与安全隐患集中修复（累计 139 项）：集中解决了 ① 文档防丢稿与超长文/表格防误覆盖保护、② 预览沙箱隔离与备份/扩展包导入安全校验、③ 绿色包移动目录重定位与跨房间高并发读写竞态、④ 机械硬盘大群提取/多群书签/宽表人物卡/暗骰算式/AI 切平台配置记忆与中文检索准确度等多类型细节问题（完整修复清单详见 GitHub Release 说明与 CHANGELOG.md）。",
+        ],
+    },
     {
         "version": "1.0.3",
         "date": "2026-12-15",
@@ -216,39 +228,46 @@ CHANGELOG_HISTORY: list[dict[str, Any]] = [
 # Explicit 4-Block + About Architecture Map for Future Maintenance
 ARCHITECTURE_MODULES: list[dict[str, str]] = [
     {
-        "block": "板块一 · 群聊只读提取",
+        "block": "核心管家底座 · 传话总线与扩展沙盒",
+        "tag": "CORE & BUS",
+        "backend": "backend/app_server.py  +  backend/worker_supervisor.py  +  backend/extension_manager.py",
+        "frontend": "static/app.js (STUDIO_BUS 按需房间加载器)  |  static/index.html (#blockExtensionView)",
+        "desc": "负责单窗口导航、房间按需懒加载与透明代理（STUDIO_BUS）、Win32 Job Object 防孤儿独立后台工兵车间调度，以及离线拖入式无同源安全沙盒扩展仓与受控 postMessage 数据投递。",
+    },
+    {
+        "block": "板块一 · 群聊只读提取（独立房间）",
         "tag": "BLOCK 1",
         "backend": "backend/block1_qq_routes.py  +  qq-trpg-mcp/server/qq_store.py",
-        "frontend": "static/index.html (#block1)  |  static/app.js [SECTION 1]  |  static/styles.css [SECTION 1]",
-        "desc": "负责本地 QQNT 群列表、时间范围/海豹 .log 切片、合并转发 40900 内置对话、群名片血条变动与原图提取。",
+        "frontend": "static/index.html (#block1)  |  static/modules/room_block1.js  |  static/styles.css [SECTION 1]",
+        "desc": "负责本地 QQNT 群与私聊会话列表、时间范围/海豹 .log 切片、合并转发 40900 内置对话、群名片+.st 双重血条追踪、图廊与 48h 定时同步。",
     },
     {
-        "block": "板块二 · 染色与双版导出",
+        "block": "板块二 · 染色与多格式流式导出（按需懒加载房间）",
         "tag": "BLOCK 2",
         "backend": "backend/block2_render_routes.py  +  backend/log_renderer.py",
-        "frontend": "static/index.html (#block2)  |  static/app.js [SECTION 2]  |  static/styles.css [SECTION 2]",
-        "desc": "负责按群记忆角色配色、场外括号过滤与白名单豁免、GIF 魔数动图还原，导出双版 .md、单文件动图 .html、MHTML .doc 与海豹 .txt。",
+        "frontend": "static/index.html (#block2)  |  static/modules/room_block2.js  |  static/styles.css [SECTION 2]",
+        "desc": "首屏 0 占用、点开即载：负责按群记忆角色配色、场外括号过滤、隐藏时间/指令小说清洗，流式导出双版 .md、动图 .html、印刷 PDF、Word .doc、配音台本 .xlsx 与海豹 .txt。",
     },
     {
-        "block": "板块三 · 写作、自定义栏目与多级世界书",
+        "block": "板块三 · 写作、多选与多级世界书（按需懒加载房间）",
         "tag": "BLOCK 3",
         "backend": "backend/block3_writing_routes.py  +  backend/icon_manager.py (图标库)",
-        "frontend": "static/index.html (#block3, #appContextMenu, #iconLibraryModal)  |  static/app.js [SECTION 3]  |  static/styles.css [SECTION 3]",
-        "desc": "负责自定义写作栏目（重命名/新增/配图）、多级世界书目录树、文件夹自定义图标与「图标库」复用、原生右键菜单、Markdown 分栏编辑与 [[双链词条]] 跳转。",
+        "frontend": "static/index.html (#block3)  |  static/modules/room_block3.js  |  static/styles.css [SECTION 3]",
+        "desc": "首屏 0 占用、点开或按 Ctrl+K 即载：负责多级世界书目录树、多选批量删除、阅读/编辑/双栏/所见即所得、可点圆形扇区命刻、20 版时光机历史与战役时间轴。",
     },
     {
-        "block": "板块四 · 挂载库、云文档与双引擎 AI",
+        "block": "板块四 · 挂载库、云文档与全平台 AI（独立房间）",
         "tag": "BLOCK 4",
         "backend": "backend/block4_ai_routes.py  +  backend/cloud_doc_importer.py  +  backend/agy_bridge.py  +  backend/doc_ingestor.py",
-        "frontend": "static/index.html (#rightStage, #cloudDocModal)  |  static/app.js [SECTION 4]  |  static/styles.css [SECTION 4]",
-        "desc": "负责多平台云文档（含腾讯多层智能文档递归抓取）分享直读、挂载 Log 选择栏、世界书整夹挂载、PDF/Excel 解析，以及反重力 / DeepSeek Harness 双引擎流式对话。",
+        "frontend": "static/index.html (#rightStage, #cloudDocModal)  |  static/modules/room_block4.js  |  static/styles.css [SECTION 4]",
+        "desc": "负责多层云文档递归直读刷新、挂载 Log 选择栏、世界书整夹挂载、独立子车间规则书/表格解析，以及 12 平台零门槛 AI 流式对话与一键写回。",
     },
     {
-        "block": "关于与系统维护中心",
+        "block": "关于、图标裁剪器与保密社区中心（按需懒加载房间）",
         "tag": "ABOUT & LOGS",
         "backend": "backend/about_routes.py  +  backend/icon_manager.py  +  backend/logger_setup.py  +  backend/version_info.py",
-        "frontend": "static/index.html (#blockAbout)  |  static/app.js [SECTION 5]  |  static/styles.css [SECTION 5]",
-        "desc": "负责自定义图标 + 快捷方式 + 任务栏三端同步、GitHub 仓库与自动检查更新预留接口、版本更新日志及分级运行日志排错。",
+        "frontend": "static/index.html (#blockAbout, #communityPortalModal)  |  static/modules/room_about.js",
+        "desc": "首屏 0 占用、按需点亮：负责 1:1 图标裁剪画布与三端图标同步、防爬混淆官方交流群与问题反馈保密弹窗、永久锁定 GitHub 自动更新与分级系统日志排错。",
     },
 ]
 
