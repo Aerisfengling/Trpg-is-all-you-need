@@ -59,8 +59,13 @@ const STATE = {
   b3SelectedFolderRel: "",
   b3SidebarCollapsed: false,
   b3TocOpen: false,
-  b3WysiwygActive: false,
+  b3WysiwygActive: true,
   b3ChronicleOpen: false,
+  b3MultiMode: false,
+  b3MultiSelectedFiles: new Set(),
+  b3MultiSelectedFolders: new Set(),
+  b3LastClickedFileRel: "",
+  b3VisibleOrderedFiles: [],
   collapsedFolders: new Set(),
   collapsedB4LoreGroups: new Set(),
   currentDocPath: "",
@@ -150,9 +155,28 @@ function pickAvatarChar(name) {
   return (clean[0] || "群").toUpperCase();
 }
 
+const _DEFAULT_STAT_KW_STR = "HP, MP, SAN, IP, FP, PD, MD, AC, DC, 生命, 体力, 魔力, 理智, 护甲, 信用点, 希望, 恐惧, 压力, 金币, 经验, 物防, 魔防";
+let _CACHED_STAT_KW_SRC = "";
+let _CACHED_STAT_KW_RE = null;
+
+function _getDynamicStatCardRegex() {
+  const kwRaw = String((STATE.studioSettings && STATE.studioSettings.stat_keywords) || _DEFAULT_STAT_KW_STR);
+  if (_CACHED_STAT_KW_RE && kwRaw === _CACHED_STAT_KW_SRC) return _CACHED_STAT_KW_RE;
+  const parts = Array.from(new Set(
+    (kwRaw + "," + _DEFAULT_STAT_KW_STR)
+      .split(/[,，、;\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+  )).sort((a, b) => b.length - a.length);
+  const esc = parts.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  _CACHED_STAT_KW_SRC = kwRaw;
+  _CACHED_STAT_KW_RE = new RegExp(`(?<![A-Za-z0-9])(${esc})\\s*[:：=]?\\s*-?\\d+`, "i");
+  return _CACHED_STAT_KW_RE;
+}
+
 function splitCardNameAndStats(fullCard) {
   const s = String(fullCard || "").trim();
-  const m = s.match(/(?<![A-Za-z0-9])(HP|MP|SAN|IP|FP|PD|MD|生命|魔力)\s*[:：]?\s*-?\d+/i);
+  const m = s.match(_getDynamicStatCardRegex());
   if (!m) return { name: s || "未知", stats: "" };
   const base = s.slice(0, m.index).replace(/[\s\-_|/·:：[\]【】()]+$/, "").trim();
   const stats = s.slice(m.index).trim();
@@ -203,27 +227,40 @@ function resolveMdImageUrl(rawUrl) {
 
 function renderInlineMd(line) {
   let s = escHtml(line);
+  // Protect inline code spans first so `*`, `[[wiki]]`, `[PDF:...]`, `~~del~~`, and links inside backticks stay literal!
+  const codeSpans = [];
+  s = s.replace(/`([^`]+)`/g, (_m, codeInner) => {
+    const idx = codeSpans.length;
+    codeSpans.push(codeInner);
+    return `\x00C${idx}\x00`;
+  });
   // Pain point #10: Clickable PDF rulebook page citations `[PDF:规则书.pdf#p142]` or `【PDF:规则书.pdf#p142】`
   s = s.replace(/(?:\[|【)PDF\s*[:：]\s*([^\]】#]+?)\s*#(?:p|page=?)(\d+)\s*(?:\]|】)/gi, (_m, pdfName, pageStr) => {
     const cleanName = pdfName.trim();
     const pNum = parseInt(pageStr, 10) || 1;
     return `<span class="pdf-cite-chip" data-pdf-name="${cleanName}" data-pdf-page="${pNum}" onclick="jumpToPdfCitation(this.dataset.pdfName, Number(this.dataset.pdfPage))" title="点击在左侧阅读器直接翻到《${cleanName}》第 ${pNum} 页">📘 ${cleanName} · P.${pNum}</span>`;
   });
-  s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt, url) => {
+  s = s.replace(/!\[([^\]]*)\]\(((?:[^()]+|\([^()]*\))+)\)/g, (_m, alt, url) => {
     const realSrc = resolveMdImageUrl(unescHtml(url));
     const escSrc = escHtml(realSrc);
     return `<img src="${escSrc}" alt="${alt}" data-md-src="${url}" data-lb-src="${escSrc}" onclick="openLightbox(this.dataset.lbSrc)" style="cursor:zoom-in;max-height:340px;" loading="lazy" />`;
   });
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
+  s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_m, label, url) => {
     const safeHref = escHtml(sanitizeLinkHref(url));
     return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color:var(--qq-blue);">${label}</a>`;
   });
-  s = s.replace(/\[\[([^\]]+)\]\]/g, (_m, target) => {
-    return `<span class="wiki-chip" data-wiki-target="${target}" onclick="jumpToWikiEntry(this.dataset.wikiTarget)">${target}</span>`;
+  s = s.replace(/\[\[([^\]]+)\]\]/g, (_m, rawInner) => {
+    const barIdx = rawInner.indexOf("|");
+    const rawTarget = (barIdx >= 0 ? rawInner.slice(0, barIdx) : rawInner).trim();
+    const rawAlias = (barIdx >= 0 ? rawInner.slice(barIdx + 1) : "").trim();
+    return `<span class="wiki-chip" data-wiki-target="${rawTarget}" data-wiki-alias="${rawAlias}" onclick="jumpToWikiEntry(this.dataset.wikiTarget)">${rawAlias || rawTarget}</span>`;
   });
-  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  if (codeSpans.length) {
+    s = s.replace(/\x00C(\d+)\x00/g, (_m, idxStr) => `<code>${codeSpans[Number(idxStr)]}</code>`);
+  }
   return s;
 }
 
@@ -250,8 +287,8 @@ function buildInteractiveFateClockHtml(clockName, curVal, maxVal, lineIdx) {
       oncontextmenu="event.preventDefault();event.stopPropagation();stepFateClockAtLine(${lineIdx}, -1);"
       title="左键点击命刻 +1 格 · 右键点击 -1 格（自动保存）">
       <svg width="56" height="56" viewBox="0 0 56 56" style="flex-shrink:0;">${slices}</svg>
-      <div>
-        <div style="font-size:14px;font-weight:800;color:var(--text-primary);">⏳ 【命刻】${escHtml(clockName)}</div>
+      <div style="min-width:0;max-width:100%;overflow-wrap:anywhere;">
+        <div style="font-size:14px;font-weight:800;color:var(--text-primary);overflow-wrap:anywhere;">⏳ 【命刻】${escHtml(clockName)}</div>
         <div style="font-size:12.5px;font-weight:700;color:${filled >= total ? "var(--red)" : "var(--qq-blue)"};">
           进度：${filled} / ${total} ${filled >= total ? "（已满格触发！）" : "（左键 +1 · 右键 -1）"}
         </div>
@@ -259,26 +296,63 @@ function buildInteractiveFateClockHtml(clockName, curVal, maxVal, lineIdx) {
     </div>`;
 }
 
-function renderMarkdown(md) {
+function renderMarkdown(md, opts) {
   if (!md) return "";
   let source = String(md);
   let capNotice = "";
-  if (source.length > 120000) {
+  const noCap = Boolean(opts && opts.noCap);
+  if (!noCap && source.length > 120000) {
     capNotice = `<p style="color:var(--amber);font-size:12.5px;">（文档共 ${(source.length / 1000).toFixed(1)}k 字，实时预览仅渲染前 12 万字以保证丝滑流畅）</p>`;
     source = source.slice(0, 120000);
   }
 
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const html = [];
-  let inCode = false, codeStartLine = 1, codeBuf = [], inList = false, tableBuf = [], tableStartLine = 1;
+  let inCode = false, codeStartLine = 1, codeLang = "", codeBuf = [], inList = false, inOl = false, tableBuf = [], tableStartLine = 1;
 
-  function flushList() { if (inList) { html.push("</ul>"); inList = false; } }
+  function flushList() {
+    if (inList) { html.push("</ul>"); inList = false; }
+    if (inOl) { html.push("</ol>"); inOl = false; }
+  }
+  function splitTableRowCells(row) {
+    const body = row.replace(/^\||\|$/g, "");
+    const out = [];
+    let cur = "";
+    let inWiki = false;
+    for (let k = 0; k < body.length; k++) {
+      if (body[k] === "\\" && body[k + 1] === "|") {
+        cur += "|";
+        k++;
+        continue;
+      }
+      if (!inWiki && body[k] === "[" && body[k + 1] === "[") {
+        inWiki = true;
+        cur += "[[";
+        k++;
+        continue;
+      }
+      if (inWiki && body[k] === "]" && body[k + 1] === "]") {
+        inWiki = false;
+        cur += "]]";
+        k++;
+        continue;
+      }
+      if (!inWiki && body[k] === "|") {
+        out.push(cur);
+        cur = "";
+        continue;
+      }
+      cur += body[k];
+    }
+    out.push(cur);
+    return out;
+  }
   function flushTable() {
     if (!tableBuf.length) return;
     let out = `<table data-src-line="${tableStartLine}">`;
     tableBuf.forEach((row, idx) => {
       if (idx === 1 && /^[\s|:-]+$/.test(row)) return;
-      const cells = row.replace(/^\||\|$/g, "").split("|");
+      const cells = splitTableRowCells(row);
       const tag = idx === 0 ? "th" : "td";
       out += "<tr>" + cells.map(c => `<${tag}>${renderInlineMd(c.trim())}</${tag}>`).join("") + "</tr>";
     });
@@ -293,8 +367,13 @@ function renderMarkdown(md) {
     const lnNo = i + 1;
     if (trim.startsWith("```")) {
       flushList(); flushTable();
-      if (!inCode) { inCode = true; codeStartLine = lnNo; codeBuf = []; }
-      else { html.push(`<pre data-src-line="${codeStartLine}"><code>${escHtml(codeBuf.join("\n"))}</code></pre>`); inCode = false; }
+      if (!inCode) { inCode = true; codeStartLine = lnNo; codeLang = trim.slice(3).trim(); codeBuf = []; }
+      else {
+        const langAttr = codeLang ? ` data-code-lang="${escHtml(codeLang)}"` : "";
+        html.push(`<pre data-src-line="${codeStartLine}"${langAttr}><code>${escHtml(codeBuf.join("\n"))}</code></pre>`);
+        inCode = false;
+        codeLang = "";
+      }
       continue;
     }
     if (inCode) { codeBuf.push(raw); continue; }
@@ -317,49 +396,512 @@ function renderMarkdown(md) {
       html.push(`<summary>${renderInlineMd(inner)}</summary>`);
       continue;
     }
-    // Pain point #12: Interactive SVG Circular Fate Clock (`【命刻】名称 2 / 6`)
-    const clockM = trim.match(/^(?:#{1,4}\s*)?[-*+]?\s*【命刻】\s*([^`0-9\n]+?)\s*`?(\d+)\s*\/\s*(\d+)`?\s*$/);
+    // Pain point #12: Interactive SVG Circular Fate Clock (`【命刻】名称 2 / 6`, allows digits in title)
+    const clockM = trim.match(/^(?:#{1,6}\s*)?[-*+]?\s*【命刻】\s*(.+?)(?:\s+|(?=`))`?(\d+)\s*\/\s*(\d+)`?\s*$/);
     if (clockM) {
       flushList();
       html.push(buildInteractiveFateClockHtml(clockM[1].trim(), parseInt(clockM[2], 10), parseInt(clockM[3], 10), i));
       continue;
     }
     if (/^---+$/.test(trim)) { flushList(); html.push('<hr style="border:none;border-top:1px solid var(--border);margin:16px 0;"/>'); continue; }
+    if (trim.startsWith("###### ")) { flushList(); html.push(`<h6 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="6">${renderInlineMd(trim.slice(7))}</h6>`); continue; }
+    if (trim.startsWith("##### ")) { flushList(); html.push(`<h5 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="5">${renderInlineMd(trim.slice(6))}</h5>`); continue; }
+    if (trim.startsWith("#### ")) { flushList(); html.push(`<h4 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="4">${renderInlineMd(trim.slice(5))}</h4>`); continue; }
     if (trim.startsWith("### ")) { flushList(); html.push(`<h3 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="3">${renderInlineMd(trim.slice(4))}</h3>`); continue; }
     if (trim.startsWith("## ")) { flushList(); html.push(`<h2 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="2">${renderInlineMd(trim.slice(3))}</h2>`); continue; }
     if (trim.startsWith("# ")) { flushList(); html.push(`<h1 id="md-sec-${lnNo}" data-src-line="${lnNo}" data-toc-lvl="1">${renderInlineMd(trim.slice(2))}</h1>`); continue; }
     if (trim.startsWith("> ")) { flushList(); html.push(`<blockquote data-src-line="${lnNo}">${renderInlineMd(trim.slice(2))}</blockquote>`); continue; }
     if (/^[-*+]\s+/.test(trim)) {
+      if (inOl) { html.push("</ol>"); inOl = false; }
       if (!inList) { html.push("<ul>"); inList = true; }
-      html.push(`<li data-src-line="${lnNo}">${renderInlineMd(trim.replace(/^[-*+]\s+/, ""))}</li>`);
+      const leadSpaces = (raw.match(/^([ \t]*)/)?.[1] || "").replace(/\t/g, "  ").length;
+      const listDepth = Math.min(6, Math.floor(leadSpaces / 2));
+      const depthStyle = listDepth ? ` style="margin-left:${listDepth * 20}px;"` : "";
+      html.push(`<li data-src-line="${lnNo}" data-list-depth="${listDepth}"${depthStyle}>${renderInlineMd(trim.replace(/^[-*+]\s+/, ""))}</li>`);
+      continue;
+    }
+    const olM = trim.match(/^(\d+)\.\s+(.*)$/);
+    if (olM) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      if (!inOl) {
+        const startAttr = olM[1] !== "1" ? ` start="${olM[1]}"` : "";
+        html.push(`<ol${startAttr}>`);
+        inOl = true;
+      }
+      const leadSpaces = (raw.match(/^([ \t]*)/)?.[1] || "").replace(/\t/g, "  ").length;
+      const listDepth = Math.min(6, Math.floor(leadSpaces / 2));
+      const depthStyle = listDepth ? ` style="margin-left:${listDepth * 20}px;"` : "";
+      html.push(`<li data-src-line="${lnNo}" data-list-depth="${listDepth}"${depthStyle}>${renderInlineMd(olM[2])}</li>`);
       continue;
     }
     flushList();
     html.push(`<p data-src-line="${lnNo}">${renderInlineMd(raw)}</p>`);
   }
   flushList(); flushTable();
-  if (inCode) html.push(`<pre data-src-line="${codeStartLine}"><code>${escHtml(codeBuf.join("\n"))}</code></pre>`);
+  if (inCode) {
+    const langAttr = codeLang ? ` data-code-lang="${escHtml(codeLang)}"` : "";
+    html.push(`<pre data-src-line="${codeStartLine}"${langAttr}><code>${escHtml(codeBuf.join("\n"))}</code></pre>`);
+  }
   return html.join("\n") + capNotice;
 }
 
-// ==================== Navigation & Resizable Split ====================
-function switchBlock(blockId) {
+
+// ==================== [分房通电底座 · STUDIO_BUS] 按需房间懒加载器 + 跨房间标准传话总线 ====================
+const _STUDIO_ASSET_VER = (document.querySelector('meta[name="studio-asset-ver"]')?.getAttribute("content") || String(Date.now())).trim();
+
+const STUDIO_BUS = (() => {
+  const _listeners = new Map();
+  const _loadedRooms = new Set();
+  const _inflightRooms = new Map();
+  const _roomFiles = {
+    block1: "/static/modules/room_block1.js",
+    block2: "/static/modules/room_block2.js",
+    block3: "/static/modules/room_block3.js",
+    block4: "/static/modules/room_block4.js",
+    about: "/static/modules/room_about.js",
+  };
+  const _roomLabels = {
+    block1: "会话提取",
+    block2: "染色导出",
+    block3: "写作世界书",
+    block4: "AI 讨论栏",
+    about: "关于与维护",
+  };
+
+  function on(eventName, handler) {
+    if (!_listeners.has(eventName)) _listeners.set(eventName, new Set());
+    _listeners.get(eventName).add(handler);
+    return () => off(eventName, handler);
+  }
+
+  function off(eventName, handler) {
+    _listeners.get(eventName)?.delete(handler);
+  }
+
+  function emit(eventName, payload) {
+    const set = _listeners.get(eventName);
+    if (!set) return;
+    for (const fn of Array.from(set)) {
+      try { fn(payload); } catch (err) { console.warn("[STUDIO_BUS]", eventName, err); }
+    }
+  }
+
+  function isRoomLoaded(roomId) {
+    return _loadedRooms.has(roomId);
+  }
+
+  function getLoadedRoomsSummary() {
+    return Array.from(_loadedRooms).map(id => _roomLabels[id] || id);
+  }
+
+  function markRoomReady(roomId) {
+    _loadedRooms.add(roomId);
+    emit("room:ready", roomId);
+  }
+
+  async function ensureRoomLoaded(roomId) {
+    if (_loadedRooms.has(roomId)) return true;
+    const srcPath = _roomFiles[roomId];
+    if (!srcPath) throw new Error("未知的功能房间: " + roomId);
+    if (_inflightRooms.has(roomId)) return _inflightRooms.get(roomId);
+
+    const p = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = `${srcPath}?v=${encodeURIComponent(_STUDIO_ASSET_VER)}`;
+      s.async = true;
+      s.onload = () => {
+        _loadedRooms.add(roomId);
+        _inflightRooms.delete(roomId);
+        resolve(true);
+      };
+      s.onerror = () => {
+        _inflightRooms.delete(roomId);
+        s.remove();
+        showToast(`加载「${_roomLabels[roomId] || roomId}」模块失败，请按 F5 刷新重试`, 4000);
+        reject(new Error(`Failed to load room script: ${srcPath}`));
+      };
+      document.head.appendChild(s);
+    });
+    _inflightRooms.set(roomId, p);
+    return p;
+  }
+
+  return { on, off, emit, isRoomLoaded, getLoadedRoomsSummary, markRoomReady, ensureRoomLoaded };
+})();
+
+// Shared synchronous micro-helpers available immediately in Core Shell before rooms wake up
+const _PROTECTED_B3_FOLDERS = new Set([
+  "rulebooks/DND5",
+  "rulebooks/COC7th",
+  "rulebooks/无限",
+  "rulebooks/FU",
+  "rulebooks/匕首之心",
+  "rulebooks/写作学习资源",
+]);
+
+function getCategoryDisplayName(modId) {
+  const m = (STATE.workspaceModules || []).find(x => x.id === modId);
+  if (m && m.label) return m.label;
+  return MODULE_CLEAN_NAMES[modId] || modId;
+}
+
+function getEffectiveTargetFolder() {
+  if (STATE.b3SelectedFolderRel && STATE.b3SelectedFolderRel.startsWith(STATE.currentModule + "/")) {
+    return STATE.b3SelectedFolderRel;
+  }
+  return STATE.currentModule;
+}
+
+function getB3MultiTotalCount() {
+  return (STATE.b3MultiSelectedFiles ? STATE.b3MultiSelectedFiles.size : 0) +
+         (STATE.b3MultiSelectedFolders ? STATE.b3MultiSelectedFolders.size : 0);
+}
+
+function formatSyncIntervalShort(mins) {
+  const n = Number(mins || 0);
+  if (n >= 60 && n % 60 === 0) return `${n / 60}h`;
+  if (n >= 60) return `${(n / 60).toFixed(1)}h`;
+  return `${n}m`;
+}
+
+function unwrapOuterMarkdownFence(text) {
+  const s = (text || "").trim();
+  const m = s.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i);
+  return m ? m[1].trim() : s;
+}
+
+function syncWysiwygToEditor() {
+  // Fast no-op when Block 3 WYSIWYG editor hasn't been loaded/activated yet
+  if (!STATE.b3WysiwygActive) return;
+}
+
+async function fetchWorkspaceTreeLite() {
+  // Lightweight metadata fetch for AI worldbook mount list when Block 3 Writing Room is still sleeping
+  if (STUDIO_BUS.isRoomLoaded("block3") && typeof window.loadWorkspaceTree === "function" && !window.loadWorkspaceTree.__isLazyRoomStub) {
+    return window.loadWorkspaceTree();
+  }
+  try {
+    const r = await fetch("/api/workspace/tree");
+    const d = await r.json();
+    if (d.ok) {
+      STATE.workspaceModules = d.modules || [];
+      if (STUDIO_BUS.isRoomLoaded("block4") && typeof renderB4LoreQuickList === "function" && !renderB4LoreQuickList.__isLazyRoomStub) {
+        renderB4LoreQuickList();
+      }
+    }
+  } catch (_e) {}
+}
+
+// Register transparent lazy-proxy stubs so clicking any UI button or shortcut before its room wakes up
+// automatically loads that room in <10ms and forwards the call cleanly!
+const _LAZY_ROOM_EXPORTS = {
+  "block1": [
+    "checkQQStatus",
+    "restoreActiveSessionIfLoaded",
+    "loadQQGroups",
+    "setB1ChatTypeFilter",
+    "onGroupSearchInput",
+    "formatSyncIntervalShort",
+    "updateAutoSyncButtonBadge",
+    "renderGroupList",
+    "togglePinQQChat",
+    "openAutoSyncModal",
+    "closeAutoSyncModal",
+    "fillAutoSyncPreset",
+    "refreshAutoSyncActiveList",
+    "saveAutoSyncSchedule",
+    "removeAutoSyncSchedule",
+    "renderSelectedChatsCapsuleBar",
+    "removeSelectedChatCapsule",
+    "clearAllSelectedChatCapsules",
+    "toggleSelectGroup",
+    "selectPeriod",
+    "switchB1Tab",
+    "fetchQQLog",
+    "renderNtForwardCard",
+    "_resolveSessionBookmarkInfo",
+    "renderB1BookmarkBanner",
+    "onChatAvatarError",
+    "flushPendingChatBubblesSync",
+    "scrollToBookmarkedMsg",
+    "setChatBookmark",
+    "clearChatBookmark",
+    "applyFetchedSession",
+    "renderB1GalleryGrid",
+    "toggleSelectGalleryImg",
+    "selectAllGalleryImages",
+    "batchGalleryAction",
+    "copyExportedFileToClipboard",
+    "copyLastExportFileToClipboard",
+    "exportBaseLog"
+  ],
+  "block2": [
+    "setB2FilterMode",
+    "loadProfileAndPreview",
+    "renderColorPickers",
+    "onSpeakerColorChange",
+    "getB2RenderOptionsPayload",
+    "saveProfileAndRefresh",
+    "refreshB2Preview",
+    "selectB2ExportFormat",
+    "confirmB2SelectedExport",
+    "exportRenderedLog",
+    "openLastExportedInBrowser",
+    "openLastExportedInB3"
+  ],
+  "block3": [
+    "loadWorkspaceTree",
+    "getEffectiveTargetFolder",
+    "resetB3TargetSubdir",
+    "getCategoryDisplayName",
+    "pruneB3MultiSelection",
+    "getB3MultiTotalCount",
+    "updateB3BatchBarUI",
+    "toggleB3MultiSelectMode",
+    "exitB3MultiSelectMode",
+    "toggleB3SelectAllVisible",
+    "selectAllFilesInB3Folder",
+    "onB3FileRowClick",
+    "onB3FolderCheckClick",
+    "resetB3EditorAfterDelete",
+    "batchMountB3SelectedToAi",
+    "batchDeleteB3Selected",
+    "renderB3Sidebar",
+    "onFolderRowClick",
+    "selectB3Module",
+    "toggleB3Sidebar",
+    "updateB3WordCountBadge",
+    "refreshB3TocOutline",
+    "toggleB3TocOutline",
+    "scrollToTocHeading",
+    "loadDocBacklinks",
+    "stepFateClockAtLine",
+    "getDocScrollMap",
+    "onB3PreviewScroll",
+    "scrollEditorToLine",
+    "getTopVisiblePreviewLine",
+    "openWorkspaceDoc",
+    "setB3ViewMode",
+    "applyB3ViewVisibility",
+    "syncEditorToWysiwyg",
+    "wysiwygDomNodeToMd",
+    "syncWysiwygToEditor",
+    "toggleB3WysiwygMode",
+    "onWysiwygInput",
+    "onEditorInput",
+    "saveCurrentDoc",
+    "openCreateFolderModal",
+    "openCreateDocModal",
+    "openRenameFolderModal",
+    "openEditCategoryModal",
+    "openAddCategoryModal",
+    "deleteCustomCategory",
+    "closeWsCreateModal",
+    "confirmWsCreateModal",
+    "deleteWorkspaceFolder",
+    "deleteCurrentDoc",
+    "insertRawTextIntoB3Editor",
+    "insertMdSyntax",
+    "insertClockTemplate",
+    "openDocHistoryModal",
+    "closeDocHistoryModal",
+    "previewHistorySnapshot",
+    "restoreSelectedHistorySnapshot",
+    "exportCurrentDocPdf",
+    "toggleB3ChronicleView",
+    "openGlobalSearchModal",
+    "closeGlobalSearchModal",
+    "onGlobalSearchInput",
+    "renderGlobalSearchResults",
+    "jumpToSearchHit",
+    "toggleB3RefDrawer",
+    "syncPCStatesFromQQ",
+    "jumpToWikiEntry"
+  ],
+  "block4": [
+    "loadLogMountOptions",
+    "getAllSelectableLogItems",
+    "renderLogMountBar",
+    "onPrimaryLogSelectChange",
+    "toggleMultiLogDrawer",
+    "toggleExtraLogRef",
+    "clearExtraMountedLogs",
+    "getEffectiveSelectedLogRefs",
+    "getLogRefShortLabel",
+    "toggleCtxPill",
+    "renderCtxPills",
+    "updateComposerMountHint",
+    "toggleLibraryDrawer",
+    "loadUploads",
+    "handleUploadFiles",
+    "renderB4LoreQuickList",
+    "toggleB4LoreGroupCollapse",
+    "toggleCollapseAllB4LoreGroups",
+    "toggleWholeLoreFolder",
+    "toggleWorkspaceCtx",
+    "renderUploadedList",
+    "detectSharePlatformPreview",
+    "onCloudShareInputPreview",
+    "openCloudDocModal",
+    "closeCloudDocModal",
+    "submitCloudDocImport",
+    "syncCloudDocToWorldbook",
+    "refreshCloudDocInPlace",
+    "jumpToPdfCitation",
+    "toggleCheckUpload",
+    "deleteUpload",
+    "renderAiPresetCards",
+    "selectAiPresetCard",
+    "sniffLocalAiEnvironments",
+    "loadAgyConfig",
+    "syncApplyKeyLinkUI",
+    "updateAgyBadge",
+    "quickSwitchEngine",
+    "openAgySettingsModal",
+    "closeAgySettingsModal",
+    "onProviderChange",
+    "testAgyConnectionNow",
+    "exportMountedPromptForWebAi",
+    "saveAgySettings",
+    "resetAgyChat",
+    "fillQuickPrompt",
+    "onB4SendOrStopClick",
+    "stopAgyGeneration",
+    "toggleB4EcoMode",
+    "syncB4EcoModeUI",
+    "sendAgyMessage",
+    "unwrapOuterMarkdownFence",
+    "insertReplyAtCursor",
+    "appendReplyToEditor",
+    "saveReplyAsNewDoc",
+    "copyReplyText"
+  ],
+  "about": [
+    "triggerIconUploadForTarget",
+    "onUnifiedIconFileChosen",
+    "startIconFileFlow",
+    "cancelIconCropFlow",
+    "onCropAskChoice",
+    "openInteractiveIconCropper",
+    "clampCropBox",
+    "onCropSizeSliderInput",
+    "renderIconCropperCanvas",
+    "confirmCroppedIconUpload",
+    "uploadAndApplyIconBlob",
+    "openIconLibraryModal",
+    "closeIconLibraryModal",
+    "triggerNewUploadFromLibraryModal",
+    "refreshIconLibraryGrid",
+    "applyIconFromLibrary",
+    "clearCurrentTargetCustomIcon",
+    "setTargetCustomIconFile",
+    "deleteIconFromLibrary",
+    "openLocalIconLibraryFolder",
+    "loadAboutPanel",
+    "switchAboutSubTab",
+    "openCommunityPortalModal",
+    "closeCommunityPortalModal",
+    "_setCommPortalHint",
+    "unlockAndCopyOfficialGroup",
+    "triggerProtectedCommunityOpen",
+    "copySanitizedDiagForFeedback",
+    "saveGithubConfig",
+    "openGithubLink",
+    "checkGithubUpdate",
+    "loadSystemLogs",
+    "openSystemLogsFolder"
+  ]
+};
+(function installAllLazyRoomStubs() {
+  const preDefinedSync = new Set([
+    "getCategoryDisplayName",
+    "getEffectiveTargetFolder",
+    "getB3MultiTotalCount",
+    "formatSyncIntervalShort",
+    "unwrapOuterMarkdownFence",
+    "syncWysiwygToEditor",
+  ]);
+  for (const [roomId, fnList] of Object.entries(_LAZY_ROOM_EXPORTS)) {
+    for (const fnName of fnList) {
+      if (fnName === "loadWorkspaceTree") {
+        // While Block 3 is asleep, loadWorkspaceTree uses lightweight metadata sync without waking 1,650-line editor!
+        const liteStub = async function (...args) {
+          if (STUDIO_BUS.isRoomLoaded("block3") && window.loadWorkspaceTree !== liteStub) {
+            return window.loadWorkspaceTree.apply(this, args);
+          }
+          return fetchWorkspaceTreeLite();
+        };
+        liteStub.__isLazyRoomStub = "block3";
+        window.loadWorkspaceTree = liteStub;
+        continue;
+      }
+      if (preDefinedSync.has(fnName) || typeof window[fnName] === "function") continue;
+      const stub = async function (...args) {
+        await STUDIO_BUS.ensureRoomLoaded(roomId);
+        const realFn = window[fnName];
+        if (typeof realFn === "function" && realFn !== stub) {
+          return realFn.apply(this, args);
+        }
+      };
+      stub.__isLazyRoomStub = roomId;
+      window[fnName] = stub;
+    }
+  }
+})();
+
+// ==================== Navigation & On-Demand Room Activation ====================
+const _BLOCK_TO_ROOM = {
+  block1: "block1",
+  block2: "block2",
+  block3: "block3",
+  blockAbout: "about",
+};
+
+async function switchBlock(blockId, opts) {
   document.querySelectorAll(".rail-btn[data-block]").forEach(b => {
     b.classList.toggle("active", b.dataset.block === blockId);
   });
-  document.querySelectorAll(".block-view").forEach(sec => {
-    sec.classList.toggle("active", sec.id === blockId);
+  document.querySelectorAll("#railExtensionsSlot .rail-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.extBlock === blockId);
   });
-  if (blockId === "block2" && STATE.activeSession) loadProfileAndPreview();
-  if (blockId === "block3") loadWorkspaceTree();
-  if (blockId === "blockAbout") loadAboutPanel();
+  const targetViewId = blockId.startsWith("ext:") ? "blockExtensionView" : blockId;
+  document.querySelectorAll(".block-view").forEach(sec => {
+    sec.classList.toggle("active", sec.id === targetViewId);
+  });
+
+  // Unload backgrounded extension sandbox iframe cleanly when switching away so it cannot poll snapshots or burn RAM in background
+  if (!blockId.startsWith("ext:")) {
+    const extFrame = document.getElementById("extSandboxFrame");
+    if (extFrame && extFrame.getAttribute("src")) {
+      extFrame.src = "about:blank";
+      extFrame.removeAttribute("src");
+    }
+  }
+
+  const targetRoom = _BLOCK_TO_ROOM[blockId];
+  if (targetRoom && !STUDIO_BUS.isRoomLoaded(targetRoom)) {
+    await STUDIO_BUS.ensureRoomLoaded(targetRoom);
+    if (targetRoom === "block3" && typeof applyB3ViewVisibility === "function") {
+      applyB3ViewVisibility();
+    }
+  }
+
+  if (blockId === "block2" && STATE.activeSession) await loadProfileAndPreview();
+  if (blockId === "block3") await loadWorkspaceTree(opts);
+  if (blockId === "blockAbout") await loadAboutPanel();
 }
 
-function toggleRightPane() {
+async function toggleRightPane() {
   const rp = document.getElementById("rightStage");
   const sp = document.getElementById("mainSplitter");
   const hidden = rp.classList.toggle("collapsed");
   sp.style.display = hidden ? "none" : "block";
+  if (!hidden && !STUDIO_BUS.isRoomLoaded("block4")) {
+    await STUDIO_BUS.ensureRoomLoaded("block4");
+    await Promise.all([loadUploads(), loadLogMountOptions(), loadAgyConfig()]);
+    renderB4LoreQuickList();
+    renderCtxPills();
+  }
 }
 
 (function initSplitter() {
@@ -386,2317 +928,6 @@ function toggleRightPane() {
   });
 })();
 
-// ==================== [SECTION 1 · 板块一] NTQQ Group List & Light Chat Stream (对应 backend/block1_qq_routes.py) ====================
-async function checkQQStatus() {
-  const pill = document.getElementById("qqStatusPill");
-  try {
-    const r = await fetch("/api/qq/status");
-    const d = await r.json();
-    STATE.qqStatusInfo = d;
-    if (d.ok || d.uin) {
-      pill.textContent = `● 已连接 ${d.uin || "QQ"}`;
-      pill.style.color = "var(--green)";
-    } else {
-      pill.textContent = "⚙ 点此配路径";
-      pill.style.color = "var(--amber)";
-      if (!localStorage.getItem("trpg_env_doctor_seen_v1")) {
-        localStorage.setItem("trpg_env_doctor_seen_v1", "1");
-        openEnvDoctorModal();
-      }
-    }
-  } catch (_e) {
-    pill.textContent = "离线";
-    pill.style.color = "var(--red)";
-  }
-}
-
-async function restoreActiveSessionIfLoaded() {
-  try {
-    const r = await fetch("/api/qq/active-session");
-    const d = await r.json();
-    if (d.ok && d.loaded) {
-      applyFetchedSession(d, false);
-    }
-  } catch (_e) {}
-}
-
-async function loadQQGroups(queryOverride, forceRefresh) {
-  const box = document.getElementById("qqGroupList");
-  const q = queryOverride !== undefined
-    ? queryOverride
-    : (document.getElementById("groupSearchInput")?.value || "").trim();
-  if (forceRefresh) {
-    if (STATE._failedAvatarIds) STATE._failedAvatarIds.clear();
-  }
-  try {
-    const refParam = forceRefresh ? "&refresh=1" : "";
-    const r = await fetch(`/api/qq/groups?type=${encodeURIComponent(STATE.b1ChatType)}&limit=200&q=${encodeURIComponent(q)}${refParam}`);
-    const d = await r.json();
-    STATE.allGroups = d.sessions || [];
-    STATE.allGroups.forEach(g => {
-      STATE.selectedChatMetaMap.set(String(g.chat_id), {
-        name: g.name || String(g.chat_id),
-        is_group: Boolean(g.is_group),
-        bookmark: g.bookmark || null,
-      });
-    });
-    if (d.last_global_sync_ts) STATE.lastGlobalSyncTs = d.last_global_sync_ts;
-    updateAutoSyncButtonBadge(d.auto_sync_count || 0);
-    if (STATE.selectedChats.size === 0 && STATE.allGroups.length > 0) {
-      const defaultChat = STATE.allGroups.find(g => g.pinned) || STATE.allGroups[0];
-      if (defaultChat) STATE.selectedChats.add(String(defaultChat.chat_id));
-    }
-    renderGroupList();
-    renderSelectedChatsCapsuleBar();
-  } catch (e) {
-    box.innerHTML = `<div style="padding:16px;color:var(--red);">读取会话列表失败</div>`;
-  }
-}
-
-function setB1ChatTypeFilter(t) {
-  STATE.b1ChatType = t;
-  document.querySelectorAll("[data-qtype]").forEach(b => b.classList.toggle("active", b.dataset.qtype === t));
-  loadQQGroups();
-}
-
-function onGroupSearchInput() {
-  renderGroupList();
-  clearTimeout(STATE._searchTimer);
-  const q = (document.getElementById("groupSearchInput").value || "").trim();
-  STATE._searchTimer = setTimeout(() => {
-    loadQQGroups(q);
-  }, 240);
-}
-
-function formatSyncIntervalShort(mins) {
-  const m = Number(mins) || 0;
-  if (m <= 0) return "";
-  if (m % 60 === 0) return `${m / 60}h`;
-  return `${m}m`;
-}
-
-function updateAutoSyncButtonBadge(cnt) {
-  const btn = document.getElementById("b1AutoSyncBtn");
-  if (!btn) return;
-  btn.textContent = cnt > 0 ? `⏱ 定时同步(${cnt})` : "⏱ 定时同步";
-  btn.classList.toggle("accent", cnt > 0);
-}
-
-function renderGroupList() {
-  const q = (document.getElementById("groupSearchInput").value || "").trim().toLowerCase();
-  const box = document.getElementById("qqGroupList");
-  const list = STATE.allGroups.filter(g => {
-    if (STATE.b1ChatType === "group" && !g.is_group) return false;
-    if (STATE.b1ChatType === "private" && g.is_group) return false;
-    return !q || String(g.name || "").toLowerCase().includes(q) || String(g.chat_id || "").includes(q);
-  });
-  if (!list.length) {
-    box.innerHTML = `<div style="padding:20px;color:var(--text-muted);text-align:center;">未找到匹配的群聊或个人会话</div>`;
-    return;
-  }
-  box.innerHTML = list.map(g => {
-    const cid = String(g.chat_id);
-    const sel = STATE.selectedChats.has(cid);
-    const gname = g.name || cid;
-    const isGrp = Boolean(g.is_group);
-    const isPinned = Boolean(g.pinned);
-    const syncMin = g.auto_sync && g.auto_sync.enabled ? Number(g.auto_sync.interval_minutes || 0) : 0;
-    const bg = pickAvatarColor(cid);
-    const ch = pickAvatarChar(gname);
-    const avUrl = g.avatar_url || `/api/qq/avatar?type=${isGrp ? "group" : "private"}&id=${encodeURIComponent(cid)}`;
-
-    return `
-      <div class="qq-group-row ${sel ? "selected" : ""} ${isPinned ? "pinned-row" : ""}"
-        data-ctx-kind="qq-chat-row"
-        data-chat-id="${escHtml(cid)}"
-        data-chat-name="${escHtml(gname)}"
-        data-is-group="${isGrp ? "1" : "0"}"
-        data-pinned="${isPinned ? "1" : "0"}"
-        data-sync-min="${syncMin}"
-        onclick="toggleSelectGroup('${escHtml(cid)}')">
-        <div class="g-avatar-wrap">
-          <img class="g-avatar-img" src="${escHtml(avUrl)}" alt="" loading="lazy"
-            onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
-          <div class="g-avatar" style="background:${bg};display:none;">${escHtml(ch)}</div>
-        </div>
-        <div class="g-info">
-          <div style="display:flex;align-items:center;gap:5px;min-width:0;">
-            ${isPinned ? `<span class="g-pin-badge" title="已置顶">置顶</span>` : ""}
-            ${!isGrp ? `<span class="g-dm-badge">个人</span>` : ""}
-            <div class="g-title">${escHtml(gname)}</div>
-          </div>
-          <div class="g-sub" style="display:flex;align-items:center;gap:6px;">
-            <span>${escHtml(cid)}</span>
-            ${syncMin > 0 ? `<span class="g-sync-badge" title="定时自动同步运行中">⏱ ${formatSyncIntervalShort(syncMin)}</span>` : ""}
-          </div>
-        </div>
-        <div class="g-check">✓</div>
-      </div>
-    `;
-  }).join("");
-}
-
-async function togglePinQQChat(chatId, chatName, isGroup, wantPin) {
-  const r = await fetch("/api/qq/pin", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, chat_name: chatName, is_group: isGroup, pinned: wantPin }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("置顶操作失败：" + d.error);
-    return;
-  }
-  await loadQQGroups();
-  showToast(wantPin ? `已置顶「${chatName}」` : `已取消置顶「${chatName}」`);
-}
-
-// ==================== Scheduled Auto-Sync (Max 48h) ====================
-async function openAutoSyncModal(prefillChatId, prefillChatName, prefillIsGroup, prefillSyncMin) {
-  const sel = document.getElementById("autoSyncTargetSelect");
-  const pool = [...STATE.allGroups];
-  if (prefillChatId && !pool.some(x => String(x.chat_id) === String(prefillChatId))) {
-    pool.unshift({ chat_id: prefillChatId, name: prefillChatName || prefillChatId, is_group: prefillIsGroup !== false });
-  }
-  const chosenId = prefillChatId || (Array.from(STATE.selectedChats)[0]) || (pool[0] ? String(pool[0].chat_id) : "");
-
-  sel.innerHTML = pool.map(g => {
-    const cid = String(g.chat_id);
-    const tag = g.is_group ? "群聊" : "个人";
-    return `<option value="${escHtml(cid)}" data-cname="${escHtml(g.name || cid)}" data-isgrp="${g.is_group ? "1" : "0"}" ${cid === String(chosenId) ? "selected" : ""}>[${tag}] ${escHtml(g.name || cid)} (${escHtml(cid)})</option>`;
-  }).join("");
-
-  if (prefillSyncMin && prefillSyncMin > 0) {
-    if (prefillSyncMin % 60 === 0) {
-      document.getElementById("autoSyncValInput").value = String(prefillSyncMin / 60);
-      document.getElementById("autoSyncUnitSelect").value = "hours";
-    } else {
-      document.getElementById("autoSyncValInput").value = String(prefillSyncMin);
-      document.getElementById("autoSyncUnitSelect").value = "minutes";
-    }
-  }
-
-  document.getElementById("autoSyncModal").classList.add("open");
-  await refreshAutoSyncActiveList();
-}
-
-function closeAutoSyncModal() {
-  document.getElementById("autoSyncModal")?.classList.remove("open");
-}
-
-function fillAutoSyncPreset(val, unit) {
-  document.getElementById("autoSyncValInput").value = String(val);
-  document.getElementById("autoSyncUnitSelect").value = unit;
-}
-
-async function refreshAutoSyncActiveList() {
-  const box = document.getElementById("autoSyncActiveList");
-  if (!box) return;
-  try {
-    const r = await fetch("/api/qq/auto-sync");
-    const d = await r.json();
-    if (!d.ok) return;
-    const list = (d.schedules || []).filter(s => s && s.enabled);
-    updateAutoSyncButtonBadge(list.length);
-    if (!list.length) {
-      box.innerHTML = `<div style="padding:12px;text-align:center;color:var(--text-muted);font-size:12.5px;background:var(--bg-sidebar);border-radius:8px;">暂无定时同步任务（可在上方选择会话或右键左侧任意群聊/个人会话开启）</div>`;
-      return;
-    }
-    box.innerHTML = list.map(s => {
-      const ivTxt = s.interval_minutes % 60 === 0 ? `每 ${s.interval_minutes / 60} 小时` : `每 ${s.interval_minutes} 分钟`;
-      const escId = String(s.chat_id).replace(/'/g, "\\'");
-      return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border:1px solid var(--border);border-radius:9px;background:var(--bg-sidebar);font-size:12.5px;">
-          <div style="min-width:0;flex:1;">
-            <div style="font-weight:700;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-              [${s.is_group ? "群" : "私"}] ${escHtml(s.chat_name)} <span style="color:var(--green);font-weight:600;">· ${ivTxt}</span>
-            </div>
-            <div style="font-size:11.5px;color:var(--text-muted);">
-              最近同步：${escHtml(s.last_sync_str || "待同步")}（${s.last_msg_count || 0} 条）
-            </div>
-          </div>
-          <div style="display:flex;gap:4px;flex-shrink:0;">
-            <button type="button" class="btn-ghost" style="height:24px;padding:0 7px;font-size:11.5px;color:var(--red);" onclick="removeAutoSyncSchedule('${escId}')">关闭</button>
-          </div>
-        </div>
-      `;
-    }).join("");
-  } catch (_e) {}
-}
-
-async function saveAutoSyncSchedule() {
-  const sel = document.getElementById("autoSyncTargetSelect");
-  const opt = sel.options[sel.selectedIndex];
-  if (!opt) {
-    showToast("请先选择一个群聊或个人会话");
-    return;
-  }
-  const rawVal = parseFloat(document.getElementById("autoSyncValInput").value || "0");
-  const unit = document.getElementById("autoSyncUnitSelect").value;
-  if (!rawVal || rawVal <= 0) {
-    showToast("请输入大于 0 的时间间隔");
-    return;
-  }
-  const totalMinutes = Math.round(unit === "hours" ? rawVal * 60 : rawVal);
-  if (totalMinutes < 1) {
-    showToast("同步间隔不能少于 1 分钟");
-    return;
-  }
-  if (totalMinutes > 48 * 60) {
-    showToast("定时同步间隔上限为 48 小时（2880 分钟）！");
-    return;
-  }
-
-  const btn = document.getElementById("autoSyncSaveBtn");
-  btn.disabled = true;
-  btn.textContent = "正在同步并开启...";
-  try {
-    const r = await fetch("/api/qq/auto-sync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chat_id: opt.value,
-        chat_name: opt.dataset.cname || opt.value,
-        is_group: opt.dataset.isgrp !== "0",
-        interval_minutes: totalMinutes,
-        enabled: true,
-        run_now: true,
-      }),
-    });
-    const d = await r.json();
-    if (!d.ok) {
-      showToast("设置失败：" + d.error);
-      return;
-    }
-    await Promise.all([refreshAutoSyncActiveList(), loadQQGroups(), loadWorkspaceTree(), loadLogMountOptions()]);
-    showToast(`已开启「${d.schedule.chat_name}」定时自动同步！`);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "开启 / 更新定时同步";
-  }
-}
-
-async function removeAutoSyncSchedule(chatId) {
-  const r = await fetch(`/api/qq/auto-sync?chat_id=${encodeURIComponent(chatId)}`, { method: "DELETE" });
-  const d = await r.json();
-  if (d.ok) {
-    await Promise.all([refreshAutoSyncActiveList(), loadQQGroups()]);
-    showToast("已关闭该会话的定时自动同步");
-  }
-}
-
-function renderSelectedChatsCapsuleBar() {
-  const bar = document.getElementById("b1SelectedCapsulesBar");
-  const fetchBtn = document.getElementById("b1FetchBtn");
-  const ids = Array.from(STATE.selectedChats);
-  if (fetchBtn && !fetchBtn.disabled) {
-    fetchBtn.textContent = ids.length > 0 ? `提取选中会话记录 (${ids.length})` : "提取选中会话记录";
-  }
-  if (!bar) return;
-  if (!ids.length) {
-    bar.style.display = "none";
-    bar.innerHTML = "";
-    return;
-  }
-  bar.style.display = "flex";
-  const chipsHtml = ids.map(cid => {
-    const meta = STATE.selectedChatMetaMap.get(cid) || { name: cid, is_group: true };
-    const escId = cid.replace(/'/g, "\\'");
-    const prefix = meta.is_group ? "" : "私:";
-    return `
-      <span class="sel-chat-chip" title="${escHtml(meta.name)} (${escHtml(cid)})">
-        <span>${prefix}${escHtml(meta.name)}</span>
-        <button type="button" onclick="removeSelectedChatCapsule('${escId}')" title="取消勾选">×</button>
-      </span>`;
-  }).join("");
-  const clearHtml = ids.length > 1
-    ? `<button type="button" class="f-mini-btn" style="font-size:11px;" onclick="clearAllSelectedChatCapsules()">清空</button>`
-    : "";
-  bar.innerHTML = chipsHtml + clearHtml;
-}
-
-function removeSelectedChatCapsule(cid) {
-  STATE.selectedChats.delete(String(cid));
-  renderGroupList();
-  renderSelectedChatsCapsuleBar();
-}
-
-function clearAllSelectedChatCapsules() {
-  STATE.selectedChats.clear();
-  renderGroupList();
-  renderSelectedChatsCapsuleBar();
-}
-
-function toggleSelectGroup(cid) {
-  const key = String(cid);
-  if (STATE.selectedChats.has(key)) STATE.selectedChats.delete(key);
-  else STATE.selectedChats.add(key);
-  renderGroupList();
-  renderSelectedChatsCapsuleBar();
-}
-
-function selectPeriod(el, period) {
-  STATE.selectedPeriod = period;
-  document.querySelectorAll("#periodChips .t-pill").forEach(c => c.classList.remove("active"));
-  el.classList.add("active");
-}
-
-function switchB1Tab(tab) {
-  document.getElementById("b1PaneChat").style.display = tab === "chat" ? "block" : "none";
-  document.getElementById("b1PaneStates").style.display = tab === "states" ? "block" : "none";
-  document.getElementById("b1PaneImages").style.display = tab === "images" ? "block" : "none";
-  document.getElementById("b1PaneRaw").style.display = tab === "raw" ? "block" : "none";
-  document.getElementById("b1SegChat").classList.toggle("active", tab === "chat");
-  document.getElementById("b1SegStates").classList.toggle("active", tab === "states");
-  document.getElementById("b1SegImages").classList.toggle("active", tab === "images");
-  document.getElementById("b1SegRaw").classList.toggle("active", tab === "raw");
-}
-
-async function fetchQQLog() {
-  if (STATE.selectedChats.size === 0) {
-    showToast("请先在左侧点击选择至少一个群聊");
-    return;
-  }
-  const btn = document.getElementById("b1FetchBtn");
-  btn.disabled = true;
-  btn.textContent = "提取中...";
-
-  try {
-    const r = await fetch("/api/qq/fetch-log", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chats: Array.from(STATE.selectedChats),
-        period: STATE.selectedPeriod,
-        start_time: document.getElementById("b1StartTime").value.trim(),
-        end_time: document.getElementById("b1EndTime").value.trim(),
-        limit: parseInt(document.getElementById("b1Limit").value || "800", 10),
-        auto_slice_log: document.getElementById("b1AutoSlice").checked,
-      }),
-    });
-    const d = await r.json();
-    if (!d.ok) {
-      showToast("提取失败：" + d.error);
-      return;
-    }
-    applyFetchedSession(d, true);
-  } catch (e) {
-    showToast("请求失败：" + e.message);
-  } finally {
-    btn.disabled = false;
-    renderSelectedChatsCapsuleBar();
-  }
-}
-
-function renderNtForwardCard(fwd) {
-  if (!fwd || typeof fwd !== "object") return "";
-  const title = fwd.title || "合并转发的聊天记录";
-  const subMsgs = fwd.messages || [];
-  const prevLines = (fwd.preview_lines && fwd.preview_lines.length)
-    ? fwd.preview_lines.slice(0, 4)
-    : subMsgs.slice(0, 4).map(sm => `${sm.sender_name || "群成员"}: ${String(sm.text || "").slice(0, 55)}`);
-  const count = fwd.count || subMsgs.length || prevLines.length;
-
-  const prevHtml = prevLines.map(l => `<div>${escHtml(l)}</div>`).join("");
-  const listHtml = subMsgs.length
-    ? subMsgs.map(sm => {
-        const sp = splitCardNameAndStats(sm.sender_name || sm.sender_uin || "群成员");
-        const stxt = String(sm.text || "").replace(/\[(?:图片|表情图)#\d+[^\]]*\]/g, "").replace(/\[合并转发[^\]]*\]/g, "").trim();
-        const simgs = (sm.images || []).map(im => {
-          if (!im.local_path) return `<div style="font-size:11.5px;color:var(--text-muted);">[未缓存原图]</div>`;
-          const ssrc = `/api/local-image?path=${encodeURIComponent(im.local_path)}`;
-          return `<img src="${escHtml(ssrc)}" data-lb-src="${escHtml(ssrc)}" loading="lazy" onclick="openLightbox(this.dataset.lbSrc)" style="max-width:260px;margin-top:5px;border-radius:8px;cursor:zoom-in;" />`;
-        }).join("");
-        const nested = sm.forward ? renderNtForwardCard(sm.forward) : "";
-        return `
-          <div class="nt-fwd-row">
-            <div class="nt-fwd-row-head">
-              <span>${escHtml(sp.name)}</span>
-              <span style="font-weight:400;color:var(--text-muted);">${escHtml((sm.time || "").split(" ")[1] || sm.time || "")}</span>
-            </div>
-            ${stxt ? `<div style="color:var(--text-primary);line-height:1.6;">${escHtml(stxt).replace(/\n/g, "<br>")}</div>` : ""}
-            ${simgs}${nested}
-          </div>`;
-      }).join("")
-    : prevLines.map(l => `<div class="nt-fwd-row">${escHtml(l)}</div>`).join("");
-
-  return `
-    <details class="nt-fwd-card">
-      <summary>
-        <div class="nt-fwd-title">💬 ${escHtml(title)}</div>
-        <div class="nt-fwd-prev">${prevHtml}</div>
-        <div class="nt-fwd-foot">
-          <span>共 ${count} 条内置对话</span>
-          <span class="nt-fwd-hint"></span>
-        </div>
-      </summary>
-      <div class="nt-fwd-list">${listHtml}</div>
-    </details>`;
-}
-function renderB1BookmarkBanner() {
-  const bar = document.getElementById("b1BookmarkBanner");
-  if (!bar) return;
-  const sess = STATE.activeSession;
-  if (!sess) {
-    bar.style.display = "none";
-    return;
-  }
-  const cid = String(sess.chat_id || "");
-  const meta = STATE.selectedChatMetaMap.get(cid);
-  const bm = meta && meta.bookmark;
-  if (!bm || !bm.msg_id) {
-    bar.style.display = "none";
-    return;
-  }
-  const escMid = String(bm.msg_id).replace(/'/g, "\\'");
-  bar.style.display = "flex";
-  bar.innerHTML = `
-    <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-      <b>📍 带团进度书签：</b>
-      <span style="color:var(--text-secondary);">[${escHtml(bm.msg_time || "")}] ${escHtml(bm.sender_name || "")}：${escHtml(bm.preview || "")}</span>
-    </div>
-    <div style="display:flex;gap:6px;flex-shrink:0;">
-      <button type="button" class="btn-action" style="height:24px;padding:0 9px;font-size:11.5px;" onclick="scrollToBookmarkedMsg('${escMid}')">定位到书签</button>
-      <button type="button" class="btn-ghost" style="height:24px;padding:0 6px;font-size:11.5px;" onclick="clearChatBookmark('${cid.replace(/'/g, "\\'")}')">清除</button>
-    </div>`;
-}
-
-function onChatAvatarError(imgEl, avKey) {
-  if (!STATE._failedAvatarIds) STATE._failedAvatarIds = new Set();
-  if (avKey) STATE._failedAvatarIds.add(avKey);
-  imgEl.style.display = "none";
-  if (imgEl.nextElementSibling) imgEl.nextElementSibling.style.display = "flex";
-}
-
-function flushPendingChatBubblesSync() {
-  if (STATE._chatProgressiveRaf) {
-    cancelAnimationFrame(STATE._chatProgressiveRaf);
-    STATE._chatProgressiveRaf = null;
-  }
-  if (typeof STATE._flushOlderBubblesFn === "function") {
-    const fn = STATE._flushOlderBubblesFn;
-    STATE._flushOlderBubblesFn = null;
-    fn();
-  }
-}
-
-function scrollToBookmarkedMsg(msgId) {
-  switchB1Tab("chat");
-  // Safeguard: synchronously flush any deferred older message batches before looking up `#b1Msg_<id>`!
-  flushPendingChatBubblesSync();
-  const el = document.getElementById(`b1Msg_${msgId}`);
-  if (el) {
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.add("bookmarked-msg");
-  } else {
-    showToast("书签消息不在当前预览区间内（可调大提取条数或时间范围）");
-  }
-}
-
-async function setChatBookmark(chatId, msgId, msgTime, senderName, previewTxt) {
-  const cid = String(chatId || (STATE.activeSession && STATE.activeSession.chat_id) || "").split(",")[0];
-  if (!cid) return;
-  const r = await fetch("/api/qq/bookmark", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: cid,
-      msg_id: String(msgId),
-      msg_time: msgTime,
-      sender_name: senderName,
-      preview: String(previewTxt || "").slice(0, 80),
-    }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    const cur = STATE.selectedChatMetaMap.get(cid) || { name: cid, is_group: true };
-    cur.bookmark = d.bookmark;
-    STATE.selectedChatMetaMap.set(cid, cur);
-    document.querySelectorAll(".nt-msg-item.bookmarked-msg").forEach(x => x.classList.remove("bookmarked-msg"));
-    const el = document.getElementById(`b1Msg_${msgId}`);
-    if (el) el.classList.add("bookmarked-msg");
-    renderB1BookmarkBanner();
-    showToast("📍 已在此处设下带团进度书签！");
-  }
-}
-
-async function clearChatBookmark(chatId) {
-  const r = await fetch("/api/qq/bookmark", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, clear: true }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    const cur = STATE.selectedChatMetaMap.get(String(chatId));
-    if (cur) cur.bookmark = null;
-    document.querySelectorAll(".nt-msg-item.bookmarked-msg").forEach(x => x.classList.remove("bookmarked-msg"));
-    renderB1BookmarkBanner();
-    showToast("已清除进度书签");
-  }
-}
-
-function applyFetchedSession(d, toastIt) {
-  flushPendingChatBubblesSync();
-  if (!STATE._failedAvatarIds) STATE._failedAvatarIds = new Set();
-  STATE.activeSession = d;
-  STATE.selectedGalleryPaths.clear();
-  document.getElementById("b1HeaderTitle").textContent = d.chat_name;
-  document.getElementById("b1HeaderSub").textContent =
-    `${d.period_label} · 共 ${d.total_messages} 条消息 · ${(d.character_states || []).length} 名角色血条 · ${(d.status_changes || []).length} 次状态变更`;
-  document.getElementById("b1ImgCount").textContent = (d.unique_images || []).length;
-
-  const curCid = String(d.chat_id || "");
-  const curBmId = (STATE.selectedChatMetaMap.get(curCid)?.bookmark?.msg_id) || "";
-
-  // Render NTQQ White Chat Stream progressively: latest 55 bubbles in Frame 1, older bubbles via rAF
-  const chatPane = document.getElementById("b1PaneChat");
-  const msgs = d.preview_messages || [];
-  const evById = {};
-  (d.status_changes || []).forEach(ev => { evById[String(ev.msg_id)] = ev; });
-
-  function buildMsgHtml(m) {
-    const midStr = String(m.msg_id || "");
-    const ev = evById[midStr];
-    const srcTag = ev && ev.source === "inline_st" ? " [正文.st]" : "";
-    const sysHtml = ev
-      ? `<div class="nt-sys-event"><span>状态变更${srcTag} · ${escHtml(ev.character)}：${escHtml((ev.deltas || []).join("，") || ev.new_card)}</span></div>`
-      : "";
-    const parsed = splitCardNameAndStats(m.sender_name || m.sender_uin);
-    const hasFwd = Boolean(m.forward);
-    let cleanTxt = String(m.text || "").replace(/\[(?:图片|表情图)#\d+[^\]]*\]/g, "");
-    if (hasFwd) cleanTxt = cleanTxt.replace(/\[合并转发[^\]]*\]/g, "");
-    cleanTxt = cleanTxt.trim();
-    const isOoc = !hasFwd && /^[（(][^）)]*[）)]$/.test(cleanTxt);
-    const isWhisper = Boolean(m.is_private_chat);
-    const isBookmarked = curBmId && curBmId === midStr;
-    const avBg = pickAvatarColor(parsed.name);
-    const avCh = pickAvatarChar(parsed.name);
-    const uinDigits = String(m.sender_uin || "").replace(/[^0-9]/g, "");
-    const avKey = `u_${uinDigits}`;
-    const senderAvHtml = (uinDigits.length >= 5 && !STATE._failedAvatarIds.has(avKey))
-      ? `<img class="nt-avatar-img" src="/api/qq/avatar?type=private&id=${uinDigits}" alt="" loading="lazy" decoding="async" onerror="onChatAvatarError(this, '${avKey}')" /><div class="nt-avatar" style="background:${avBg};display:none;">${escHtml(avCh)}</div>`
-      : `<div class="nt-avatar" style="background:${avBg};">${escHtml(avCh)}</div>`;
-    const imgsHtml = (m.images || []).map(im => {
-      if (!im.local_path) return `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">[本地未缓存原图]</div>`;
-      const src = `/api/local-image?path=${encodeURIComponent(im.local_path)}`;
-      return `<img src="${escHtml(src)}" data-lb-src="${escHtml(src)}" loading="lazy" decoding="async" onclick="openLightbox(this.dataset.lbSrc)" />`;
-    }).join("");
-    const fwdHtml = hasFwd ? renderNtForwardCard(m.forward) : "";
-    const whisperTag = isWhisper
-      ? `<span class="whisper-pill">✉️ 私聊暗线${m.source_chat_name ? " · " + escHtml(m.source_chat_name) : ""}</span>`
-      : "";
-
-    return `
-      ${sysHtml}
-      <div class="nt-msg-item ${isWhisper ? "whisper-msg" : ""} ${isBookmarked ? "bookmarked-msg" : ""}"
-        id="b1Msg_${escHtml(midStr)}"
-        data-ctx-kind="b1-chat-msg"
-        data-msg-id="${escHtml(midStr)}"
-        data-msg-time="${escHtml(m.time || "")}"
-        data-msg-sender="${escHtml(parsed.name)}"
-        data-msg-preview="${escHtml(cleanTxt.slice(0, 70))}">
-        ${senderAvHtml}
-        <div class="nt-msg-col">
-          <div class="nt-sender-line">
-            ${whisperTag}
-            <span class="nt-sender-name">${escHtml(parsed.name)}</span>
-            ${parsed.stats ? `<span class="nt-stat-tag">${escHtml(parsed.stats)}</span>` : ""}
-            <span class="nt-time">${escHtml((m.time || "").split(" ")[1] || m.time)}</span>
-          </div>
-          <div class="nt-bubble ${isOoc ? "ooc" : ""}">${cleanTxt ? escHtml(cleanTxt).replace(/\n/g, "<br>") : ""}${imgsHtml}${fwdHtml}</div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (!msgs.length) {
-    chatPane.innerHTML = `<div class="empty-placeholder"><h3>该时间段内暂无消息</h3><p>可切换为「最近消息」或扩大时间范围重试。</p></div>`;
-  } else {
-    const headNote = d.total_messages > msgs.length
-      ? `<div class="nt-sys-event"><span>为保证界面流畅，对话流展示最近 ${msgs.length} 条（全部 ${d.total_messages} 条已完整载入内存供染色导出与 AI 分析 · 右键任意气泡可设带团书签）</span></div>`
-      : "";
-    const FIRST_PAINT_COUNT = 55;
-    if (msgs.length <= FIRST_PAINT_COUNT) {
-      chatPane.innerHTML = headNote + msgs.map(buildMsgHtml).join("");
-      chatPane.scrollTop = chatPane.scrollHeight;
-    } else {
-      const olderMsgs = msgs.slice(0, msgs.length - FIRST_PAINT_COUNT);
-      const tailMsgs = msgs.slice(msgs.length - FIRST_PAINT_COUNT);
-      chatPane.innerHTML = `${headNote}<div id="b1OlderMountSlot"></div>${tailMsgs.map(buildMsgHtml).join("")}`;
-      chatPane.scrollTop = chatPane.scrollHeight;
-
-      let cursor = olderMsgs.length;
-      const BATCH_SZ = 65;
-
-      STATE._flushOlderBubblesFn = () => {
-        const slot = document.getElementById("b1OlderMountSlot");
-        if (!slot) return;
-        if (cursor > 0) {
-          const prevHeight = chatPane.scrollHeight;
-          const prevTop = chatPane.scrollTop;
-          slot.insertAdjacentHTML("afterend", olderMsgs.slice(0, cursor).map(buildMsgHtml).join(""));
-          cursor = 0;
-          chatPane.scrollTop = prevTop + (chatPane.scrollHeight - prevHeight);
-        }
-        slot.remove();
-      };
-
-      const pumpBatch = () => {
-        const slot = document.getElementById("b1OlderMountSlot");
-        if (!slot || cursor <= 0) {
-          if (slot) slot.remove();
-          STATE._flushOlderBubblesFn = null;
-          STATE._chatProgressiveRaf = null;
-          return;
-        }
-        const start = Math.max(0, cursor - BATCH_SZ);
-        const chunkHtml = olderMsgs.slice(start, cursor).map(buildMsgHtml).join("");
-        cursor = start;
-        const prevHeight = chatPane.scrollHeight;
-        const prevTop = chatPane.scrollTop;
-        slot.insertAdjacentHTML("afterend", chunkHtml);
-        chatPane.scrollTop = prevTop + (chatPane.scrollHeight - prevHeight);
-        if (cursor > 0) {
-          STATE._chatProgressiveRaf = requestAnimationFrame(pumpBatch);
-        } else {
-          slot.remove();
-          STATE._flushOlderBubblesFn = null;
-          STATE._chatProgressiveRaf = null;
-        }
-      };
-      STATE._chatProgressiveRaf = requestAnimationFrame(pumpBatch);
-    }
-  }
-  renderB1BookmarkBanner();
-
-  // Defer secondary hidden tabs slightly so first-paint chat bubbles render with 0ms frame block
-  const renderSecondaryTabs = () => {
-    const statesBox = document.getElementById("b1StatesContent");
-    const states = d.character_states || [];
-    const changes = d.status_changes || [];
-    let stHtml = "";
-    if (!states.length) {
-      stHtml = `<div class="empty-placeholder"><h3>暂未检测到带数值的角色名片或 .st 变动</h3><p>当群名片或聊天消息包含 HP / MP / SAN / PD / MD（或自定义属性词）时将自动汇总状态卡片。</p></div>`;
-    } else {
-      stHtml += `<h3 style="font-size:15px;margin-bottom:12px;">角色实时群名片与 .st 状态汇总 (${states.length} 人)</h3>`;
-      stHtml += `<div class="pc-grid">` + states.map(cs => `
-        <div class="pc-card">
-          <div class="pc-card-head">
-            <span class="pc-card-name">${escHtml(cs.character)}</span>
-            <span style="font-size:12px;color:var(--text-muted);">${escHtml(cs.sender_uin)}</span>
-          </div>
-          <div class="pc-card-bar">${escHtml(cs.final_card)}</div>
-          <div class="pc-card-delta">${cs.net_deltas && cs.net_deltas.length ? "本场净变化：" + escHtml(cs.net_deltas.join(" · ")) : "本场数值无增减"}</div>
-        </div>
-      `).join("") + `</div>`;
-    }
-    if (changes.length) {
-      stHtml += `<h3 style="font-size:15px;margin-bottom:10px;">血条与资源变动时间轴 (${changes.length} 次)</h3>`;
-      stHtml += `<div style="border:1px solid var(--border);border-radius:12px;padding:10px 16px;background:var(--bg-sidebar);">` +
-        changes.map(ev => `
-          <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-            <span style="color:var(--text-muted);font-family:Consolas,monospace;">${escHtml(ev.time)}</span>
-            ${ev.source === "inline_st" ? `<span style="font-size:10.5px;padding:1px 6px;border-radius:5px;background:var(--amber-soft);color:var(--amber);font-weight:700;">.st回执</span>` : ""}
-            <b style="color:var(--text-primary);">${escHtml(ev.character)}</b>
-            <span style="color:var(--qq-blue);font-weight:600;">${escHtml((ev.deltas || []).join("，") || ev.new_card)}</span>
-            <span style="color:var(--text-muted);">${escHtml(ev.message_preview || "")}</span>
-          </div>
-        `).join("") + `</div>`;
-    }
-    statesBox.innerHTML = stHtml;
-    renderB1GalleryGrid();
-    document.getElementById("b1RawTranscriptBox").textContent = d.raw_transcript_preview || "（无文本记录）";
-  };
-
-  if (document.getElementById("b1PaneChat").style.display !== "none") {
-    requestAnimationFrame(() => setTimeout(renderSecondaryTabs, 0));
-  } else {
-    renderSecondaryTabs();
-  }
-
-  loadLogMountOptions();
-  updateComposerMountHint();
-  if (toastIt) showToast(`已提取 ${d.total_messages} 条消息与 ${(d.unique_images || []).length} 张图片`);
-}
-
-function renderB1GalleryGrid() {
-  const gal = document.getElementById("b1ImageGallery");
-  const batchBar = document.getElementById("b1GalleryBatchBar");
-  const imgs = (STATE.activeSession && STATE.activeSession.unique_images) || [];
-  const localImgs = imgs.filter(im => Boolean(im.local_path));
-  if (batchBar) {
-    batchBar.style.display = localImgs.length ? "flex" : "none";
-    const cntEl = document.getElementById("b1GalSelCount");
-    if (cntEl) cntEl.textContent = String(STATE.selectedGalleryPaths.size);
-  }
-  gal.innerHTML = imgs.length ? imgs.map(im => {
-    const hasLocal = Boolean(im.local_path);
-    const lp = im.local_path || "";
-    const escLp = lp.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    const isSel = hasLocal && STATE.selectedGalleryPaths.has(lp);
-    const src = hasLocal ? `/api/local-image?path=${encodeURIComponent(lp)}` : "";
-    return `
-      <div class="gal-card ${isSel ? "selected" : ""}"
-        ${hasLocal ? `data-ctx-kind="b1-gallery-img" data-local-path="${escHtml(lp)}" data-sender="${escHtml(im.first_sender || "群图")}"` : ""}>
-        ${hasLocal ? `
-          <label class="gal-select-box" onclick="event.stopPropagation()">
-            <input type="checkbox" ${isSel ? "checked" : ""} data-local-path="${escHtml(lp)}" onchange="toggleSelectGalleryImg(this.dataset.localPath, this.checked)" />
-          </label>
-          <img src="${escHtml(src)}" data-lb-src="${escHtml(src)}" loading="lazy" onclick="openLightbox(this.dataset.lbSrc)" />`
-          : `<div style="height:140px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12px;background:var(--bg-subtle);">未缓存原图</div>`}
-        <div class="gal-meta">
-          <div style="font-weight:600;color:var(--text-primary);">${escHtml(im.first_sender)}${im.is_gif ? '<span class="gif-tag">GIF动图</span>' : ""}</div>
-          <div>${im.width}×${im.height} · ${(im.first_time || "").split(" ")[1] || ""}</div>
-        </div>
-      </div>`;
-  }).join("") : `<div class="empty-placeholder"><h3>当前记录中暂无图片</h3></div>`;
-}
-
-function toggleSelectGalleryImg(localPath, checked) {
-  if (checked) STATE.selectedGalleryPaths.add(localPath);
-  else STATE.selectedGalleryPaths.delete(localPath);
-  renderB1GalleryGrid();
-}
-
-function selectAllGalleryImages(selectAll) {
-  STATE.selectedGalleryPaths.clear();
-  if (selectAll && STATE.activeSession) {
-    (STATE.activeSession.unique_images || []).forEach(im => {
-      if (im.local_path) STATE.selectedGalleryPaths.add(im.local_path);
-    });
-  }
-  renderB1GalleryGrid();
-}
-
-async function batchGalleryAction(actionKind, singlePathOverride, insertIntoEditor) {
-  const paths = singlePathOverride ? [singlePathOverride] : Array.from(STATE.selectedGalleryPaths);
-  if (!paths.length) {
-    showToast("请先勾选至少一张群聊图片");
-    return;
-  }
-  const r = await fetch("/api/qq/gallery-action", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      action: actionKind,
-      image_paths: paths,
-      doc_rel_path: STATE.currentDocPath || "",
-    }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("图片操作失败：" + d.error);
-    return;
-  }
-  if (actionKind === "copy_clipboard") {
-    showToast("📋 已将图片文件复制到系统剪贴板，切到 QQ 可直接 Ctrl+V 发送！");
-    return;
-  }
-  if (actionKind === "batch_export") {
-    showToast(`📦 已批量导出 ${d.count} 张图片至 ${d.folder_rel}`);
-    openExternalPath(d.folder_rel);
-    return;
-  }
-  if (actionKind === "to_assets") {
-    const saved = d.saved || [];
-    if (insertIntoEditor && saved.length) {
-      switchBlock("block3");
-      if (STATE.currentDocIsRichHtml) {
-        showToast(`已存入素材库：${saved[0].asset_rel}（请先打开一篇 Markdown 文档再插入）`);
-        return;
-      }
-      const mdLines = saved.map(s => `![跑团群图](${s.md_href || s.asset_rel})`).join("\n");
-      insertRawTextIntoB3Editor("\n" + mdLines + "\n");
-      showToast(`📝 已存入世界书素材库并插入当前写作文档！`);
-    } else {
-      showToast(`📁 已将 ${saved.length} 张群图永久存入 workspace/assets/group_gallery/ 素材库！`);
-    }
-  }
-}
-
-async function copyExportedFileToClipboard(relPath) {
-  const targetRel = relPath || STATE.lastExportedRelPath;
-  if (!targetRel) {
-    showToast("暂无刚导出的文件可复制");
-    return;
-  }
-  const r = await fetch("/api/app/copy-file-clipboard", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ rel_path: targetRel }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    showToast(`📋 已复制文件《${d.file_name}》！切到 QQ 群聊天框直接按 Ctrl + V 即可发出`, 4200);
-  } else {
-    showToast("复制文件失败：" + (d.error || "未知原因"));
-  }
-}
-
-function copyLastExportFileToClipboard() {
-  copyExportedFileToClipboard(STATE.lastExportedRelPath);
-}
-
-async function exportBaseLog(fmt) {
-  if (!STATE.activeSession) { showToast("请先提取群聊记录"); return; }
-  const r = await fetch("/api/qq/export-base", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ format: fmt }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.lastExportedRelPath = d.rel_path;
-    const copyBtn = document.getElementById("b1CopyExportBtn");
-    if (copyBtn) copyBtn.style.display = "inline-flex";
-    showToast(`已导出至 ${d.rel_path}（可点右上角「📋 复制发群」直发 QQ）`);
-    await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
-  }
-}
-
-// ==================== [SECTION 2 · 板块二] Coloring Preview & Multi-Format Export (对应 backend/block2_render_routes.py) ====================
-function setB2FilterMode(mode) {
-  STATE.b2FilterMode = mode;
-  document.querySelectorAll("[data-fmode]").forEach(b => b.classList.toggle("active", b.dataset.fmode === mode));
-  refreshB2Preview();
-}
-
-async function loadProfileAndPreview() {
-  if (!STATE.activeSession) return;
-  const cid = STATE.activeSession.chat_id || "default";
-  try {
-    const r = await fetch(`/api/profiles/${encodeURIComponent(cid)}`);
-    const d = await r.json();
-    if (d.ok && d.profile) {
-      const p = d.profile;
-      STATE.speakerColors = p.speaker_colors || {};
-      if (p.unfiltered_senders) {
-        document.getElementById("b2ExemptInput").value = Array.isArray(p.unfiltered_senders)
-          ? p.unfiltered_senders.join(", ")
-          : p.unfiltered_senders;
-      }
-      if (p.speaker_style) document.getElementById("b2SpeakerStyle").value = p.speaker_style;
-      document.getElementById("b2InjectStatus").checked = p.inject_status_events !== false;
-      document.getElementById("b2DarkTheme").checked = Boolean(p.dark_theme);
-      if (document.getElementById("b2HideRawCmds")) document.getElementById("b2HideRawCmds").checked = Boolean(p.hide_raw_commands);
-      if (document.getElementById("b2HideTimestamps")) document.getElementById("b2HideTimestamps").checked = Boolean(p.hide_timestamps);
-      if (document.getElementById("b2DiceBadges")) document.getElementById("b2DiceBadges").checked = p.highlight_dice_badges !== false;
-      if (document.getElementById("b2NormPunct")) document.getElementById("b2NormPunct").checked = Boolean(p.normalize_cn_punct);
-      if (document.getElementById("b2IncludeWhispers")) document.getElementById("b2IncludeWhispers").checked = p.include_private_whispers !== false;
-    }
-  } catch (_e) {}
-  await refreshB2Preview();
-}
-
-function renderColorPickers() {
-  const box = document.getElementById("b2ColorPickers");
-  const entries = Object.entries(STATE.speakerColors);
-  if (!entries.length) return;
-  box.innerHTML = entries.map(([spk, hex]) => `
-    <div class="color-item">
-      <span style="color:${escHtml(hex)};">${escHtml(spk)}</span>
-      <input type="color" value="${escHtml(hex)}" onchange="onSpeakerColorChange('${spk.replace(/'/g, "\\'")}', this.value)" />
-    </div>
-  `).join("");
-}
-
-function onSpeakerColorChange(spk, hex) {
-  STATE.speakerColors[spk] = hex;
-  saveProfileAndRefresh();
-}
-
-function getB2RenderOptionsPayload() {
-  const darkCk = document.getElementById("b2DarkTheme").checked || STATE.studioSettings.theme_mode === "dark";
-  const warmCk = !darkCk && STATE.studioSettings.theme_mode === "warm";
-  return {
-    filter_mode: STATE.b2FilterMode,
-    unfiltered_senders: document.getElementById("b2ExemptInput").value,
-    speaker_colors: STATE.speakerColors,
-    speaker_style: document.getElementById("b2SpeakerStyle").value,
-    inject_status_events: document.getElementById("b2InjectStatus").checked,
-    dark_theme: darkCk,
-    warm_theme: warmCk,
-    expand_forwards: document.getElementById("b2ExpandForwards")?.checked || false,
-    hide_raw_commands: document.getElementById("b2HideRawCmds")?.checked || false,
-    hide_timestamps: document.getElementById("b2HideTimestamps")?.checked || false,
-    highlight_dice_badges: document.getElementById("b2DiceBadges") ? document.getElementById("b2DiceBadges").checked : true,
-    normalize_cn_punct: document.getElementById("b2NormPunct")?.checked || false,
-    include_private_whispers: document.getElementById("b2IncludeWhispers") ? document.getElementById("b2IncludeWhispers").checked : true,
-  };
-}
-
-async function saveProfileAndRefresh() {
-  if (STATE.activeSession) {
-    const cid = STATE.activeSession.chat_id || "default";
-    fetch(`/api/profiles/${encodeURIComponent(cid)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        speaker_colors: STATE.speakerColors,
-        unfiltered_senders: document.getElementById("b2ExemptInput").value,
-        speaker_style: document.getElementById("b2SpeakerStyle").value,
-        inject_status_events: document.getElementById("b2InjectStatus").checked,
-        dark_theme: document.getElementById("b2DarkTheme").checked,
-        hide_raw_commands: document.getElementById("b2HideRawCmds")?.checked || false,
-        hide_timestamps: document.getElementById("b2HideTimestamps")?.checked || false,
-        highlight_dice_badges: document.getElementById("b2DiceBadges") ? document.getElementById("b2DiceBadges").checked : true,
-        normalize_cn_punct: document.getElementById("b2NormPunct")?.checked || false,
-        include_private_whispers: document.getElementById("b2IncludeWhispers") ? document.getElementById("b2IncludeWhispers").checked : true,
-      }),
-    }).catch(() => {});
-  }
-  await refreshB2Preview();
-}
-
-async function refreshB2Preview() {
-  if (!STATE.activeSession) return;
-  const r = await fetch("/api/log/render-preview", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(getB2RenderOptionsPayload()),
-  });
-  const d = await r.json();
-  if (!d.ok) return;
-  STATE.speakerColors = d.speaker_colors || STATE.speakerColors;
-  STATE.lastRenderedHtml = d.html;
-  renderColorPickers();
-  document.getElementById("b2PreviewFrame").srcdoc = d.html;
-  const refDr = document.getElementById("b3RefDrawer");
-  if (refDr && refDr.classList.contains("open")) {
-    document.getElementById("b3RefFrame").srcdoc = d.html;
-  }
-  const extraFiltered = (d.filtered_cmd_count ? ` · 隐藏指令 ${d.filtered_cmd_count} 条` : "") +
-    (d.filtered_whisper_count ? ` · 隐藏私聊暗线 ${d.filtered_whisper_count} 条` : "");
-  document.getElementById("b2StatsBadge").textContent =
-    `全量 ${d.full_count} 条 · 当前排版 ${d.clean_count} 条（过滤纯括号闲聊 ${d.filtered_ooc_count} 条${extraFiltered}）`;
-}
-
-const B2_EXPORT_FORMATS_META = {
-  dual_md: {
-    btnLabel: "双版本 (.md)",
-    desc: "同时保存「有括号有图」与「无括号有图」两份 Markdown，可直接收入世界书或挂载右侧 AI 分析。",
-  },
-  rich_html: {
-    btnLabel: "动图网页 (.html)",
-    desc: "单文件离线彩色网页：完整保留全部 GIF 动图播放与可展开合并转发，发群后双击浏览器即看。",
-  },
-  print_pdf: {
-    btnLabel: "印刷级 (.pdf)",
-    desc: "A4 书籍级矢量排版 + 自动页码页脚，发到手机 QQ 或平板免解压直接点开阅读。",
-  },
-  word_doc: {
-    btnLabel: "Word 文档 (.doc)",
-    desc: "Office / WPS 兼容多部件排版文档（注：Word 自身会将动图定格首帧，看动图请选 .html）。",
-  },
-  replay_xlsx: {
-    btnLabel: "视频台本 (.xlsx)",
-    desc: "专为 B 站跑团 Replay 视频 UP 主设计的 6 列标准配音台词、立绘差分与音效备注工程表。",
-  },
-  sealdice_txt: {
-    btnLabel: "海豹标准 (.txt)",
-    desc: "海豹骰官方染色器兼容纯文本格式，方便导入任意第三方跑团工具链。",
-  },
-};
-
-function selectB2ExportFormat(kind) {
-  const meta = B2_EXPORT_FORMATS_META[kind] || B2_EXPORT_FORMATS_META.dual_md;
-  STATE.b2SelectedExportKind = kind;
-  document.querySelectorAll("#b2ExportFmtGrid .export-fmt-option").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.ekind === kind);
-  });
-  const descEl = document.getElementById("b2ExportFmtDesc");
-  if (descEl) descEl.textContent = meta.desc;
-  const confirmBtn = document.getElementById("b2ConfirmExportBtn");
-  if (confirmBtn && !STATE._exportingLock) {
-    confirmBtn.textContent = `📥 确认导出：${meta.btnLabel}`;
-  }
-}
-
-function confirmB2SelectedExport() {
-  exportRenderedLog(STATE.b2SelectedExportKind || "dual_md");
-}
-
-async function exportRenderedLog(kind) {
-  if (!STATE.activeSession) { showToast("请先在「会话」页提取记录"); return; }
-  if (STATE._exportingLock) { showToast("正在流式生成上一份导出文件，请稍候..."); return; }
-  STATE._exportingLock = true;
-  const confirmBtn = document.getElementById("b2ConfirmExportBtn");
-  const meta = B2_EXPORT_FORMATS_META[kind] || B2_EXPORT_FORMATS_META.dual_md;
-  if (confirmBtn) {
-    confirmBtn.disabled = true;
-    confirmBtn.textContent = `⏳ 正在导出 ${meta.btnLabel}...`;
-  }
-  try {
-    showToast(kind === "print_pdf" ? "正在低内存流式渲染 A4 印刷级矢量 PDF..." : "正在流式生成导出文件...");
-    const opts = getB2RenderOptionsPayload();
-    // When exporting file, respect explicit b2DarkTheme checkbox rather than dark UI chrome unless checked
-    opts.dark_theme = document.getElementById("b2DarkTheme").checked;
-    opts.warm_theme = !opts.dark_theme && STATE.studioSettings.theme_mode === "warm";
-    const r = await fetch("/api/log/export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...opts,
-        export_kind: kind,
-        archive_images: document.getElementById("b2ArchiveImgs").checked,
-        compress_images: document.getElementById("b2CompressImgs") ? document.getElementById("b2CompressImgs").checked : true,
-        file_stem: document.getElementById("b2FileStem").value.trim(),
-      }),
-    });
-    const d = await r.json();
-    if (!d.ok) { showToast("导出失败：" + d.error); return; }
-    const files = d.saved_files || [];
-    if (files.length) {
-      STATE.lastExportedRelPath = files[files.length - 1].rel_path;
-      document.getElementById("b2OpenInB3Btn").style.display = "inline-flex";
-      const copyBtn = document.getElementById("b2CopyFileBtn");
-      if (copyBtn) copyBtn.style.display = "inline-flex";
-      const bBtn = document.getElementById("b2OpenBrowserBtn");
-      if (bBtn) {
-        bBtn.style.display = /\.(html|doc|pdf|xlsx)$/i.test(STATE.lastExportedRelPath) ? "inline-flex" : "none";
-        bBtn.textContent = /\.xlsx$/i.test(STATE.lastExportedRelPath) ? "用表格软件打开" : (/\.pdf$/i.test(STATE.lastExportedRelPath) ? "打开 PDF" : "浏览器打开看动图");
-      }
-    }
-    showToast(`已导出 ${files.map(f => f.rel_path).join(" 、 ")}（点右上角「📋 复制文件发群」可直接粘到 QQ）`, 4200);
-    await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
-  } catch (err) {
-    showToast("导出异常：" + (err.message || err));
-  } finally {
-    STATE._exportingLock = false;
-    if (confirmBtn) {
-      confirmBtn.disabled = false;
-      const curMeta = B2_EXPORT_FORMATS_META[STATE.b2SelectedExportKind || "dual_md"] || B2_EXPORT_FORMATS_META.dual_md;
-      confirmBtn.textContent = `📥 确认导出：${curMeta.btnLabel}`;
-    }
-  }
-}
-
-function openLastExportedInBrowser() {
-  if (!STATE.lastExportedRelPath) return;
-  if (/\.(html|pdf|xlsx)$/i.test(STATE.lastExportedRelPath)) {
-    openExternalPath(STATE.lastExportedRelPath, "direct");
-  } else {
-    openDocInSystemBrowser(STATE.lastExportedRelPath);
-  }
-}
-
-async function openLastExportedInB3() {
-  if (!STATE.lastExportedRelPath) return;
-  switchBlock("block3");
-  STATE.currentModule = "logs";
-  await loadWorkspaceTree();
-  await openWorkspaceDoc(STATE.lastExportedRelPath);
-}
-
-// ==================== [SECTION 3 · 板块三] Clean Notion/Typora Writing & Categorized Worldbook Studio (对应 backend/block3_writing_routes.py) ====================
-async function loadWorkspaceTree() {
-  const r = await fetch("/api/workspace/tree");
-  const d = await r.json();
-  if (!d.ok) return;
-  STATE.workspaceModules = d.modules || [];
-  renderB3Sidebar();
-  renderB4LoreQuickList();
-  if (!STATE.currentDocPath) {
-    const mod = STATE.workspaceModules.find(m => m.id === STATE.currentModule) || STATE.workspaceModules[0];
-    if (mod && mod.files && mod.files.length) {
-      openWorkspaceDoc(mod.files[0].rel_path);
-    }
-  }
-}
-
-function getEffectiveTargetFolder() {
-  if (STATE.b3SelectedFolderRel && STATE.b3SelectedFolderRel.startsWith(STATE.currentModule + "/")) {
-    return STATE.b3SelectedFolderRel;
-  }
-  return STATE.currentModule;
-}
-
-function resetB3TargetSubdir() {
-  STATE.b3SelectedFolderRel = "";
-  renderB3Sidebar();
-}
-
-function getCategoryDisplayName(modId) {
-  const m = STATE.workspaceModules.find(x => x.id === modId);
-  if (m && m.label) return m.label;
-  return MODULE_CLEAN_NAMES[modId] || modId;
-}
-
-function renderB3Sidebar() {
-  const tabsBox = document.getElementById("b3ModuleTabs");
-  tabsBox.dataset.ctxKind = "b3-cats-area";
-  tabsBox.innerHTML = STATE.workspaceModules.map(m => {
-    const iconHtml = m.icon_url
-      ? `<img class="cat-custom-icon" src="${escHtml(m.icon_url)}" alt="" />`
-      : "";
-    return `
-      <button class="cat-item ${m.id === STATE.currentModule ? "active" : ""}"
-        data-ctx-kind="b3-category"
-        data-cat-id="${escHtml(m.id)}"
-        data-cat-label="${escHtml(m.label)}"
-        data-cat-icon="${escHtml(m.icon || "")}"
-        data-cat-builtin="${m.builtin ? "1" : "0"}"
-        onclick="selectB3Module('${m.id.replace(/'/g, "\\'")}')">
-        <span class="cat-item-left">
-          ${iconHtml}
-          <span class="cat-item-label">${escHtml(m.label)}</span>
-        </span>
-        <span class="cat-count">${(m.files || []).length}</span>
-      </button>
-    `;
-  }).join("");
-
-  const curMod = STATE.workspaceModules.find(m => m.id === STATE.currentModule);
-  const folders = curMod ? (curMod.folders || []) : [];
-  const files = curMod ? (curMod.files || []) : [];
-
-  // Target directory breadcrumb bar
-  const effDir = getEffectiveTargetFolder();
-  const curCatName = getCategoryDisplayName(STATE.currentModule);
-  const prettyDir = effDir === STATE.currentModule
-    ? curCatName
-    : `${curCatName} / ${effDir.slice(STATE.currentModule.length + 1)}`;
-  const dirLabel = document.getElementById("b3TargetDirLabel");
-  const resetBtn = document.getElementById("b3ResetDirBtn");
-  const chronBtn = document.getElementById("b3ChronicleBtn");
-  if (dirLabel) dirLabel.textContent = `当前目录: ${prettyDir}`;
-  if (resetBtn) resetBtn.style.display = effDir !== STATE.currentModule ? "inline-block" : "none";
-  if (chronBtn) {
-    chronBtn.style.display = STATE.currentModule === "logs" ? "inline-block" : "none";
-    chronBtn.textContent = STATE.b3ChronicleOpen ? "📄 文档视图" : "🗓️ 时间轴";
-  }
-
-  const filesBox = document.getElementById("b3FileList");
-  filesBox.dataset.ctxKind = "b3-files-area";
-  if (!folders.length && !files.length) {
-    filesBox.innerHTML = `<div style="padding:18px 10px;font-size:12.5px;color:var(--text-muted);text-align:center;">暂无内容，点击上方「+ 新建文档」或「+ 文件夹」，也可右键栏目或文件夹进行设置</div>`;
-    return;
-  }
-
-  const childrenFoldersByParent = {};
-  folders.forEach(fd => {
-    (childrenFoldersByParent[fd.parent_rel] = childrenFoldersByParent[fd.parent_rel] || []).push(fd);
-  });
-  const filesByFolder = {};
-  files.forEach(f => {
-    const fdir = f.folder_rel || STATE.currentModule;
-    (filesByFolder[fdir] = filesByFolder[fdir] || []).push(f);
-  });
-
-  function renderFileItem(f, depth) {
-    const padLeft = 10 + depth * 14;
-    const active = f.rel_path === STATE.currentDocPath ? "active" : "";
-    return `
-      <div class="file-row ${active}"
-        data-ctx-kind="b3-file"
-        data-file-rel="${escHtml(f.rel_path)}"
-        data-file-name="${escHtml(f.name)}"
-        style="padding-left:${padLeft}px;"
-        onclick="openWorkspaceDoc(this.dataset.fileRel)">
-        <div class="f-title">${escHtml(f.name)}</div>
-        <div class="f-meta">${escHtml(f.mtime)} · ${(f.size / 1024).toFixed(1)} KB</div>
-      </div>`;
-  }
-
-  function renderFolderNode(fd) {
-    const collapsed = STATE.collapsedFolders.has(fd.rel_path);
-    const isSel = STATE.b3SelectedFolderRel === fd.rel_path;
-    const padLeft = 8 + (fd.depth - 1) * 14;
-    const escRel = fd.rel_path.replace(/'/g, "\\'");
-    const arrow = collapsed ? "▸" : "▾";
-    const folderIconHtml = fd.icon_url
-      ? `<img class="folder-custom-icon" src="${escHtml(fd.icon_url)}" alt="" />`
-      : `<span style="flex-shrink:0;">📁</span>`;
-    let htmlOut = `
-      <div class="folder-row ${isSel ? "selected-dir" : ""}"
-        data-ctx-kind="b3-folder"
-        data-folder-rel="${escHtml(fd.rel_path)}"
-        data-folder-name="${escHtml(fd.name)}"
-        data-folder-icon="${escHtml(fd.icon || "")}"
-        title="${escHtml(fd.sub_dir)}（右键新建文档、子文件夹、换图标或重命名）"
-        style="padding-left:${padLeft}px;"
-        onclick="onFolderRowClick(this.dataset.folderRel)">
-        <div class="folder-row-left">
-          <span style="font-size:11px;color:var(--text-muted);width:10px;flex-shrink:0;">${arrow}</span>
-          ${folderIconHtml}
-          <span class="folder-row-name">${escHtml(fd.name)}</span>
-          <span style="font-size:11px;color:var(--text-muted);font-weight:400;flex-shrink:0;">(${fd.total_file_count || 0})</span>
-        </div>
-      </div>`;
-    if (!collapsed) {
-      const subFolders = childrenFoldersByParent[fd.rel_path] || [];
-      subFolders.forEach(sf => { htmlOut += renderFolderNode(sf); });
-      const subFiles = filesByFolder[fd.rel_path] || [];
-      subFiles.forEach(f => { htmlOut += renderFileItem(f, fd.depth); });
-      if (!subFolders.length && !subFiles.length) {
-        htmlOut += `<div style="padding:4px 10px 6px ${padLeft + 22}px;font-size:11.5px;color:var(--text-muted);">空文件夹（右键新建文档或子文件夹）</div>`;
-      }
-    }
-    return htmlOut;
-  }
-
-  let treeHtml = "";
-  (childrenFoldersByParent[STATE.currentModule] || []).forEach(fd => {
-    treeHtml += renderFolderNode(fd);
-  });
-  (filesByFolder[STATE.currentModule] || []).forEach(f => {
-    treeHtml += renderFileItem(f, 0);
-  });
-  filesBox.innerHTML = treeHtml;
-}
-
-function onFolderRowClick(folderRel) {
-  if (STATE.b3SelectedFolderRel === folderRel) {
-    if (STATE.collapsedFolders.has(folderRel)) STATE.collapsedFolders.delete(folderRel);
-    else STATE.collapsedFolders.add(folderRel);
-  } else {
-    STATE.b3SelectedFolderRel = folderRel;
-    STATE.collapsedFolders.delete(folderRel);
-  }
-  renderB3Sidebar();
-}
-
-function selectB3Module(modId) {
-  STATE.currentModule = modId;
-  if (modId !== "logs" && STATE.b3ChronicleOpen) {
-    STATE.b3ChronicleOpen = false;
-    applyB3ViewVisibility();
-  }
-  if (!STATE.b3SelectedFolderRel.startsWith(modId + "/")) {
-    STATE.b3SelectedFolderRel = "";
-  }
-  renderB3Sidebar();
-}
-
-function toggleB3Sidebar() {
-  STATE.b3SidebarCollapsed = !STATE.b3SidebarCollapsed;
-  const sb = document.getElementById("b3Sidebar");
-  const btn = document.getElementById("b3ToggleSidebarBtn");
-  if (sb) sb.classList.toggle("collapsed", STATE.b3SidebarCollapsed);
-  if (btn) btn.textContent = STATE.b3SidebarCollapsed ? "»" : "«";
-}
-
-function updateB3WordCountBadge(text) {
-  const el = document.getElementById("b3WordCountBadge");
-  if (!el) return;
-  const raw = String(text || "");
-  const nonWs = raw.replace(/\s+/g, "").length;
-  const mins = Math.max(1, Math.ceil(nonWs / 420));
-  el.textContent = nonWs > 0 ? `${nonWs.toLocaleString()} 字 · 约 ${mins} 分钟` : "0 字";
-}
-
-function refreshB3TocOutline() {
-  const listEl = document.getElementById("b3TocList");
-  if (!listEl) return;
-  const previewInner = document.getElementById("b3PreviewInner");
-  const headings = previewInner ? Array.from(previewInner.querySelectorAll("h1, h2, h3")) : [];
-  if (!headings.length) {
-    listEl.innerHTML = `<div style="padding:12px 8px;font-size:12px;color:var(--text-muted);">使用 # / ## / ### 标题后自动生成章节大纲</div>`;
-    return;
-  }
-  listEl.innerHTML = headings.map(h => {
-    const lvl = parseInt((h.tagName || "H2").slice(1), 10) || 2;
-    const ln = parseInt(h.getAttribute("data-src-line") || "1", 10);
-    const pad = (lvl - 1) * 12 + 6;
-    return `<button type="button" class="toc-entry" style="padding-left:${pad}px;font-weight:${lvl === 1 ? 700 : 500};" onclick="scrollToTocHeading(${ln})">${escHtml(h.textContent || "")}</button>`;
-  }).join("");
-}
-
-function toggleB3TocOutline() {
-  STATE.b3TocOpen = !STATE.b3TocOpen;
-  const panel = document.getElementById("b3TocPanel");
-  if (panel) panel.style.display = (STATE.b3TocOpen && !STATE.currentDocIsRichHtml && !STATE.b3ChronicleOpen) ? "flex" : "none";
-  if (STATE.b3TocOpen) refreshB3TocOutline();
-}
-
-function scrollToTocHeading(lineNo) {
-  if (STATE.b3ViewMode === "edit") {
-    scrollEditorToLine(lineNo, true);
-    return;
-  }
-  const sec = document.getElementById(`md-sec-${lineNo}`);
-  if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-async function loadDocBacklinks(relPath) {
-  const box = document.getElementById("b3BacklinksBox");
-  if (!box) return;
-  if (!relPath || STATE.currentDocIsRichHtml) {
-    box.style.display = "none";
-    return;
-  }
-  try {
-    const r = await fetch(`/api/workspace/backlinks?path=${encodeURIComponent(relPath)}`);
-    const d = await r.json();
-    const links = (d.ok && d.backlinks) ? d.backlinks : [];
-    if (!links.length) {
-      box.style.display = "none";
-      box.innerHTML = "";
-      return;
-    }
-    box.style.display = "block";
-    box.innerHTML = `
-      <div style="font-size:12.5px;font-weight:700;color:var(--text-secondary);">🔗 提及本词条的反向链接 (${links.length})</div>
-      ${links.map(bl => {
-        return `
-          <div class="backlink-card" data-doc-rel="${escHtml(bl.rel_path)}" data-jump-line="${bl.line_no || 1}" onclick="openWorkspaceDoc(this.dataset.docRel, { jumpToLine: Number(this.dataset.jumpLine) })">
-            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;">
-              <b style="color:var(--qq-blue);">${bl.is_wikilink ? "[[双链]] " : ""}${escHtml(bl.name)}</b>
-              <span style="font-size:11px;color:var(--text-muted);">${escHtml(bl.category_label)} · 第 ${bl.line_no || 1} 行</span>
-            </div>
-            ${bl.snippet ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(bl.snippet)}</div>` : ""}
-          </div>`;
-      }).join("")}
-    `;
-  } catch (_e) {
-    box.style.display = "none";
-  }
-}
-
-async function stepFateClockAtLine(lineIdx, delta) {
-  if (STATE.currentDocIsRichHtml) return;
-  const ta = document.getElementById("b3Editor");
-  const lines = ta.value.replace(/\r\n/g, "\n").split("\n");
-  if (lineIdx < 0 || lineIdx >= lines.length) return;
-  const ln = lines[lineIdx];
-  const m = ln.match(/^(.*【命刻】[^`0-9\n]+?`?)(\d+)(\s*\/\s*)(\d+)(`?\s*)$/);
-  if (!m) return;
-  const cur = parseInt(m[2], 10);
-  const max = Math.max(1, parseInt(m[4], 10));
-  const nextVal = Math.max(0, Math.min(max, cur + delta));
-  if (nextVal === cur) return;
-  lines[lineIdx] = `${m[1]}${nextVal}${m[3]}${max}${m[5]}`;
-  ta.value = lines.join("\n");
-  document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(ta.value);
-  if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
-  updateB3WordCountBadge(ta.value);
-  STATE.editorDirty = true;
-  await saveCurrentDoc({ silent: true });
-  showToast(`⏳ 命刻进度已更新为 ${nextVal} / ${max}`);
-}
-
-function getDocScrollMap() {
-  try {
-    return JSON.parse(localStorage.getItem("trpg_doc_scroll_v1") || "{}");
-  } catch (_e) {
-    return {};
-  }
-}
-
-function onB3PreviewScroll() {
-  if (!STATE.currentDocPath || STATE.currentDocIsRichHtml) return;
-  clearTimeout(STATE._scrollSaveTimer);
-  STATE._scrollSaveTimer = setTimeout(() => {
-    const pv = document.getElementById("b3Preview");
-    if (!pv) return;
-    const map = getDocScrollMap();
-    map[STATE.currentDocPath] = Math.round(pv.scrollTop);
-    const keys = Object.keys(map);
-    if (keys.length > 80) delete map[keys[0]];
-    localStorage.setItem("trpg_doc_scroll_v1", JSON.stringify(map));
-  }, 220);
-}
-
-function scrollEditorToLine(lineNo, focusIt) {
-  const ta = document.getElementById("b3Editor");
-  if (!ta || lineNo <= 1) {
-    if (ta && focusIt) ta.focus();
-    return;
-  }
-  const lines = ta.value.split("\n");
-  const targetIdx = Math.min(lines.length - 1, Math.max(0, lineNo - 1));
-  let charPos = 0;
-  for (let i = 0; i < targetIdx; i++) charPos += lines[i].length + 1;
-  const lineHeightPx = 27.5;
-  ta.scrollTop = Math.max(0, (targetIdx - 3) * lineHeightPx);
-  if (focusIt) {
-    ta.focus();
-    ta.setSelectionRange(charPos, charPos + (lines[targetIdx] || "").length);
-  }
-}
-
-function getTopVisiblePreviewLine() {
-  const pv = document.getElementById("b3Preview");
-  if (!pv || pv.scrollTop < 20) return 1;
-  const pvRect = pv.getBoundingClientRect();
-  const blocks = pv.querySelectorAll("[data-src-line]");
-  for (const b of blocks) {
-    const r = b.getBoundingClientRect();
-    if (r.bottom >= pvRect.top + 24) {
-      return parseInt(b.getAttribute("data-src-line") || "1", 10) || 1;
-    }
-  }
-  return 1;
-}
-
-async function openWorkspaceDoc(relPath, opts) {
-  const r = await fetch(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-  const d = await r.json();
-  if (!d.ok) { showToast("打开失败：" + d.error); return; }
-
-  STATE.b3ChronicleOpen = false;
-  const chronPane = document.getElementById("b3ChroniclePane");
-  if (chronPane) chronPane.style.display = "none";
-
-  STATE.currentDocPath = relPath;
-  const parts = relPath.split("/");
-  const folder = parts[0];
-  if (folder) STATE.currentModule = folder;
-  if (parts.length > 2) {
-    STATE.b3SelectedFolderRel = parts.slice(0, -1).join("/");
-  }
-  document.getElementById("b3DocPathInput").value = relPath;
-
-  const editor = document.getElementById("b3Editor");
-  const wys = document.getElementById("b3WysiwygEditor");
-  const preview = document.getElementById("b3Preview");
-  const richFrame = document.getElementById("b3RichDocFrame");
-  const formatBar = document.getElementById("b3FormatBar");
-  const richBanner = document.getElementById("b3RichDocBanner");
-  const modeSeg = document.getElementById("b3ModeSegmented");
-  const saveBtn = document.getElementById("b3SaveBtn");
-  const histBtn = document.getElementById("b3HistoryBtn");
-  const pdfBtn = document.getElementById("b3ExportPdfBtn");
-
-  // Safe rich HTML / Word .doc / embedded PDF viewer — NEVER put Base64 HTML or PDF bytes into <textarea>!
-  if (d.pdf_embed_only) {
-    STATE.currentDocIsRichHtml = true;
-    STATE.editorDirty = false;
-    editor.value = "";
-    editor.style.display = "none";
-    if (wys) wys.style.display = "none";
-    preview.style.display = "none";
-    document.getElementById("b3TocPanel").style.display = "none";
-    formatBar.style.display = "none";
-    modeSeg.style.visibility = "hidden";
-    saveBtn.style.display = "none";
-    if (histBtn) histBtn.style.display = "none";
-    if (pdfBtn) pdfBtn.style.display = "none";
-    richBanner.style.display = "flex";
-    richFrame.style.display = "block";
-    const pageHash = (opts && opts.pdfPage) ? `#page=${opts.pdfPage}` : "";
-    richFrame.src = `/api/workspace/raw-file?path=${encodeURIComponent(relPath)}${pageHash}`;
-    document.getElementById("b3SaveHint").textContent = `PDF 规则书阅读 (${(d.size / 1024 / 1024).toFixed(1)} MB)`;
-    updateB3WordCountBadge("");
-  } else if (d.rich_html_only) {
-    STATE.currentDocIsRichHtml = true;
-    STATE.editorDirty = false;
-    editor.value = "";
-    editor.style.display = "none";
-    if (wys) wys.style.display = "none";
-    preview.style.display = "none";
-    document.getElementById("b3TocPanel").style.display = "none";
-    formatBar.style.display = "none";
-    modeSeg.style.visibility = "hidden";
-    saveBtn.style.display = "none";
-    if (histBtn) histBtn.style.display = "none";
-    if (pdfBtn) pdfBtn.style.display = "none";
-    richBanner.style.display = "flex";
-    richFrame.style.display = "block";
-    richFrame.src = `/api/workspace/raw-html?path=${encodeURIComponent(relPath)}`;
-    document.getElementById("b3SaveHint").textContent = `富文本预览 (${(d.size / 1024).toFixed(0)} KB)`;
-    updateB3WordCountBadge("");
-  } else {
-    STATE.currentDocIsRichHtml = false;
-    STATE.editorDirty = false;
-    richBanner.style.display = "none";
-    richFrame.style.display = "none";
-    richFrame.removeAttribute("src");
-    formatBar.style.display = d.readonly_binary ? "none" : "flex";
-    modeSeg.style.visibility = d.readonly_binary ? "hidden" : "visible";
-    saveBtn.style.display = d.readonly_binary ? "none" : "inline-flex";
-    if (histBtn) histBtn.style.display = d.readonly_binary ? "none" : "inline-flex";
-    if (pdfBtn) pdfBtn.style.display = "inline-flex";
-    editor.value = d.content || "";
-    updateB3WordCountBadge(editor.value);
-    document.getElementById("b3SaveHint").textContent = d.readonly_binary ? "只读解析视图" : (d.truncated ? "大文件安全截断预览" : "已保存");
-    document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(editor.value);
-    if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
-    refreshB3TocOutline();
-    loadDocBacklinks(relPath);
-
-    // Requirement 1: Opening any document enters "阅读" (preview) view first!
-    setB3ViewMode("preview", true);
-    if (opts && opts.jumpToLine && opts.jumpToLine > 1) {
-      setTimeout(() => {
-        const targetEl = preview.querySelector(`[data-src-line="${opts.jumpToLine}"]`) ||
-          Array.from(preview.querySelectorAll("[data-src-line]")).find(el => parseInt(el.getAttribute("data-src-line") || "0", 10) >= opts.jumpToLine);
-        if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 45);
-    } else {
-      const savedTop = getDocScrollMap()[relPath] || 0;
-      preview.scrollTop = savedTop;
-    }
-  }
-  renderB3Sidebar();
-  updateComposerMountHint();
-}
-
-function setB3ViewMode(mode, skipScrollSync) {
-  const prevMode = STATE.b3ViewMode;
-  let anchorLine = 1;
-  if (!skipScrollSync && !STATE.currentDocIsRichHtml && prevMode === "preview" && (mode === "edit" || mode === "split")) {
-    anchorLine = getTopVisiblePreviewLine();
-  }
-  if (STATE.b3WysiwygActive && prevMode !== "preview" && mode === "preview") {
-    syncWysiwygToEditor();
-  }
-  STATE.b3ViewMode = mode;
-  document.querySelectorAll("[data-vmode]").forEach(b => b.classList.toggle("active", b.dataset.vmode === mode));
-  applyB3ViewVisibility();
-  if (anchorLine > 1 && !STATE.b3WysiwygActive) {
-    setTimeout(() => scrollEditorToLine(anchorLine, mode === "edit"), 20);
-  }
-}
-
-function applyB3ViewVisibility() {
-  const chronPane = document.getElementById("b3ChroniclePane");
-  const editor = document.getElementById("b3Editor");
-  const wys = document.getElementById("b3WysiwygEditor");
-  const preview = document.getElementById("b3Preview");
-  const tocPanel = document.getElementById("b3TocPanel");
-  if (STATE.b3ChronicleOpen) {
-    editor.style.display = "none";
-    if (wys) wys.style.display = "none";
-    preview.style.display = "none";
-    if (tocPanel) tocPanel.style.display = "none";
-    if (chronPane) chronPane.style.display = "block";
-    return;
-  }
-  if (chronPane) chronPane.style.display = "none";
-  if (STATE.currentDocIsRichHtml) return;
-
-  const showEditPane = STATE.b3ViewMode !== "preview";
-  const editTools = document.getElementById("b3EditToolsGroup");
-  if (editTools) editTools.style.display = showEditPane ? "flex" : "none";
-  if (STATE.b3WysiwygActive && wys) {
-    editor.style.display = "none";
-    wys.style.display = showEditPane ? "block" : "none";
-    if (showEditPane) syncEditorToWysiwyg();
-  } else {
-    if (wys) wys.style.display = "none";
-    editor.style.display = showEditPane ? "block" : "none";
-  }
-  preview.style.display = STATE.b3ViewMode === "edit" ? "none" : "block";
-  if (tocPanel) tocPanel.style.display = (STATE.b3TocOpen && STATE.b3ViewMode !== "edit") ? "flex" : "none";
-}
-
-// Pain point #27: Optional Typora-like WYSIWYG Visual Editing Mode
-function syncEditorToWysiwyg() {
-  const wys = document.getElementById("b3WysiwygEditor");
-  const ta = document.getElementById("b3Editor");
-  if (!wys || !ta) return;
-  wys.innerHTML = renderMarkdown(ta.value);
-}
-
-function wysiwygDomNodeToMd(node) {
-  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
-  if (node.nodeType !== Node.ELEMENT_NODE) return "";
-  const tag = (node.tagName || "").toUpperCase();
-  if (node.classList && node.classList.contains("fate-clock-widget")) {
-    const txt = node.textContent || "";
-    const m = txt.match(/【命刻】([^\n]+?)\s*进度：(\d+)\s*\/\s*(\d+)/);
-    if (m) return `\n### 【命刻】${m[1].trim()} \`${m[2]} / ${m[3]}\`\n`;
-  }
-  if (node.classList && node.classList.contains("wiki-chip")) {
-    return `[[${(node.textContent || "").trim()}]]`;
-  }
-  const inner = Array.from(node.childNodes).map(wysiwygDomNodeToMd).join("");
-  if (tag === "H1") return `\n# ${inner.trim()}\n`;
-  if (tag === "H2") return `\n## ${inner.trim()}\n`;
-  if (tag === "H3") return `\n### ${inner.trim()}\n`;
-  if (tag === "STRONG" || tag === "B") return `**${inner}**`;
-  if (tag === "EM" || tag === "I") return `*${inner}*`;
-  if (tag === "CODE" && (!node.parentElement || node.parentElement.tagName.toUpperCase() !== "PRE")) return `\`${inner}\``;
-  if (tag === "PRE") return `\n\`\`\`\n${(node.textContent || "").trim()}\n\`\`\`\n`;
-  if (tag === "BLOCKQUOTE") return `\n> ${inner.trim().replace(/\n/g, "\n> ")}\n`;
-  if (tag === "LI") return `- ${inner.trim()}\n`;
-  if (tag === "UL" || tag === "OL") return `\n${inner}\n`;
-  if (tag === "HR") return `\n---\n`;
-  if (tag === "BR") return "\n";
-  if (tag === "IMG") {
-    const mdSrc = node.getAttribute("data-md-src") || node.getAttribute("src") || "";
-    const alt = node.getAttribute("alt") || "配图";
-    return `![${alt}](${mdSrc})`;
-  }
-  if (tag === "A") return `[${inner}](${node.getAttribute("href") || ""})`;
-  if (tag === "TABLE") {
-    const rows = Array.from(node.querySelectorAll("tr")).map(tr =>
-      Array.from(tr.querySelectorAll("th, td")).map(c => (c.textContent || "").trim().replace(/\|/g, "\\|"))
-    ).filter(r => r.length > 0);
-    if (!rows.length) return "";
-    const cols = Math.max(...rows.map(r => r.length));
-    let tOut = "\n| " + rows[0].join(" | ") + " |\n| " + Array(cols).fill("---").join(" | ") + " |\n";
-    for (let i = 1; i < rows.length; i++) tOut += "| " + rows[i].join(" | ") + " |\n";
-    return tOut + "\n";
-  }
-  if (tag === "P" || tag === "DIV") return `${inner.trim()}\n\n`;
-  return inner;
-}
-
-function syncWysiwygToEditor() {
-  const wys = document.getElementById("b3WysiwygEditor");
-  const ta = document.getElementById("b3Editor");
-  if (!wys || !ta) return;
-  const md = Array.from(wys.childNodes).map(wysiwygDomNodeToMd).join("").replace(/\n{3,}/g, "\n\n").trim() + "\n";
-  ta.value = md;
-  updateB3WordCountBadge(ta.value);
-}
-
-function toggleB3WysiwygMode() {
-  if (STATE.currentDocIsRichHtml) return;
-  if (STATE.b3WysiwygActive) {
-    syncWysiwygToEditor();
-    STATE.b3WysiwygActive = false;
-  } else {
-    STATE.b3WysiwygActive = true;
-    if (STATE.b3ViewMode === "preview") STATE.b3ViewMode = "edit";
-    document.querySelectorAll("[data-vmode]").forEach(b => b.classList.toggle("active", b.dataset.vmode === STATE.b3ViewMode));
-  }
-  const btn = document.getElementById("b3WysiwygToggleBtn");
-  if (btn) {
-    btn.style.color = STATE.b3WysiwygActive ? "var(--qq-blue)" : "";
-    btn.style.fontWeight = STATE.b3WysiwygActive ? "700" : "";
-    btn.textContent = STATE.b3WysiwygActive ? "✓ 所见即所得(点此回源码)" : "✨ 所见即所得";
-  }
-  applyB3ViewVisibility();
-  document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(document.getElementById("b3Editor").value);
-}
-
-function onWysiwygInput() {
-  STATE.editorDirty = true;
-  document.getElementById("b3SaveHint").textContent = "● 未保存";
-  clearTimeout(STATE._mdTimer);
-  STATE._mdTimer = setTimeout(() => {
-    syncWysiwygToEditor();
-    document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(document.getElementById("b3Editor").value);
-    refreshB3TocOutline();
-  }, 220);
-}
-
-function onEditorInput() {
-  STATE.editorDirty = true;
-  document.getElementById("b3SaveHint").textContent = "● 未保存";
-  const val = document.getElementById("b3Editor").value;
-  updateB3WordCountBadge(val);
-  clearTimeout(STATE._mdTimer);
-  STATE._mdTimer = setTimeout(() => {
-    document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(val);
-    refreshB3TocOutline();
-  }, 120);
-}
-
-async function saveCurrentDoc(opts) {
-  const silent = Boolean(opts && opts.silent);
-  if (STATE.currentDocIsRichHtml) return;
-  if (STATE.b3WysiwygActive && STATE.b3ViewMode !== "preview") {
-    syncWysiwygToEditor();
-  }
-  const targetDir = getEffectiveTargetFolder();
-  let relPath = document.getElementById("b3DocPathInput").value.trim().replace(/\\/g, "/");
-  if (!relPath) {
-    if (silent) return;
-    relPath = `${targetDir}/新世界书词条_${Date.now()}.md`;
-  }
-  if (!relPath.includes("/")) relPath = `${targetDir}/${relPath}`;
-  const r = await fetch("/api/workspace/file", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      rel_path: relPath,
-      content: document.getElementById("b3Editor").value,
-      force_snapshot: !silent,
-    }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.editorDirty = false;
-    STATE.currentDocPath = d.rel_path;
-    document.getElementById("b3DocPathInput").value = d.rel_path;
-    const nowStr = new Date().toTimeString().slice(0, 8);
-    document.getElementById("b3SaveHint").textContent = silent ? `✓ 已自动保存 ${nowStr}` : "已保存";
-    await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
-    loadDocBacklinks(d.rel_path);
-    if (!silent) showToast("已保存文档（已记入时光机历史版本）");
-  }
-}
-
-function openCreateFolderModal(parentOverride) {
-  const parentDir = parentOverride || getEffectiveTargetFolder();
-  STATE._wsModalCtx = { kind: "create_folder", parentDir };
-  document.getElementById("wsCreateModalTitle").textContent = "新建分类文件夹（支持多级世界书）";
-  document.getElementById("wsCreateModalDesc").textContent = `将在「${parentDir}」下创建新文件夹；输入如“西征·殇天环雨/神明与教会”可一次建多级目录。`;
-  document.getElementById("wsCreateInputLabel").textContent = "文件夹名称";
-  document.getElementById("wsCreateConfirmBtn").textContent = "创建";
-  const inp = document.getElementById("wsCreateInput");
-  inp.value = "";
-  inp.placeholder = "例如：西征·殇天环雨 或 势力与国家";
-  document.getElementById("wsCreateModal").classList.add("open");
-  setTimeout(() => inp.focus(), 40);
-}
-
-function openCreateDocModal(folderOverride) {
-  const targetDir = folderOverride || getEffectiveTargetFolder();
-  STATE._wsModalCtx = { kind: "create_doc", targetDir };
-  document.getElementById("wsCreateModalTitle").textContent = "新建世界书词条 / 创作文档";
-  document.getElementById("wsCreateModalDesc").textContent = `文档将保存在目录：「${targetDir}」`;
-  document.getElementById("wsCreateInputLabel").textContent = "文档标题";
-  document.getElementById("wsCreateConfirmBtn").textContent = "创建";
-  const inp = document.getElementById("wsCreateInput");
-  inp.value = "";
-  inp.placeholder = "例如：荒原蒸汽城邦设定.md";
-  document.getElementById("wsCreateModal").classList.add("open");
-  setTimeout(() => inp.focus(), 40);
-}
-
-function openRenameFolderModal(relPath, curName) {
-  STATE._wsModalCtx = { kind: "rename_folder", relPath };
-  document.getElementById("wsCreateModalTitle").textContent = "重命名文件夹";
-  document.getElementById("wsCreateModalDesc").textContent = `原路径：${relPath}`;
-  document.getElementById("wsCreateInputLabel").textContent = "新文件夹名称";
-  document.getElementById("wsCreateConfirmBtn").textContent = "保存重命名";
-  const inp = document.getElementById("wsCreateInput");
-  inp.value = curName || "";
-  document.getElementById("wsCreateModal").classList.add("open");
-  setTimeout(() => inp.focus(), 40);
-}
-
-function openEditCategoryModal(catId, curLabel) {
-  STATE._wsModalCtx = { kind: "edit_category", catId };
-  document.getElementById("wsCreateModalTitle").textContent = "编辑栏目名称";
-  document.getElementById("wsCreateModalDesc").textContent = `修改写作区栏目「${curLabel}」的显示名称：`;
-  document.getElementById("wsCreateInputLabel").textContent = "栏目名称";
-  document.getElementById("wsCreateConfirmBtn").textContent = "保存";
-  const inp = document.getElementById("wsCreateInput");
-  inp.value = curLabel || "";
-  inp.placeholder = "例如：世界书与设定集";
-  document.getElementById("wsCreateModal").classList.add("open");
-  setTimeout(() => { inp.focus(); inp.select(); }, 40);
-}
-
-function openAddCategoryModal() {
-  STATE._wsModalCtx = { kind: "add_category" };
-  document.getElementById("wsCreateModalTitle").textContent = "增加新的写作栏目";
-  document.getElementById("wsCreateModalDesc").textContent = "将在写作区左侧栏目栏新增一个独立分类目录，之后也可右键为它设置专属图标。";
-  document.getElementById("wsCreateInputLabel").textContent = "新栏目名称";
-  document.getElementById("wsCreateConfirmBtn").textContent = "创建栏目";
-  const inp = document.getElementById("wsCreateInput");
-  inp.value = "";
-  inp.placeholder = "例如：怪物与BOSS图鉴 / 奇物与装备库";
-  document.getElementById("wsCreateModal").classList.add("open");
-  setTimeout(() => inp.focus(), 40);
-}
-
-async function deleteCustomCategory(catId, catLabel) {
-  let r = await fetch(`/api/workspace/category?id=${encodeURIComponent(catId)}`, { method: "DELETE" });
-  let d = await r.json();
-  if (r.status === 409 && d.non_empty) {
-    if (!confirm(`自定义栏目「${catLabel}」内含有文档，确定连同内部所有文档一并删除吗？`)) return;
-    r = await fetch(`/api/workspace/category?id=${encodeURIComponent(catId)}&force=1`, { method: "DELETE" });
-    d = await r.json();
-  }
-  if (!d.ok) {
-    showToast("删除栏目失败：" + d.error);
-    return;
-  }
-  if (STATE.currentModule === catId) {
-    STATE.currentModule = "lore";
-    STATE.b3SelectedFolderRel = "";
-  }
-  await loadWorkspaceTree();
-  showToast(`已删除栏目「${catLabel}」`);
-}
-
-function closeWsCreateModal() {
-  document.getElementById("wsCreateModal").classList.remove("open");
-  STATE._wsModalCtx = null;
-}
-
-async function confirmWsCreateModal() {
-  const ctx = STATE._wsModalCtx;
-  if (!ctx) return;
-  const val = document.getElementById("wsCreateInput").value.trim();
-  if (!val) { showToast("请输入名称"); return; }
-
-  if (ctx.kind === "create_folder") {
-    const r = await fetch("/api/workspace/folder", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ parent_rel: ctx.parentDir, folder_name: val }),
-    });
-    const d = await r.json();
-    if (!d.ok) { showToast("创建失败：" + d.error); return; }
-    STATE.b3SelectedFolderRel = d.rel_path;
-    STATE.collapsedFolders.delete(d.rel_path);
-    closeWsCreateModal();
-    await loadWorkspaceTree();
-    showToast(`已创建文件夹：${d.rel_path}`);
-  } else if (ctx.kind === "rename_folder") {
-    const r = await fetch("/api/workspace/folder", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ rel_path: ctx.relPath, new_name: val }),
-    });
-    const d = await r.json();
-    if (!d.ok) { showToast("重命名失败：" + d.error); return; }
-    if (STATE.b3SelectedFolderRel === ctx.relPath) {
-      STATE.b3SelectedFolderRel = d.rel_path;
-    } else if (STATE.b3SelectedFolderRel && STATE.b3SelectedFolderRel.startsWith(ctx.relPath + "/")) {
-      STATE.b3SelectedFolderRel = d.rel_path + STATE.b3SelectedFolderRel.slice(ctx.relPath.length);
-    }
-    if (STATE.currentDocPath && STATE.currentDocPath.startsWith(ctx.relPath + "/")) {
-      const nextDocRel = d.rel_path + STATE.currentDocPath.slice(ctx.relPath.length);
-      STATE.currentDocPath = nextDocRel;
-      document.getElementById("b3DocPathInput").value = nextDocRel;
-    }
-    closeWsCreateModal();
-    await loadWorkspaceTree();
-    showToast(`已重命名为：${d.name}`);
-  } else if (ctx.kind === "create_doc") {
-    const clean = /\.(md|txt)$/i.test(val) ? val : val + ".md";
-    const rel = `${ctx.targetDir}/${clean}`;
-    closeWsCreateModal();
-    STATE.currentDocIsRichHtml = false;
-    STATE.currentDocPath = rel;
-    STATE.b3SelectedFolderRel = ctx.targetDir.includes("/") ? ctx.targetDir : "";
-    document.getElementById("b3DocPathInput").value = rel;
-    document.getElementById("b3FormatBar").style.display = "flex";
-    document.getElementById("b3RichDocBanner").style.display = "none";
-    document.getElementById("b3RichDocFrame").style.display = "none";
-    document.getElementById("b3ModeSegmented").style.visibility = "visible";
-    document.getElementById("b3SaveBtn").style.display = "inline-flex";
-    document.getElementById("b3Editor").value = `# ${clean.replace(/\.(md|txt)$/i, "")}\n\n`;
-    applyB3ViewVisibility();
-    document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(document.getElementById("b3Editor").value);
-    await saveCurrentDoc();
-  } else if (ctx.kind === "edit_category") {
-    const r = await fetch("/api/workspace/category", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: ctx.catId, label: val }),
-    });
-    const d = await r.json();
-    if (!d.ok) { showToast("修改失败：" + d.error); return; }
-    closeWsCreateModal();
-    await loadWorkspaceTree();
-    showToast(`栏目已更名为「${val}」`);
-  } else if (ctx.kind === "add_category") {
-    const r = await fetch("/api/workspace/category", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label: val }),
-    });
-    const d = await r.json();
-    if (!d.ok) { showToast("创建栏目失败：" + d.error); return; }
-    closeWsCreateModal();
-    STATE.currentModule = d.category.id;
-    STATE.b3SelectedFolderRel = "";
-    await loadWorkspaceTree();
-    showToast(`已新增栏目「${d.category.label}」`);
-  }
-}
-
-document.getElementById("wsCreateInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    confirmWsCreateModal();
-  }
-});
-
-async function deleteWorkspaceFolder(relPath) {
-  let r = await fetch(`/api/workspace/folder?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
-  let d = await r.json();
-  if (r.status === 409 && d.non_empty) {
-    if (!confirm(`文件夹「${relPath}」内含有文档，确定连同内部所有文档一并删除吗？`)) return;
-    r = await fetch(`/api/workspace/folder?path=${encodeURIComponent(relPath)}&force=1`, { method: "DELETE" });
-    d = await r.json();
-  }
-  if (!d.ok) { showToast("删除失败：" + d.error); return; }
-  if (STATE.b3SelectedFolderRel === relPath || STATE.b3SelectedFolderRel.startsWith(relPath + "/")) {
-    STATE.b3SelectedFolderRel = "";
-  }
-  if (STATE.currentDocPath && STATE.currentDocPath.startsWith(relPath + "/")) {
-    STATE.currentDocPath = "";
-    STATE.editorDirty = false;
-    document.getElementById("b3DocPathInput").value = "";
-    document.getElementById("b3Editor").value = "";
-    document.getElementById("b3PreviewInner").innerHTML = "";
-    document.getElementById("b3SaveHint").textContent = "";
-  }
-  await loadWorkspaceTree();
-  showToast("已删除文件夹");
-}
-
-async function deleteCurrentDoc() {
-  const rel = document.getElementById("b3DocPathInput").value.trim();
-  if (!rel || !confirm(`确定删除文档「${rel}」吗？`)) return;
-  await fetch(`/api/workspace/file?path=${encodeURIComponent(rel)}`, { method: "DELETE" });
-  STATE.currentDocPath = "";
-  document.getElementById("b3DocPathInput").value = "";
-  document.getElementById("b3Editor").value = "";
-  document.getElementById("b3PreviewInner").innerHTML = "";
-  await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
-  showToast("文档已删除");
-}
-
-function insertRawTextIntoB3Editor(rawTxt) {
-  if (STATE.currentDocIsRichHtml) return;
-  const ta = document.getElementById("b3Editor");
-  if (STATE.b3WysiwygActive && STATE.b3ViewMode !== "preview") {
-    syncWysiwygToEditor();
-  }
-  const s = ta.selectionStart ?? ta.value.length;
-  const e = ta.selectionEnd ?? ta.value.length;
-  ta.value = ta.value.substring(0, s) + rawTxt + ta.value.substring(e);
-  const nextPos = s + rawTxt.length;
-  ta.selectionStart = nextPos;
-  ta.selectionEnd = nextPos;
-  if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
-  onEditorInput();
-}
-
-function insertMdSyntax(prefix, suffix) {
-  if (STATE.currentDocIsRichHtml) return;
-  if (STATE.b3WysiwygActive) syncWysiwygToEditor();
-  if (STATE.b3ViewMode === "preview") setB3ViewMode("edit");
-  const ta = document.getElementById("b3Editor");
-  const s = ta.selectionStart, e = ta.selectionEnd;
-  const sel = ta.value.substring(s, e) || "内容";
-  ta.value = ta.value.substring(0, s) + prefix + sel + suffix + ta.value.substring(e);
-  if (STATE.b3WysiwygActive) {
-    syncEditorToWysiwyg();
-  } else {
-    ta.focus();
-    ta.selectionStart = s + prefix.length;
-    ta.selectionEnd = s + prefix.length + sel.length;
-  }
-  onEditorInput();
-}
-
-function insertClockTemplate() {
-  insertMdSyntax("\n### 【命刻】事件名称 `0 / 6`\n- **触发条件**：\n- **满格后果**：\n", "");
-}
-
-// Pain point #28: Double-click any paragraph in Reading/Split preview to jump directly to editing that exact line
-(function initPreviewDblClickJump() {
-  const pv = document.getElementById("b3PreviewInner");
-  if (!pv) return;
-  pv.addEventListener("dblclick", (e) => {
-    if (STATE.currentDocIsRichHtml) return;
-    if (e.target.closest(".fate-clock-widget, .wiki-chip, .pdf-cite-chip, a, img")) return;
-    const blk = e.target.closest("[data-src-line]");
-    const ln = blk ? parseInt(blk.getAttribute("data-src-line") || "1", 10) : 1;
-    if (STATE.b3ViewMode === "preview") {
-      setB3ViewMode("edit", true);
-    }
-    if (!STATE.b3WysiwygActive) {
-      setTimeout(() => scrollEditorToLine(ln, true), 25);
-    }
-  });
-})();
-
-// Pain point #04: Direct Ctrl+V Clipboard Screenshot Paste into Markdown Editor
-(function initEditorPasteImage() {
-  async function handlePasteEv(e) {
-    if (STATE.currentDocIsRichHtml) return;
-    const items = e.clipboardData && e.clipboardData.items;
-    if (!items) return;
-    let imgFile = null;
-    for (const it of items) {
-      if (it.type && it.type.startsWith("image/")) {
-        imgFile = it.getAsFile();
-        break;
-      }
-    }
-    if (!imgFile) return;
-    e.preventDefault();
-    showToast("🖼️ 正在保存剪贴板截图至本地素材库...");
-    const fd = new FormData();
-    fd.append("file", imgFile, imgFile.name || "paste.png");
-    fd.append("doc_rel_path", STATE.currentDocPath || document.getElementById("b3DocPathInput").value || "");
-    try {
-      const r = await fetch("/api/workspace/paste-image", { method: "POST", body: fd });
-      const d = await r.json();
-      if (!d.ok) {
-        showToast("贴图失败：" + d.error);
-        return;
-      }
-      insertRawTextIntoB3Editor(d.markdown);
-      showToast(`✓ 已贴入截图 (${d.asset_rel})`);
-    } catch (err) {
-      showToast("贴图异常：" + err.message);
-    }
-  }
-  document.getElementById("b3Editor")?.addEventListener("paste", handlePasteEv);
-  document.getElementById("b3WysiwygEditor")?.addEventListener("paste", handlePasteEv);
-})();
-
-// Pain point #02: Time-Machine Document History Modal
-async function openDocHistoryModal() {
-  const rel = STATE.currentDocPath || document.getElementById("b3DocPathInput").value.trim();
-  if (!rel || STATE.currentDocIsRichHtml) {
-    showToast("请先打开一篇可编辑的 Markdown / 文本设定文档");
-    return;
-  }
-  document.getElementById("docHistoryPathLabel").textContent = rel;
-  document.getElementById("docHistoryPreview").textContent = "加载历史版本中...";
-  document.getElementById("docHistoryRestoreBtn").disabled = true;
-  STATE.selectedHistoryId = "";
-  STATE.selectedHistoryContent = "";
-  document.getElementById("docHistoryModal").classList.add("open");
-
-  const r = await fetch(`/api/workspace/history?path=${encodeURIComponent(rel)}`);
-  const d = await r.json();
-  const snaps = (d.ok && d.snapshots) ? d.snapshots : [];
-  STATE.historySnapshots = snaps;
-  const listEl = document.getElementById("docHistoryList");
-  if (!snaps.length) {
-    listEl.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--text-muted);font-size:12px;">暂无历史快照（每次按保存或自动保存产生有效改动后将自动归档最近 20 版）</div>`;
-    document.getElementById("docHistoryPreview").textContent = "暂无可回溯的历史快照。";
-    return;
-  }
-  listEl.innerHTML = snaps.map((s, idx) => {
-    const escId = s.id.replace(/'/g, "\\'");
-    return `
-      <div class="hist-snap-item ${idx === 0 ? "active" : ""}" data-hid="${escHtml(s.id)}" onclick="previewHistorySnapshot('${escId}')">
-        <div style="font-weight:700;color:var(--text-primary);">${escHtml(s.time)}</div>
-        <div style="color:var(--text-muted);font-size:11px;">${s.char_count} 字 · ${s.line_count} 行</div>
-      </div>`;
-  }).join("");
-  await previewHistorySnapshot(snaps[0].id);
-}
-
-function closeDocHistoryModal() {
-  document.getElementById("docHistoryModal")?.classList.remove("open");
-}
-
-async function previewHistorySnapshot(snapId) {
-  const rel = STATE.currentDocPath || document.getElementById("b3DocPathInput").value.trim();
-  document.querySelectorAll("#docHistoryList .hist-snap-item").forEach(el => {
-    el.classList.toggle("active", el.dataset.hid === snapId);
-  });
-  const r = await fetch(`/api/workspace/history-content?path=${encodeURIComponent(rel)}&id=${encodeURIComponent(snapId)}`);
-  const d = await r.json();
-  if (d.ok) {
-    STATE.selectedHistoryId = snapId;
-    STATE.selectedHistoryContent = d.content || "";
-    document.getElementById("docHistoryPreview").textContent = STATE.selectedHistoryContent;
-    document.getElementById("docHistoryRestoreBtn").disabled = false;
-  }
-}
-
-async function restoreSelectedHistorySnapshot() {
-  if (!STATE.selectedHistoryId) return;
-  const ta = document.getElementById("b3Editor");
-  ta.value = STATE.selectedHistoryContent;
-  if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
-  onEditorInput();
-  closeDocHistoryModal();
-  await saveCurrentDoc();
-  showToast("🕒 已回溯并恢复到所选历史版本！");
-}
-
-// Pain point #25: Export Block 3 Markdown Document as A4 Print PDF
-async function exportCurrentDocPdf() {
-  if (STATE.currentDocIsRichHtml) {
-    showToast("当前文件已是富文本或 PDF，无需转换");
-    return;
-  }
-  if (STATE.b3WysiwygActive && STATE.b3ViewMode !== "preview") syncWysiwygToEditor();
-  const content = document.getElementById("b3Editor").value;
-  if (!content.trim()) {
-    showToast("当前文档内容为空");
-    return;
-  }
-  showToast("🖨️ 正在排版生成 A4 印刷级矢量 PDF...");
-  const r = await fetch("/api/workspace/export-pdf", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      rel_path: STATE.currentDocPath || document.getElementById("b3DocPathInput").value.trim(),
-      content,
-    }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("导出 PDF 失败：" + d.error);
-    return;
-  }
-  STATE.lastExportedRelPath = d.rel_path;
-  const copyBtn = document.getElementById("b3CopyPdfBtn");
-  if (copyBtn) copyBtn.style.display = "inline-flex";
-  await loadWorkspaceTree();
-  showToast(`✓ 已导出印刷级 PDF：${d.rel_path}（可点右上角「📋 发群」直接 Ctrl+V 发到 QQ）`, 4200);
-}
-
-// Pain point #20: Campaign Chronicle Timeline View for `归档 Log`
-async function toggleB3ChronicleView() {
-  STATE.b3ChronicleOpen = !STATE.b3ChronicleOpen;
-  renderB3Sidebar();
-  applyB3ViewVisibility();
-  if (!STATE.b3ChronicleOpen) return;
-
-  const pane = document.getElementById("b3ChroniclePane");
-  pane.innerHTML = `<div style="padding:28px;text-align:center;color:var(--text-muted);">正在梳理战役编年史时间轴...</div>`;
-  const r = await fetch("/api/workspace/chronicle");
-  const d = await r.json();
-  const campaigns = (d.ok && d.campaigns) ? d.campaigns : [];
-  if (!campaigns.length) {
-    pane.innerHTML = `<div class="empty-placeholder"><h3>暂无归档跑团 Log</h3><p>在板块一或板块二导出跑团记录后，这里将按战役/群聊自动生成编年史时间轴。</p></div>`;
-    return;
-  }
-  pane.innerHTML = `
-    <div style="max-width:820px;margin:0 auto;">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-        <div>
-          <h2 style="font-size:19px;margin:0;">🗓️ 跑团战役编年史时间轴</h2>
-          <div style="font-size:12.5px;color:var(--text-muted);margin-top:3px;">共 ${campaigns.length} 条战役线 · ${d.total || 0} 份归档记录</div>
-        </div>
-        <button type="button" class="btn-action" onclick="toggleB3ChronicleView()">返回文档阅读</button>
-      </div>
-      ${campaigns.map(c => `
-        <div class="chronicle-campaign-box">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-            <b style="font-size:15px;color:var(--text-primary);">⚔️ ${escHtml(c.campaign)}</b>
-            <span class="ver-pill" style="font-size:11px;">${c.count} 份记录 · 最近 ${escHtml(c.latest_date)}</span>
-          </div>
-          ${(c.items || []).map(it => {
-            return `
-              <div class="chronicle-node" data-doc-rel="${escHtml(it.rel_path)}" onclick="openWorkspaceDoc(this.dataset.docRel)">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <span style="font-family:Consolas,monospace;font-size:12px;color:var(--qq-blue);font-weight:700;">${escHtml(it.date)}</span>
-                  <b style="font-size:13.5px;color:var(--text-primary);">${escHtml(it.name)}</b>
-                  <span style="font-size:11px;padding:1px 6px;border-radius:5px;background:var(--bg-canvas);border:1px solid var(--border);color:var(--text-secondary);">${escHtml(it.variant)} · ${it.size_kb} KB</span>
-                </div>
-                <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">${escHtml(it.summary || "")}</div>
-              </div>`;
-          }).join("")}
-        </div>
-      `).join("")}
-    </div>`;
-}
-
-// Pain point #06: Global Ctrl+K / Ctrl+P Full-Text & Title Fuzzy Search Modal
-function openGlobalSearchModal() {
-  const modal = document.getElementById("globalSearchModal");
-  if (!modal) return;
-  modal.classList.add("open");
-  const inp = document.getElementById("globalSearchInput");
-  setTimeout(() => { inp.focus(); inp.select(); }, 30);
-  if (inp.value.trim()) onGlobalSearchInput();
-}
-
-function closeGlobalSearchModal() {
-  document.getElementById("globalSearchModal")?.classList.remove("open");
-}
-
-function onGlobalSearchInput() {
-  clearTimeout(STATE._gSearchTimer);
-  const q = (document.getElementById("globalSearchInput").value || "").trim();
-  const box = document.getElementById("globalSearchResults");
-  if (!q) {
-    STATE.gSearchHits = [];
-    document.getElementById("globalSearchElapsed").textContent = "";
-    box.innerHTML = `<div style="padding:26px;text-align:center;color:var(--text-muted);font-size:13px;">输入任意角色名、地点、伏笔或规则词条，即时全文检索</div>`;
-    return;
-  }
-  STATE._gSearchTimer = setTimeout(async () => {
-    const r = await fetch(`/api/workspace/search?q=${encodeURIComponent(q)}`);
-    const d = await r.json();
-    if (!d.ok) return;
-    STATE.gSearchHits = d.results || [];
-    STATE.gSearchIdx = 0;
-    document.getElementById("globalSearchElapsed").textContent = `${STATE.gSearchHits.length} 条结果 (${d.elapsed_ms}ms)`;
-    renderGlobalSearchResults();
-  }, 110);
-}
-
-function renderGlobalSearchResults() {
-  const box = document.getElementById("globalSearchResults");
-  const hits = STATE.gSearchHits;
-  if (!hits.length) {
-    box.innerHTML = `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">未找到匹配的文档或正文段落</div>`;
-    return;
-  }
-  box.innerHTML = hits.map((h, idx) => `
-    <div class="gsearch-item ${idx === STATE.gSearchIdx ? "active" : ""}" onclick="jumpToSearchHit(${idx})">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <b style="font-size:13.5px;color:var(--text-primary);">${h.match_type === "title" ? "📄 " : "🔎 "}${escHtml(h.name)}</b>
-        <span style="font-size:11px;color:var(--qq-blue);background:var(--qq-blue-soft);padding:1px 7px;border-radius:99px;font-weight:600;">${escHtml(h.category_label)} · 第 ${h.line_no} 行</span>
-      </div>
-      <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(h.snippet || h.rel_path)}</div>
-    </div>
-  `).join("");
-}
-
-async function jumpToSearchHit(idx) {
-  const hit = STATE.gSearchHits[idx];
-  if (!hit) return;
-  closeGlobalSearchModal();
-  switchBlock("block3");
-  await openWorkspaceDoc(hit.rel_path, { jumpToLine: hit.line_no || 1 });
-}
-
-document.getElementById("globalSearchInput")?.addEventListener("keydown", (e) => {
-  if (!STATE.gSearchHits.length) return;
-  if (e.key === "ArrowDown") {
-    e.preventDefault();
-    STATE.gSearchIdx = (STATE.gSearchIdx + 1) % STATE.gSearchHits.length;
-    renderGlobalSearchResults();
-  } else if (e.key === "ArrowUp") {
-    e.preventDefault();
-    STATE.gSearchIdx = (STATE.gSearchIdx - 1 + STATE.gSearchHits.length) % STATE.gSearchHits.length;
-    renderGlobalSearchResults();
-  } else if (e.key === "Enter") {
-    e.preventDefault();
-    jumpToSearchHit(STATE.gSearchIdx);
-  }
-});
-
-async function toggleB3RefDrawer() {
-  const dr = document.getElementById("b3RefDrawer");
-  const rf = document.getElementById("b3RefFrame");
-  const open = dr.classList.toggle("open");
-  if (open) {
-    if (!STATE.lastRenderedHtml && STATE.activeSession) {
-      await refreshB2Preview();
-    } else if (rf && STATE.lastRenderedHtml) {
-      rf.srcdoc = STATE.lastRenderedHtml;
-    }
-  } else if (rf) {
-    rf.removeAttribute("srcdoc");
-    rf.src = "about:blank";
-  }
-}
-
-async function syncPCStatesFromQQ() {
-  const r = await fetch("/api/workspace/sync-pc-states", { method: "POST" });
-  const d = await r.json();
-  if (!d.ok) { showToast(d.error); return; }
-  STATE.currentModule = "characters";
-  await loadWorkspaceTree();
-  await openWorkspaceDoc(d.rel_path);
-  showToast(`已同步 ${d.count} 名角色的实时群名片血条`);
-}
-
-async function jumpToWikiEntry(keyword) {
-  for (const m of STATE.workspaceModules) {
-    for (const f of m.files || []) {
-      const stem = f.name.replace(/\.md$/i, "");
-      if (stem.includes(keyword) || keyword.includes(stem)) {
-        await openWorkspaceDoc(f.rel_path);
-        return;
-      }
-    }
-  }
-  showToast(`未找到「${keyword}」，已为你准备新建词条`);
-  STATE.currentDocIsRichHtml = false;
-  document.getElementById("b3DocPathInput").value = `lore/${keyword}.md`;
-  document.getElementById("b3Editor").value = `# ${keyword}\n\n`;
-  applyB3ViewVisibility();
-  onEditorInput();
-}
 
 window.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
@@ -2713,7 +944,7 @@ window.addEventListener("keydown", (e) => {
       toggleB3Sidebar();
     }
   } else if (e.key === "Escape") {
-    closeGlobalSearchModal();
+    document.getElementById("globalSearchModal")?.classList.remove("open");
     const pop = document.getElementById("gmDicePopover");
     if (pop && pop.style.display !== "none") {
       toggleGmDicePopover();
@@ -2721,1153 +952,6 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// ==================== [SECTION 4 · 板块四] Log Mount Bar, Categorized Worldbooks & Dual-Engine AI (对应 backend/block4_ai_routes.py) ====================
-async function loadLogMountOptions() {
-  try {
-    const r = await fetch("/api/logs/mount-options");
-    const d = await r.json();
-    if (!d.ok) return;
-    STATE.logMountOptions = d;
-    renderLogMountBar();
-  } catch (_e) {}
-}
-
-function getAllSelectableLogItems() {
-  const opts = STATE.logMountOptions || {};
-  const list = [];
-  if (opts.active) {
-    list.push({ ref: "active", group: "实时提取与缓存", label: opts.active.label });
-  } else {
-    list.push({ ref: "active", group: "实时提取与缓存", label: "当前实时提取的群聊记录（尚未提取）" });
-  }
-  (opts.history || []).forEach(h => list.push({ ref: h.ref, group: "实时提取与缓存", label: h.label }));
-  (opts.workspace_logs || []).forEach(w => list.push({ ref: w.ref, group: "工作台归档 Log (logs/)", label: w.label }));
-  (opts.uploaded_logs || []).forEach(u => list.push({ ref: u.ref, group: "外部上传 Log", label: u.label }));
-  return list;
-}
-
-function renderLogMountBar() {
-  const sel = document.getElementById("b4PrimaryLogSelect");
-  const multiBox = document.getElementById("b4MultiLogCheckList");
-  if (!sel) return;
-  const allItems = getAllSelectableLogItems();
-  const validRefs = new Set(allItems.map(i => i.ref));
-  if (!validRefs.has(STATE.primaryLogRef)) {
-    // If active session isn't loaded yet, but there is an archived workspace log, keep "active" unless user picks one
-    STATE.primaryLogRef = "active";
-  }
-
-  const byGroup = {};
-  allItems.forEach(it => {
-    (byGroup[it.group] = byGroup[it.group] || []).push(it);
-  });
-
-  sel.innerHTML = Object.entries(byGroup).map(([gName, items]) => `
-    <optgroup label="${escHtml(gName)}">
-      ${items.map(it => `<option value="${escHtml(it.ref)}" ${it.ref === STATE.primaryLogRef ? "selected" : ""}>${escHtml(it.label)}</option>`).join("")}
-    </optgroup>
-  `).join("");
-
-  if (multiBox) {
-    const extraCandidates = allItems.filter(it => it.ref !== STATE.primaryLogRef && !(it.ref === "active" && !STATE.activeSession));
-    multiBox.innerHTML = extraCandidates.length
-      ? extraCandidates.map(it => {
-          const ck = STATE.extraLogRefs.has(it.ref);
-          return `
-            <div class="lib-check-row">
-              <label>
-                <input type="checkbox" ${ck ? "checked" : ""} onchange="toggleExtraLogRef('${it.ref.replace(/'/g, "\\'")}', this.checked)" />
-                <span>${escHtml(it.label)}</span>
-              </label>
-            </div>`;
-        }).join("")
-      : `<div style="color:var(--text-muted);padding:4px 0;">提取或导出更多场次 Log 后可在此多选跨场对比</div>`;
-  }
-
-  const mBtn = document.getElementById("b4MultiLogToggleBtn");
-  if (mBtn) {
-    const exCnt = STATE.extraLogRefs.size;
-    mBtn.textContent = exCnt > 0 ? `+多份(${exCnt})` : "+多份";
-    mBtn.style.color = exCnt > 0 ? "var(--qq-blue)" : "";
-  }
-  updateComposerMountHint();
-}
-
-function onPrimaryLogSelectChange() {
-  const val = document.getElementById("b4PrimaryLogSelect").value;
-  STATE.primaryLogRef = val;
-  STATE.extraLogRefs.delete(val);
-  if (!STATE.ctxQQ) {
-    STATE.ctxQQ = true;
-  }
-  renderLogMountBar();
-  renderCtxPills();
-}
-
-function toggleMultiLogDrawer() {
-  document.getElementById("b4MultiLogDrawer").classList.toggle("open");
-}
-
-function toggleExtraLogRef(ref, checked) {
-  if (checked) STATE.extraLogRefs.add(ref);
-  else STATE.extraLogRefs.delete(ref);
-  renderLogMountBar();
-}
-
-function clearExtraMountedLogs() {
-  STATE.extraLogRefs.clear();
-  renderLogMountBar();
-}
-
-function getEffectiveSelectedLogRefs() {
-  if (!STATE.ctxQQ) return [];
-  const refs = [];
-  if (STATE.primaryLogRef === "active") {
-    if (STATE.activeSession) refs.push("active");
-  } else if (STATE.primaryLogRef) {
-    refs.push(STATE.primaryLogRef);
-  }
-  STATE.extraLogRefs.forEach(r => {
-    if (!refs.includes(r)) refs.push(r);
-  });
-  return refs;
-}
-
-function getLogRefShortLabel(ref) {
-  if (ref === "active") return STATE.activeSession ? `实时:${STATE.activeSession.chat_name}` : "";
-  if (ref.startsWith("ws:")) return ref.slice(3).replace(/^logs\//, "");
-  const found = getAllSelectableLogItems().find(i => i.ref === ref);
-  return found ? found.label.split(" (")[0] : ref;
-}
-
-function toggleCtxPill(which) {
-  if (which === "qq") STATE.ctxQQ = !STATE.ctxQQ;
-  if (which === "imgs") STATE.ctxImgs = !STATE.ctxImgs;
-  if (which === "md") STATE.ctxMd = !STATE.ctxMd;
-  renderCtxPills();
-}
-
-function renderCtxPills() {
-  const pQQ = document.getElementById("pillQQLog");
-  const pIm = document.getElementById("pillQQImgs");
-  const pMd = document.getElementById("pillActiveMd");
-  const logBar = document.getElementById("b4LogMountBar");
-  pQQ.classList.toggle("on", STATE.ctxQQ);
-  pQQ.textContent = (STATE.ctxQQ ? "✓ " : "+ ") + "挂载Log";
-  pIm.classList.toggle("on", STATE.ctxImgs);
-  pIm.textContent = (STATE.ctxImgs ? "✓ " : "+ ") + "群图识图";
-  pMd.classList.toggle("on", STATE.ctxMd);
-  pMd.textContent = (STATE.ctxMd ? "✓ " : "+ ") + "当前文档";
-  if (logBar) logBar.classList.toggle("disabled", !STATE.ctxQQ);
-  updateComposerMountHint();
-}
-
-function updateComposerMountHint() {
-  const parts = [];
-  const logRefs = getEffectiveSelectedLogRefs();
-  if (logRefs.length === 1) {
-    const lb = getLogRefShortLabel(logRefs[0]);
-    if (lb) parts.push(`Log(${lb})`);
-  } else if (logRefs.length > 1) {
-    parts.push(`Log×${logRefs.length}份`);
-  }
-  if (STATE.ctxImgs && STATE.activeSession) parts.push("群原图");
-  if (STATE.ctxMd && !STATE.currentDocIsRichHtml && document.getElementById("b3DocPathInput").value) parts.push("当前文档");
-  const libCnt = STATE.checkedUploads.size + STATE.checkedWorkspacePaths.size;
-  if (libCnt > 0) parts.push(`世界书/资料×${libCnt}`);
-  document.getElementById("libCountBadge").textContent = libCnt > 0 ? `(${libCnt})` : "";
-  document.getElementById("pillLibrary").classList.toggle("on", libCnt > 0);
-  document.getElementById("composerMountHint").textContent = parts.length ? `已挂载：${parts.join(" · ")}` : "未挂载额外资料（纯对话）";
-}
-
-function toggleLibraryDrawer() {
-  document.getElementById("b4LibraryDrawer").classList.toggle("open");
-}
-
-(function initUploadDropzone() {
-  const dz = document.getElementById("b4Dropzone");
-  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
-  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-  dz.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dz.classList.remove("dragover");
-    if (e.dataTransfer.files && e.dataTransfer.files.length) handleUploadFiles(e.dataTransfer.files);
-  });
-})();
-
-async function loadUploads() {
-  const r = await fetch("/api/uploads");
-  const d = await r.json();
-  if (d.ok) {
-    STATE.uploads = d.uploads || [];
-    renderUploadedList();
-  }
-}
-
-async function handleUploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
-  const fd = new FormData();
-  for (const f of fileList) fd.append("files", f);
-  showToast(`正在解析 ${fileList.length} 份文件...`);
-  const r = await fetch("/api/uploads", { method: "POST", body: fd });
-  const d = await r.json();
-  if (!d.ok) { showToast("解析失败：" + d.error); return; }
-  STATE.uploads = d.uploads || [];
-  (d.added || []).forEach(u => STATE.checkedUploads.add(u.id));
-  renderUploadedList();
-  await loadLogMountOptions();
-  updateComposerMountHint();
-  showToast(`已解析并挂载 ${(d.added || []).length} 份资料`);
-}
-
-function renderB4LoreQuickList() {
-  const box = document.getElementById("b4LoreQuickList");
-  if (!box) return;
-  const loreMod = STATE.workspaceModules.find(m => m.id === "lore");
-  const ruleMod = STATE.workspaceModules.find(m => m.id === "rulebooks");
-  const clocksMod = STATE.workspaceModules.find(m => m.id === "clocks");
-  const customMods = STATE.workspaceModules.filter(m => !m.builtin);
-  const loreFiles = loreMod?.files || [];
-  const ruleFiles = ruleMod?.files || [];
-  const clockFiles = clocksMod?.files || [];
-
-  // Group worldbook (`lore/`), rulebooks (`rulebooks/`), clocks & custom category files by folder!
-  const groups = {};
-  const loreTitle = loreMod?.label || "世界书";
-  loreFiles.forEach(f => {
-    const gKey = f.sub_dir ? `📁 ${loreTitle} / ${f.sub_dir}` : `🌍 ${loreTitle}`;
-    (groups[gKey] = groups[gKey] || []).push(f);
-  });
-  const ruleTitle = ruleMod?.label || "规则书资料";
-  ruleFiles.forEach(f => {
-    const gKey = f.sub_dir ? `📘 ${ruleTitle} / ${f.sub_dir}` : `📘 ${ruleTitle}`;
-    (groups[gKey] = groups[gKey] || []).push(f);
-  });
-  if (clockFiles.length) {
-    groups[`⏳ ${clocksMod?.label || "命刻与伏笔"}`] = clockFiles;
-  }
-  customMods.forEach(cm => {
-    (cm.files || []).forEach(f => {
-      const gKey = f.sub_dir ? `📁 ${cm.label} / ${f.sub_dir}` : `📚 ${cm.label}`;
-      (groups[gKey] = groups[gKey] || []).push(f);
-    });
-  });
-
-  const entries = Object.entries(groups);
-  STATE._b4AllLoreGroupKeys = entries.map(([k]) => k);
-  if (!entries.length) {
-    box.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:4px 0;">暂无世界书或规则资料，可在左侧「写作」创建文件夹与词条</div>`;
-    return;
-  }
-
-  box.innerHTML = entries.map(([gTitle, gFiles]) => {
-    const isCollapsed = STATE.collapsedB4LoreGroups.has(gTitle);
-    const arrow = isCollapsed ? "▸" : "▾";
-    const checkedCnt = gFiles.filter(f => STATE.checkedWorkspacePaths.has(f.rel_path)).length;
-    const allChecked = gFiles.length > 0 && checkedCnt === gFiles.length;
-    const pathsJson = escHtml(JSON.stringify(gFiles.map(f => f.rel_path)));
-    const escKey = gTitle.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    const rows = isCollapsed ? "" : gFiles.map(f => {
-      const ck = STATE.checkedWorkspacePaths.has(f.rel_path);
-      return `
-        <div class="lib-check-row" style="padding:3px 2px;">
-          <label>
-            <input type="checkbox" ${ck ? "checked" : ""} data-doc-rel="${escHtml(f.rel_path)}" onchange="toggleWorkspaceCtx(this.dataset.docRel, this.checked)" />
-            <span>${escHtml(f.name)}</span>
-          </label>
-        </div>`;
-    }).join("");
-    return `
-      <div class="lore-folder-group">
-        <div class="lore-folder-head" style="cursor:pointer;user-select:none;" data-lore-group="${escHtml(gTitle)}" onclick="toggleB4LoreGroupCollapse(this.dataset.loreGroup)" title="点击收起或展开此文件夹">
-          <span style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-            <span style="font-size:11px;color:var(--text-muted);width:10px;display:inline-block;">${arrow}</span>
-            <span>${escHtml(gTitle)} (${checkedCnt ? `${checkedCnt}/` : ""}${gFiles.length})</span>
-          </span>
-          <label onclick="event.stopPropagation()" style="font-weight:500;color:var(--qq-blue);cursor:pointer;display:flex;align-items:center;gap:4px;flex-shrink:0;">
-            <input type="checkbox" ${allChecked ? "checked" : ""} data-paths="${pathsJson}" onchange="toggleWholeLoreFolder(JSON.parse(this.dataset.paths), this.checked)" />
-            <span>整夹挂载</span>
-          </label>
-        </div>
-        ${rows}
-      </div>`;
-  }).join("");
-}
-
-function toggleB4LoreGroupCollapse(groupKey) {
-  if (STATE.collapsedB4LoreGroups.has(groupKey)) STATE.collapsedB4LoreGroups.delete(groupKey);
-  else STATE.collapsedB4LoreGroups.add(groupKey);
-  renderB4LoreQuickList();
-}
-
-function toggleCollapseAllB4LoreGroups() {
-  const keys = STATE._b4AllLoreGroupKeys || [];
-  if (!keys.length) return;
-  const allCollapsed = keys.every(k => STATE.collapsedB4LoreGroups.has(k));
-  if (allCollapsed) {
-    STATE.collapsedB4LoreGroups.clear();
-  } else {
-    keys.forEach(k => STATE.collapsedB4LoreGroups.add(k));
-  }
-  renderB4LoreQuickList();
-}
-
-function toggleWholeLoreFolder(relPaths, checked) {
-  (relPaths || []).forEach(rp => {
-    if (checked) STATE.checkedWorkspacePaths.add(rp);
-    else STATE.checkedWorkspacePaths.delete(rp);
-  });
-  renderB4LoreQuickList();
-  updateComposerMountHint();
-}
-
-function toggleWorkspaceCtx(relPath, checked) {
-  if (checked) STATE.checkedWorkspacePaths.add(relPath);
-  else STATE.checkedWorkspacePaths.delete(relPath);
-  renderB4LoreQuickList();
-  updateComposerMountHint();
-}
-
-function renderUploadedList() {
-  const box = document.getElementById("b4UploadedList");
-  box.innerHTML = STATE.uploads.map(u => {
-    const ck = STATE.checkedUploads.has(u.id);
-    let kindTag = "外部文档";
-    if (u.is_cloud_doc) {
-      const layerBadge = (u.layer_count > 1 || u.page_count > 1) ? `·${u.layer_count || 1}层${u.page_count || 1}页` : "";
-      kindTag = `${u.platform_label || "云文档"}${layerBadge}`;
-    } else if (u.doc_kind === "pdf_rulebook") {
-      kindTag = `PDF(${u.page_count}页)`;
-    } else if (u.doc_kind === "xlsx_sheet") {
-      kindTag = "Excel角色卡";
-    }
-    const cloudActions = u.is_cloud_doc
-      ? `<button class="btn-ghost" style="height:22px;padding:0 5px;font-size:11.5px;color:var(--green);" title="从原分享链接一键重新拉取最新改动（若已绑定世界书将同步刷新）" onclick="refreshCloudDocInPlace('${u.id}')">🔄刷新</button>` +
-        `<button class="btn-ghost" style="height:22px;padding:0 5px;font-size:11.5px;color:var(--qq-blue);" title="按云文档多层目录结构转存到左侧【世界书】文件夹" onclick="syncCloudDocToWorldbook('${u.id}')">${u.worldbook_folder ? "已存世界书" : "存世界书"}</button>`
-      : "";
-    return `
-      <div class="lib-check-row">
-        <label title="${escHtml(u.source_url || u.file_name)}">
-          <input type="checkbox" ${ck ? "checked" : ""} onchange="toggleCheckUpload('${u.id}', this.checked)" />
-          <span>[${escHtml(kindTag)}] ${escHtml(u.file_name)}</span>
-        </label>
-        <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-          ${cloudActions}
-          <button class="btn-ghost" style="height:22px;padding:0 6px;color:var(--text-muted);" onclick="deleteUpload('${u.id}')">移除</button>
-        </div>
-      </div>`;
-  }).join("");
-}
-
-function detectSharePlatformPreview(raw) {
-  const txt = (raw || "").trim();
-  if (!txt) return "";
-  const urlMatch = txt.match(/https?:\/\/[^\s<>"'“”‘’）】》\]]+/i);
-  if (!urlMatch) return "未检测到 http/https 链接";
-  const allUrls = txt.match(/https?:\/\/[^\s<>"'“”‘’）】》\]]+/gi) || [];
-  const u = urlMatch[0].toLowerCase();
-  let plat = "在线云文档";
-  if (u.includes("docs.qq.com/aio/")) plat = "腾讯多层智能文档";
-  else if (u.includes("docs.qq.com/sheet/") || u.includes("docs.qq.com/smartsheet/")) plat = "腾讯在线表格";
-  else if (u.includes("docs.qq.com/")) plat = "腾讯在线文档";
-  else if (u.includes("feishu.cn/") || u.includes("larksuite.com/")) plat = u.includes("/wiki/") ? "飞书多页知识库" : "飞书云文档";
-  else if (u.includes("kdocs.cn/") || u.includes("wps.cn/")) plat = "金山 WPS 云文档";
-  else if (u.includes("yuque.com/")) plat = "语雀知识库";
-  else if (u.includes("notion.site/") || u.includes("notion.so/")) plat = "Notion 云文档";
-  else if (u.includes("shimo.im/")) plat = "石墨文档";
-  else if (u.includes("docs.google.com/spreadsheets/")) plat = "Google Sheets";
-  else if (u.includes("docs.google.com/")) plat = "Google Docs";
-  else if (u.includes("weizaima.com/")) plat = "海豹在线跑团 Log";
-
-  const titleM = txt.match(/【[^】]{1,24}】\s*([^\r\n]+)/);
-  let titlePart = "";
-  if (titleM) {
-    const tClean = titleM[1].replace(/https?:\/\/\S+/gi, "").trim();
-    if (tClean) titlePart = `《${tClean.slice(0, 22)}》`;
-  }
-  const multiSuffix = allUrls.length > 1 ? ` 等 ${allUrls.length} 条链接` : "";
-  return `已识别：${plat}${titlePart}${multiSuffix}`;
-}
-
-function onCloudShareInputPreview() {
-  const inp = document.getElementById("cloudShareInput");
-  const hint = document.getElementById("cloudDetectHint");
-  if (inp && hint) {
-    hint.textContent = detectSharePlatformPreview(inp.value);
-  }
-}
-
-function openCloudDocModal() {
-  const modal = document.getElementById("cloudDocModal");
-  if (!modal) return;
-  const st = document.getElementById("cloudImportStatusBox");
-  st.style.display = "none";
-  st.textContent = "";
-  document.getElementById("cloudSubmitBtn").disabled = false;
-  document.getElementById("cloudSubmitBtn").textContent = "解析并挂载至 AI";
-  modal.classList.add("open");
-  onCloudShareInputPreview();
-  setTimeout(() => document.getElementById("cloudShareInput")?.focus(), 40);
-}
-
-function closeCloudDocModal() {
-  document.getElementById("cloudDocModal")?.classList.remove("open");
-}
-
-async function submitCloudDocImport() {
-  const rawText = (document.getElementById("cloudShareInput").value || "").trim();
-  if (!rawText) {
-    showToast("请先粘贴云文档分享信息或链接");
-    return;
-  }
-  const crawlLayers = document.getElementById("cloudCrawlLayers").checked;
-  const localizeImages = document.getElementById("cloudLocalizeImgs") ? document.getElementById("cloudLocalizeImgs").checked : true;
-  const syncWb = document.getElementById("cloudSyncWorldbook").checked;
-  const wbFolder = (document.getElementById("cloudWbFolderInput").value || "").trim();
-
-  const btn = document.getElementById("cloudSubmitBtn");
-  const st = document.getElementById("cloudImportStatusBox");
-  btn.disabled = true;
-  btn.textContent = "正在读取云文档...";
-  st.style.display = "block";
-  st.style.background = "var(--qq-blue-soft)";
-  st.style.color = "#005bb5";
-  st.textContent = crawlLayers
-    ? "正在打开分享链接并递归遍历多层嵌套子页面与表格，请稍候（通常需 3~10 秒）..."
-    : "正在读取云文档分享内容，请稍候...";
-
-  try {
-    const r = await fetch("/api/cloud-docs/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        share_text: rawText,
-        crawl_layers: crawlLayers,
-        localize_images: localizeImages,
-        sync_to_worldbook: syncWb,
-        worldbook_folder: wbFolder,
-      }),
-    });
-    const d = await r.json();
-    if (!d.ok) {
-      st.style.background = "#fef2f2";
-      st.style.color = "#b91c1c";
-      st.textContent = "导入未成功：" + (d.error || "未知错误");
-      btn.disabled = false;
-      btn.textContent = "重试导入";
-      return;
-    }
-
-    STATE.uploads = d.uploads || [];
-    const added = d.added || [];
-    added.forEach(u => {
-      if (u.doc_kind === "cloud_trpg_log") {
-        STATE.primaryLogRef = `up:${u.id}`;
-        STATE.ctxQQ = true;
-      } else {
-        STATE.checkedUploads.add(u.id);
-      }
-    });
-
-    renderUploadedList();
-    renderCtxPills();
-    await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
-    updateComposerMountHint();
-
-    document.getElementById("b4LibraryDrawer").classList.add("open");
-    document.getElementById("cloudShareInput").value = "";
-    document.getElementById("cloudDetectHint").textContent = "";
-    closeCloudDocModal();
-
-    if (added.length === 1) {
-      const u0 = added[0];
-      const wbMsg = (d.worldbook_synced && d.worldbook_synced.length)
-        ? `，并已同步 ${d.worldbook_synced[0].file_count} 篇词条至世界书`
-        : "";
-      showToast(`已导入《${u0.file_name}》（${u0.layer_count || 1}层/${u0.page_count || 1}页，${u0.char_count}字）并自动挂载${wbMsg}！`);
-    } else {
-      showToast(`成功导入并挂载 ${added.length} 份云文档！`);
-    }
-  } catch (err) {
-    st.style.background = "#fef2f2";
-    st.style.color = "#b91c1c";
-    st.textContent = "请求异常：" + err;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "解析并挂载至 AI";
-  }
-}
-
-async function syncCloudDocToWorldbook(docId) {
-  showToast("正在按云文档多层结构转存至左侧世界书...");
-  const r = await fetch("/api/cloud-docs/sync-worldbook", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ doc_id: docId }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("转存失败：" + d.error);
-    return;
-  }
-  STATE.uploads = d.uploads || STATE.uploads;
-  renderUploadedList();
-  await loadWorkspaceTree();
-  showToast(`已按多层结构生成世界书：${d.worldbook.folder_rel}（共 ${d.worldbook.file_count} 篇）`);
-}
-
-async function refreshCloudDocInPlace(docId) {
-  showToast("🔄 正在从原链接增量拉取最新云文档内容...");
-  const r = await fetch("/api/cloud-docs/refresh", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ doc_id: docId }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("云文档刷新失败：" + d.error);
-    return;
-  }
-  STATE.uploads = d.uploads || STATE.uploads;
-  renderUploadedList();
-  await loadWorkspaceTree();
-  const deltaStr = d.char_delta ? `（字数变动 ${d.char_delta > 0 ? "+" : ""}${d.char_delta}）` : "";
-  const wbStr = d.worldbook_synced ? `，并已同步刷新世界书 ${d.worldbook_synced.file_count} 篇` : "";
-  showToast(`✓ 已刷新《${d.updated.file_name}》${deltaStr}${wbStr}！`);
-}
-
-// Pain point #10: Jump directly to cited PDF page in Block 3 viewer
-async function jumpToPdfCitation(pdfName, pageNum) {
-  const r = await fetch(`/api/pdf/locate?name=${encodeURIComponent(pdfName)}`);
-  const d = await r.json();
-  if (!d.ok) {
-    showToast(d.error || `未找到引用的 PDF《${pdfName}》`);
-    return;
-  }
-  switchBlock("block3");
-  if (d.source === "workspace" && d.rel_path) {
-    await openWorkspaceDoc(d.rel_path, { pdfPage: pageNum });
-    showToast(`📘 已翻开《${d.name}》第 ${pageNum} 页`);
-    return;
-  }
-  // Uploaded raw PDF (`uploads_raw/`) -> open straight inside `#b3RichDocFrame`!
-  STATE.b3ChronicleOpen = false;
-  STATE.currentDocIsRichHtml = true;
-  STATE.currentDocPath = d.name;
-  document.getElementById("b3DocPathInput").value = `[上传规则书] ${d.name} (P.${pageNum})`;
-  document.getElementById("b3Editor").style.display = "none";
-  document.getElementById("b3WysiwygEditor").style.display = "none";
-  document.getElementById("b3Preview").style.display = "none";
-  document.getElementById("b3ChroniclePane").style.display = "none";
-  document.getElementById("b3TocPanel").style.display = "none";
-  document.getElementById("b3FormatBar").style.display = "none";
-  document.getElementById("b3ModeSegmented").style.visibility = "hidden";
-  document.getElementById("b3SaveBtn").style.display = "none";
-  document.getElementById("b3RichDocBanner").style.display = "flex";
-  const richFrame = document.getElementById("b3RichDocFrame");
-  richFrame.style.display = "block";
-  richFrame.src = `${d.pdf_url}#page=${pageNum}`;
-  document.getElementById("b3SaveHint").textContent = `PDF 规则书定位 · 第 ${pageNum} 页`;
-  showToast(`📘 已翻开上传规则书《${d.name}》第 ${pageNum} 页`);
-}
-
-function toggleCheckUpload(id, checked) {
-  if (checked) STATE.checkedUploads.add(id);
-  else STATE.checkedUploads.delete(id);
-  updateComposerMountHint();
-}
-
-async function deleteUpload(id) {
-  STATE.checkedUploads.delete(id);
-  const r = await fetch(`/api/uploads/${encodeURIComponent(id)}`, { method: "DELETE" });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.uploads = d.uploads || [];
-    renderUploadedList();
-    updateComposerMountHint();
-  }
-}
-
-// 4-Tier Zero-Barrier AI Connection Wizard & Chat Streaming
-function renderAiPresetCards(activeProvider) {
-  const grid = document.getElementById("aiPresetCardsGrid");
-  if (!grid || !STATE.agyConfig) return;
-  const presets = STATE.agyConfig.provider_presets || {};
-  const savedProviders = new Set(STATE.agyConfig.providers_with_saved_keys || []);
-  const order = [
-    "zhipu",
-    "siliconflow",
-    "deepseek_api",
-    "deepseek_harness",
-    "antigravity_desktop",
-    "kimi",
-    "qwen",
-    "doubao",
-    "ollama_local",
-    "lmstudio_local",
-    "gemini",
-    "openai_compat",
-  ];
-  grid.innerHTML = order.filter(k => presets[k]).map(pid => {
-    const p = presets[pid];
-    const isAct = pid === activeProvider;
-    const hasSaved = savedProviders.has(pid) || (pid === "antigravity_desktop" && STATE.agyConfig.ls_alive);
-    return `
-      <button type="button" class="ai-preset-card ${isAct ? "active" : ""}" onclick="selectAiPresetCard('${pid}')">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-          <b style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(p.label.split("（")[0])}</b>
-          <span class="ai-preset-badge">${hasSaved ? "已就绪" : escHtml(p.badge || "")}</span>
-        </div>
-        <span style="font-size:10.5px;color:var(--text-muted);line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${escHtml(p.free_tip || "")}</span>
-      </button>`;
-  }).join("");
-}
-
-function selectAiPresetCard(pid) {
-  const sel = document.getElementById("cfgProvider");
-  if (sel) sel.value = pid;
-  onProviderChange(true);
-}
-
-async function sniffLocalAiEnvironments(toastIt) {
-  const banner = document.getElementById("aiLocalDetectBanner");
-  try {
-    const r = await fetch("/api/agy/detect-local");
-    const d = await r.json();
-    if (!d.ok) return;
-    const found = [];
-    if (d.antigravity_desktop && d.antigravity_desktop.available) found.push("反重力客户端(免Key)");
-    if (d.deepseek_harness && d.deepseek_harness.user_logged_in) found.push("DeepSeek Harness(~/.dsh已登录)");
-    if (d.ollama_local && d.ollama_local.available) found.push(`本地 Ollama(${(d.ollama_local.models || []).slice(0, 2).join(",") || "在线"})`);
-    if (d.lmstudio_local && d.lmstudio_local.available) found.push("本地 LM Studio");
-    if (banner) {
-      if (found.length) {
-        banner.style.display = "block";
-        banner.textContent = `✨ 已自动嗅探到本机可用免 Key 环境：${found.join(" · ")}`;
-      } else {
-        banner.style.display = "block";
-        banner.style.background = "var(--qq-blue-soft)";
-        banner.style.color = "var(--qq-blue)";
-        banner.textContent = "💡 本机未开启反重力或 Ollama：直接点选下方「智谱清言 GLM（永久免费）」或「硅基流动 / DeepSeek」粘贴 Key 即可秒连！";
-      }
-    }
-    if (toastIt) showToast(found.length ? `扫描到本机服务：${found.join("、")}` : "未检测到本机离线模型，推荐使用智谱免费 GLM 或 DeepSeek API");
-  } catch (_e) {}
-}
-
-async function loadAgyConfig() {
-  const r = await fetch("/api/agy/config");
-  const d = await r.json();
-  if (!d.ok) return;
-  STATE.agyConfig = d;
-  updateAgyBadge(d);
-  document.getElementById("cfgProvider").value = d.provider || "antigravity_desktop";
-  document.getElementById("cfgModel").value = d.model || "flash";
-  document.getElementById("cfgBaseUrl").value = d.base_url || "";
-  if (document.getElementById("cfgDshProvider")) {
-    document.getElementById("cfgDshProvider").value = d.dsh_provider || "deepseek-official";
-    document.getElementById("cfgDshEffort").value = d.dsh_reasoning_effort || "medium";
-    document.getElementById("dshExtraFields").style.display = d.provider === "deepseek_harness" ? "block" : "none";
-    document.getElementById("dshRuntimeStatusLine").textContent = d.dsh_installed
-      ? `✓ 已内置官方 DeepSeek Harness Windows 原生运行时 (dsh v${d.dsh_version || "0.2.3"})${d.dsh_user_login ? " · 已检测到 ~/.dsh 登录态" : ""}`
-      : "⚠ 未检测到 deepseek-harness-sdk 运行时（可改选「DeepSeek 官方 API」纯 HTTP 直连，无需运行时！）";
-  }
-  document.getElementById("cfgKeyMaskHint").textContent = d.masked_key ? `已保存密钥 (${d.masked_key})` : "";
-  renderAiPresetCards(d.provider);
-  syncApplyKeyLinkUI(d.provider);
-}
-
-function syncApplyKeyLinkUI(providerId) {
-  const presets = (STATE.agyConfig && STATE.agyConfig.provider_presets) || {};
-  const p = presets[providerId] || {};
-  const linkEl = document.getElementById("cfgApplyKeyLink");
-  if (linkEl) {
-    if (p.apply_url) {
-      linkEl.href = p.apply_url;
-      linkEl.style.display = "inline";
-      linkEl.textContent = p.needs_key ? `🎁 去「${p.label.split("（")[0]}」官网获取免费额度 / API Key ↗` : `查看官网说明 ↗`;
-    } else {
-      linkEl.style.display = "none";
-    }
-  }
-}
-
-function updateAgyBadge(d) {
-  const badge = document.getElementById("agyKeyBadge");
-  const tabAgy = document.getElementById("engTabAgy");
-  const tabDsh = document.getElementById("engTabDsh");
-  if (tabAgy && tabDsh) {
-    const isDs = d.provider === "deepseek_harness" || d.provider === "deepseek_api";
-    tabAgy.classList.toggle("active", !isDs);
-    tabDsh.classList.toggle("active", isDs);
-    if (!isDs && d.provider !== "antigravity_desktop") {
-      const shortLbl = ((d.provider_presets && d.provider_presets[d.provider]?.label) || d.provider).split("（")[0].slice(0, 5);
-      tabAgy.textContent = shortLbl;
-    } else {
-      tabAgy.textContent = "反重力";
-    }
-  }
-
-  if (d.provider === "antigravity_desktop") {
-    if (d.ls_alive) {
-      badge.textContent = `● 本地直连 (${d.model || "flash"})`;
-      badge.style.color = "var(--green)";
-      badge.style.background = "var(--green-soft)";
-    } else {
-      badge.textContent = "● 点此选免费AI";
-      badge.style.color = "var(--amber)";
-      badge.style.background = "var(--amber-soft)";
-    }
-  } else if (d.has_api_key || d.provider === "ollama_local" || d.provider === "lmstudio_local") {
-    badge.textContent = `● ${d.model || "已就绪"}`;
-    badge.style.color = "var(--green)";
-    badge.style.background = "var(--green-soft)";
-  } else {
-    badge.textContent = "● 点此填Key激活";
-    badge.style.color = "var(--amber)";
-    badge.style.background = "var(--amber-soft)";
-  }
-}
-
-async function quickSwitchEngine(targetProvider) {
-  const cur = STATE.agyConfig && STATE.agyConfig.provider;
-  let nextProv = targetProvider;
-  if (targetProvider === "antigravity_desktop" && STATE.agyConfig && !STATE.agyConfig.ls_alive) {
-    // If friend doesn't have Antigravity installed, open the 4-tier wizard directly!
-    openAgySettingsModal();
-    return;
-  }
-  if (targetProvider === "deepseek_harness" && STATE.agyConfig && !STATE.agyConfig.dsh_installed) {
-    nextProv = "deepseek_api";
-  }
-  const r = await fetch("/api/agy/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ provider: nextProv }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.agyConfig = d;
-    updateAgyBadge(d);
-    if (!d.has_api_key && nextProv !== "antigravity_desktop") {
-      showToast("请粘贴 API Key（或点选智谱免费 GLM）即可激活连接");
-      openAgySettingsModal();
-    } else {
-      showToast(`已切换至 ${d.provider_label || nextProv}`);
-    }
-  }
-}
-
-function openAgySettingsModal() {
-  loadAgyConfig();
-  sniffLocalAiEnvironments(false);
-  document.getElementById("cfgApiKey").value = "";
-  const resBox = document.getElementById("agyConnTestResult");
-  if (resBox) resBox.style.display = "none";
-  document.getElementById("agySettingsModal").classList.add("open");
-}
-
-function closeAgySettingsModal() {
-  document.getElementById("agySettingsModal").classList.remove("open");
-}
-
-function onProviderChange(fromCard) {
-  const p = document.getElementById("cfgProvider").value;
-  const m = document.getElementById("cfgModel");
-  const bu = document.getElementById("cfgBaseUrl");
-  const dshBox = document.getElementById("dshExtraFields");
-  if (dshBox) dshBox.style.display = p === "deepseek_harness" ? "block" : "none";
-
-  const presets = (STATE.agyConfig && STATE.agyConfig.provider_presets) || {};
-  const meta = presets[p];
-  if (meta) {
-    if (meta.default_model) m.value = meta.default_model;
-    if (bu) bu.value = meta.base_url || "";
-  }
-  renderAiPresetCards(p);
-  syncApplyKeyLinkUI(p);
-  const resBox = document.getElementById("agyConnTestResult");
-  if (resBox) resBox.style.display = "none";
-  if (fromCard && meta && meta.needs_key) {
-    document.getElementById("cfgApiKey")?.focus();
-  }
-}
-
-async function testAgyConnectionNow() {
-  const btn = document.getElementById("btnTestAgyConn");
-  const box = document.getElementById("agyConnTestResult");
-  btn.disabled = true;
-  btn.textContent = "⏳ 正在连通测速...";
-  box.style.display = "block";
-  box.style.background = "var(--qq-blue-soft)";
-  box.style.color = "var(--qq-blue)";
-  box.textContent = "正在向目标模型发送极简握手测试并测量网络延迟...";
-  try {
-    const r = await fetch("/api/agy/test-connection", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: document.getElementById("cfgProvider").value,
-        model: document.getElementById("cfgModel").value.trim(),
-        base_url: document.getElementById("cfgBaseUrl").value.trim(),
-        api_key: document.getElementById("cfgApiKey").value.trim(),
-        dsh_provider: document.getElementById("cfgDshProvider")?.value,
-      }),
-    });
-    const d = await r.json();
-    if (d.ok) {
-      box.style.background = "var(--green-soft)";
-      box.style.color = "var(--green)";
-      box.textContent = `${d.diagnosis}（模型回复：「${d.reply_preview || "OK"}」）`;
-    } else {
-      box.style.background = "var(--red-soft)";
-      box.style.color = "var(--red)";
-      box.textContent = d.diagnosis || "连接未通过，请检查 API Key 或网络";
-    }
-  } catch (err) {
-    box.style.background = "var(--red-soft)";
-    box.style.color = "var(--red)";
-    box.textContent = "测速请求异常：" + err.message;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "⚡ 测试连接与延迟";
-  }
-}
-
-async function exportMountedPromptForWebAi() {
-  const ta = document.getElementById("b4ChatInput");
-  const selectedLogRefs = getEffectiveSelectedLogRefs();
-  const editorVal = STATE.currentDocIsRichHtml ? "" : document.getElementById("b3Editor").value;
-  showToast("📋 正在打包当前勾选的跑团 Log、世界书与提问...");
-  const r = await fetch("/api/agy/export-web-prompt", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      message: ta.value.trim(),
-      mount_qq_log: STATE.ctxQQ && selectedLogRefs.length > 0,
-      selected_log_refs: selectedLogRefs,
-      qq_log_version: document.getElementById("ctxQQLogVer").value,
-      mount_active_md: STATE.ctxMd && Boolean(editorVal.trim()),
-      active_md_title: document.getElementById("b3DocPathInput").value.trim(),
-      active_md_content: editorVal,
-      upload_ids: Array.from(STATE.checkedUploads),
-      workspace_paths: Array.from(STATE.checkedWorkspacePaths),
-    }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("打包失败：" + (d.error || "未知错误"));
-    return;
-  }
-  await navigator.clipboard.writeText(d.compiled_prompt || "");
-  const fileNote = d.saved_rel_path ? `（因超过 4.5 万字，同时已落盘至 ${d.saved_rel_path} 可直接作为附件拖进网页版 AI）` : "";
-  showToast(`📋 已打包 ${d.block_count} 份资料（共 ${d.char_count.toLocaleString()} 字）至剪贴板！可直接 Ctrl+V 粘贴到网页版 DeepSeek / 豆包 / Kimi${fileNote}`, 4800);
-}
-
-async function saveAgySettings() {
-  const r = await fetch("/api/agy/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      provider: document.getElementById("cfgProvider").value,
-      model: document.getElementById("cfgModel").value.trim(),
-      base_url: document.getElementById("cfgBaseUrl").value.trim(),
-      api_key: document.getElementById("cfgApiKey").value.trim(),
-      dsh_provider: document.getElementById("cfgDshProvider") ? document.getElementById("cfgDshProvider").value : undefined,
-      dsh_reasoning_effort: document.getElementById("cfgDshEffort") ? document.getElementById("cfgDshEffort").value : undefined,
-    }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.agyConfig = d;
-    updateAgyBadge(d);
-    closeAgySettingsModal();
-    showToast("引擎连接设置已保存");
-  }
-}
-
-async function resetAgyChat() {
-  await fetch("/api/agy/reset", { method: "POST" });
-  document.getElementById("b4ChatList").innerHTML = `
-    <div class="bubble-ai"><div class="md-prose"><p style="margin:0;">已开启新对话，上方已勾选的挂载资料仍保持自动同步。</p></div></div>
-  `;
-}
-
-function fillQuickPrompt(txt) {
-  const ta = document.getElementById("b4ChatInput");
-  ta.value = txt;
-  ta.focus();
-}
-
-document.getElementById("b4ChatInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-    sendAgyMessage();
-  }
-});
-
-async function sendAgyMessage() {
-  if (STATE.agyStreaming) return;
-  const ta = document.getElementById("b4ChatInput");
-  const msg = ta.value.trim();
-  if (!msg) return;
-  ta.value = "";
-  document.getElementById("b4LibraryDrawer").classList.remove("open");
-
-  const chatList = document.getElementById("b4ChatList");
-  const selectedLogRefs = getEffectiveSelectedLogRefs();
-  const mountQQ = STATE.ctxQQ && selectedLogRefs.length > 0;
-  const mountImgs = STATE.ctxImgs && Boolean(STATE.activeSession);
-  const editorVal = STATE.currentDocIsRichHtml ? "" : document.getElementById("b3Editor").value;
-  const mountMd = STATE.ctxMd && Boolean(editorVal.trim());
-  const uploadIds = Array.from(STATE.checkedUploads);
-  const wsPaths = Array.from(STATE.checkedWorkspacePaths);
-
-  const tags = [];
-  selectedLogRefs.forEach(ref => {
-    const lb = getLogRefShortLabel(ref);
-    if (lb) tags.push(lb);
-  });
-  if (mountImgs) tags.push("群原图");
-  if (mountMd) tags.push(document.getElementById("b3DocPathInput").value || "当前文档");
-  if (wsPaths.length) tags.push(`世界书×${wsPaths.length}`);
-  if (uploadIds.length) tags.push(`上传资料×${uploadIds.length}`);
-
-  const userDiv = document.createElement("div");
-  userDiv.className = "bubble-user";
-  userDiv.innerHTML = `
-    ${tags.length ? `<div class="u-tags">${tags.map(t => `<span class="u-tag">${escHtml(t)}</span>`).join("")}</div>` : ""}
-    <div style="white-space:pre-wrap;">${escHtml(msg)}</div>
-  `;
-  chatList.appendChild(userDiv);
-
-  const botDiv = document.createElement("div");
-  botDiv.className = "bubble-ai";
-  botDiv.innerHTML = `
-    <div class="thought-area"></div>
-    <div class="tools-area"></div>
-    <div class="md-prose reply-body"><span style="color:var(--text-muted);">正在思考...</span></div>
-    <div class="bubble-footer" style="display:none;"></div>
-  `;
-  chatList.appendChild(botDiv);
-  chatList.scrollTop = chatList.scrollHeight;
-
-  STATE.agyStreaming = true;
-  document.getElementById("b4SendBtn").disabled = true;
-
-  let fullTokens = "";
-  let fullThoughts = "";
-  let gotError = false;
-  let gotDone = false;
-  let currentJobId = "";
-
-  function attachReplyFooter() {
-    if (!fullTokens.trim()) return;
-    const foot = botDiv.querySelector(".bubble-footer");
-    foot.style.display = "flex";
-    foot._rawMd = fullTokens;
-    foot.innerHTML = `
-      <button class="btn-ghost" style="color:var(--qq-blue);font-weight:600;" onclick="insertReplyAtCursor(this)" title="将回复插入到左侧编辑器当前光标位置">⤓ 插入光标处</button>
-      <button class="btn-ghost" onclick="appendReplyToEditor(this)">追加到文末</button>
-      <button class="btn-ghost" onclick="saveReplyAsNewDoc(this)">存为新文档</button>
-      <button class="btn-ghost" onclick="copyReplyText(this)">复制</button>
-    `;
-  }
-
-  async function pollJobUntilDone(jid) {
-    for (let tick = 0; tick < 200; tick++) {
-      await new Promise(res => setTimeout(res, 600));
-      try {
-        const jr = await fetch(`/api/agy/job/${encodeURIComponent(jid)}`);
-        const jd = await jr.json();
-        if (!jd.ok) break;
-        if (jd.thoughts && jd.thoughts.length > fullThoughts.length) {
-          fullThoughts = jd.thoughts;
-          botDiv.querySelector(".thought-area").innerHTML =
-            `<details class="thought-fold"><summary style="cursor:pointer;">查看思考过程</summary><div style="white-space:pre-wrap;margin-top:6px;">${escHtml(fullThoughts)}</div></details>`;
-        }
-        if (jd.text) {
-          fullTokens = jd.text;
-          botDiv.querySelector(".reply-body").innerHTML = renderMarkdown(fullTokens);
-          chatList.scrollTop = chatList.scrollHeight;
-        } else if (jd.status && !jd.error) {
-          botDiv.querySelector(".reply-body").innerHTML = `<span style="color:var(--text-muted);">${escHtml(jd.status)}</span>`;
-        }
-        if (jd.error) {
-          gotError = true;
-          botDiv.querySelector(".reply-body").innerHTML =
-            `<div style="color:var(--red);margin-bottom:8px;">${escHtml(jd.error)}</div>` +
-            `<button class="btn-action" onclick="openAgySettingsModal()">打开连接设置</button>`;
-        }
-        if (jd.done) {
-          gotDone = true;
-          break;
-        }
-      } catch (_pe) {}
-    }
-  }
-
-  try {
-    const resp = await fetch("/api/agy/chat-stream", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: msg,
-        mount_qq_log: mountQQ,
-        selected_log_refs: selectedLogRefs,
-        qq_log_version: document.getElementById("ctxQQLogVer").value,
-        mount_qq_images: mountImgs,
-        mount_active_md: mountMd,
-        active_md_title: document.getElementById("b3DocPathInput").value.trim(),
-        active_md_content: editorVal,
-        upload_ids: uploadIds,
-        workspace_paths: wsPaths,
-      }),
-    });
-    currentJobId = resp.headers.get("X-Chat-Job-Id") || "";
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buf = "";
-
-    function handleSseBlock(block) {
-      const dataLine = block.split(/\r?\n/).find(l => l.startsWith("data:"));
-      if (!dataLine) return;
-      let ev;
-      try { ev = JSON.parse(dataLine.slice(5).trim()); } catch (_e) { return; }
-
-      if (ev.type === "job") {
-        if (ev.job_id) currentJobId = ev.job_id;
-        if (!fullTokens && ev.text) {
-          botDiv.querySelector(".reply-body").innerHTML = `<span style="color:var(--text-muted);">${escHtml(ev.text)}</span>`;
-        }
-      } else if (ev.type === "status") {
-        if (!fullTokens) {
-          botDiv.querySelector(".reply-body").innerHTML = `<span style="color:var(--text-muted);">${escHtml(ev.text || "正在思考...")}</span>`;
-        }
-      } else if (ev.type === "thought") {
-        fullThoughts += ev.text || "";
-        botDiv.querySelector(".thought-area").innerHTML =
-          `<details class="thought-fold"><summary style="cursor:pointer;">查看思考过程</summary><div style="white-space:pre-wrap;margin-top:6px;">${escHtml(fullThoughts)}</div></details>`;
-      } else if (ev.type === "tool") {
-        const pill = document.createElement("span");
-        pill.className = "tool-tag";
-        pill.textContent = `调用工具: ${ev.name}`;
-        botDiv.querySelector(".tools-area").appendChild(pill);
-      } else if (ev.type === "token") {
-        fullTokens += ev.text || "";
-        botDiv.querySelector(".reply-body").innerHTML = renderMarkdown(fullTokens);
-        chatList.scrollTop = chatList.scrollHeight;
-      } else if (ev.type === "done") {
-        gotDone = true;
-        if (!fullTokens && ev.full_text) {
-          fullTokens = ev.full_text;
-          botDiv.querySelector(".reply-body").innerHTML = renderMarkdown(fullTokens);
-        }
-      } else if (ev.type === "error") {
-        gotError = true;
-        gotDone = true;
-        botDiv.querySelector(".reply-body").innerHTML =
-          `<div style="color:var(--red);margin-bottom:8px;">${escHtml(ev.message)}</div>` +
-          `<button class="btn-action" onclick="openAgySettingsModal()">打开连接设置</button>`;
-      }
-    }
-
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) {
-          buf += decoder.decode();
-          if (buf.trim()) buf.split(/\r?\n\r?\n/).forEach(handleSseBlock);
-          break;
-        }
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split(/\r?\n\r?\n/);
-        buf = parts.pop() || "";
-        for (const b of parts) handleSseBlock(b);
-      }
-    } catch (_streamAbortErr) {
-      // Fall through to currentJobId recovery below!
-    }
-
-    if (!gotDone && currentJobId) {
-      await pollJobUntilDone(currentJobId);
-    }
-
-    if (fullTokens.trim()) {
-      attachReplyFooter();
-    } else if (!gotError) {
-      botDiv.querySelector(".reply-body").innerHTML =
-        `<span style="color:var(--amber);">本次响应未返回文本，请点击发送重试。</span>`;
-    }
-  } catch (e) {
-    if (currentJobId && !gotDone) {
-      await pollJobUntilDone(currentJobId);
-    }
-    if (fullTokens.trim()) {
-      attachReplyFooter();
-    } else if (!gotError) {
-      gotError = true;
-      botDiv.querySelector(".reply-body").innerHTML = `<span style="color:var(--red);">连接中断：${escHtml(e.message)}</span>`;
-    }
-  } finally {
-    STATE.agyStreaming = false;
-    document.getElementById("b4SendBtn").disabled = false;
-  }
-}
-
-function unwrapOuterMarkdownFence(text) {
-  const s = String(text || "").trim();
-  const m = s.match(/^```(?:markdown|md)\s*\r?\n([\s\S]*?)\r?\n```$/i);
-  return m ? m[1].trim() : s;
-}
-
-async function insertReplyAtCursor(btn) {
-  const md = unwrapOuterMarkdownFence(btn.parentElement._rawMd || "");
-  switchBlock("block3");
-  if (STATE.currentDocIsRichHtml) {
-    await saveReplyAsNewDoc(btn);
-    return;
-  }
-  if (STATE.b3ViewMode === "preview") setB3ViewMode("edit");
-  insertRawTextIntoB3Editor(md);
-  showToast("⤓ 已精准插入当前光标处！");
-}
-
-async function appendReplyToEditor(btn) {
-  const md = unwrapOuterMarkdownFence(btn.parentElement._rawMd || "");
-  switchBlock("block3");
-  if (STATE.currentDocIsRichHtml) {
-    await saveReplyAsNewDoc(btn);
-    return;
-  }
-  const ta = document.getElementById("b3Editor");
-  ta.value = (ta.value ? ta.value.trimEnd() + "\n\n" : "") + md + "\n";
-  if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
-  onEditorInput();
-  showToast("已追加至写作区，记得按 Ctrl + S 保存");
-}
-
-async function saveReplyAsNewDoc(btn) {
-  const md = unwrapOuterMarkdownFence(btn.parentElement._rawMd || "");
-  const targetDir = getEffectiveTargetFolder() || "drafts";
-  const title = prompt(`保存至「${targetDir}」的文档标题：`, `跑团纪要_${new Date().toISOString().slice(5, 16).replace(/[:T]/g, "-")}.md`);
-  if (!title) return;
-  const rel = `${targetDir}/${title.endsWith(".md") ? title : title + ".md"}`;
-  switchBlock("block3");
-  STATE.currentDocIsRichHtml = false;
-  document.getElementById("b3DocPathInput").value = rel;
-  document.getElementById("b3Editor").value = md;
-  applyB3ViewVisibility();
-  onEditorInput();
-  await saveCurrentDoc();
-}
-
-function copyReplyText(btn) {
-  navigator.clipboard.writeText(btn.parentElement._rawMd || "").then(() => showToast("已复制到剪贴板"));
-}
-
-// ==================== [SECTION 5 · 关于与系统维护栏] Custom Icon Sync, GitHub Reserved Interface, Changelog & System Logs (对应 backend/about_routes.py) ====================
 function refreshBrowserIconLinks(ver) {
   const v = ver || Date.now();
   const img = document.getElementById("navAppIconImg");
@@ -3909,482 +993,6 @@ async function handleAppIconUpload(fileList) {
     }
   });
 })();
-
-// ==================== Unified Icon Library (`图标库`), Crop Ask ("否"=White / "是"=Blue) & 1:1 Cropper ====================
-const _ICON_FLOW = {
-  target: null,       // { type: 'app' | 'category' | 'folder' | 'library_only', id: string, label: string, hasIcon?: boolean }
-  pendingFile: null,
-  objectUrl: "",
-  imgEl: null,
-  imgX: 0,
-  imgY: 0,
-  drawW: 0,
-  drawH: 0,
-  scale: 1,
-  boxX: 0,
-  boxY: 0,
-  boxSize: 200,
-  dragMode: "",
-  dragStartX: 0,
-  dragStartY: 0,
-  origBox: null,
-};
-
-function triggerIconUploadForTarget(target) {
-  _ICON_FLOW.target = target || { type: "library_only", id: "", label: "本地图标库" };
-  const inp = document.getElementById("unifiedIconFileInput");
-  if (inp) {
-    inp.value = "";
-    inp.click();
-  }
-}
-
-function onUnifiedIconFileChosen(fileList) {
-  if (!fileList || !fileList.length) return;
-  const f = fileList[0];
-  document.getElementById("unifiedIconFileInput").value = "";
-  startIconFileFlow(f, _ICON_FLOW.target || { type: "library_only", id: "", label: "本地图标库" });
-}
-
-function startIconFileFlow(file, target) {
-  if (!file) return;
-  if (_ICON_FLOW.objectUrl) {
-    URL.revokeObjectURL(_ICON_FLOW.objectUrl);
-    _ICON_FLOW.objectUrl = "";
-  }
-  _ICON_FLOW.target = target || { type: "library_only", id: "", label: "本地图标库" };
-  _ICON_FLOW.pendingFile = file;
-  _ICON_FLOW.objectUrl = URL.createObjectURL(file);
-
-  const prevImg = document.getElementById("iconCropAskPreviewImg");
-  prevImg.src = _ICON_FLOW.objectUrl;
-  document.getElementById("iconCropAskTargetHint").textContent =
-    `应用目标：${_ICON_FLOW.target.label}。选择「是」可框选截取画面；选择「否」直接按原图上传并归档至图标库。`;
-  document.getElementById("iconCropAskModal").classList.add("open");
-}
-
-function cancelIconCropFlow() {
-  document.getElementById("iconCropAskModal")?.classList.remove("open");
-  document.getElementById("iconCropEditorModal")?.classList.remove("open");
-  if (_ICON_FLOW.objectUrl) {
-    URL.revokeObjectURL(_ICON_FLOW.objectUrl);
-    _ICON_FLOW.objectUrl = "";
-  }
-  _ICON_FLOW.pendingFile = null;
-  _ICON_FLOW.imgEl = null;
-}
-
-async function onCropAskChoice(wantCrop) {
-  document.getElementById("iconCropAskModal").classList.remove("open");
-  if (!wantCrop) {
-    // "否" (White button) -> Directly upload original file & archive to `图标库`
-    const file = _ICON_FLOW.pendingFile;
-    const target = _ICON_FLOW.target;
-    if (file) {
-      await uploadAndApplyIconBlob(file, file.name || "自定义图标.png", target);
-    }
-    cancelIconCropFlow();
-    return;
-  }
-  // "是" (Blue button) -> Open interactive 1:1 image cropper!
-  openInteractiveIconCropper();
-}
-
-function openInteractiveIconCropper() {
-  if (!_ICON_FLOW.objectUrl) return;
-  const img = new Image();
-  img.onload = () => {
-    _ICON_FLOW.imgEl = img;
-    const CW = 340, CH = 340, pad = 14;
-    const nw = Math.max(1, img.naturalWidth);
-    const nh = Math.max(1, img.naturalHeight);
-    const sc = Math.min((CW - pad * 2) / nw, (CH - pad * 2) / nh);
-    _ICON_FLOW.scale = sc;
-    _ICON_FLOW.drawW = nw * sc;
-    _ICON_FLOW.drawH = nh * sc;
-    _ICON_FLOW.imgX = (CW - _ICON_FLOW.drawW) / 2;
-    _ICON_FLOW.imgY = (CH - _ICON_FLOW.drawH) / 2;
-
-    const minSide = Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH);
-    _ICON_FLOW.boxSize = Math.max(24, minSide * 0.82);
-    _ICON_FLOW.boxX = _ICON_FLOW.imgX + (_ICON_FLOW.drawW - _ICON_FLOW.boxSize) / 2;
-    _ICON_FLOW.boxY = _ICON_FLOW.imgY + (_ICON_FLOW.drawH - _ICON_FLOW.boxSize) / 2;
-
-    const slider = document.getElementById("cropSizeSlider");
-    if (slider) slider.value = "82";
-    document.getElementById("iconCropEditorModal").classList.add("open");
-    renderIconCropperCanvas();
-  };
-  img.onerror = () => {
-    showToast("无法读取该图片格式进行裁剪，已改用原图上传");
-    if (_ICON_FLOW.pendingFile) {
-      uploadAndApplyIconBlob(_ICON_FLOW.pendingFile, _ICON_FLOW.pendingFile.name, _ICON_FLOW.target);
-    }
-    cancelIconCropFlow();
-  };
-  img.src = _ICON_FLOW.objectUrl;
-}
-
-function clampCropBox() {
-  const minSide = Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH);
-  const minAllowed = Math.min(minSide, Math.max(18, minSide * 0.12));
-  _ICON_FLOW.boxSize = Math.max(minAllowed, Math.min(minSide, _ICON_FLOW.boxSize));
-  _ICON_FLOW.boxX = Math.max(_ICON_FLOW.imgX, Math.min(_ICON_FLOW.imgX + _ICON_FLOW.drawW - _ICON_FLOW.boxSize, _ICON_FLOW.boxX));
-  _ICON_FLOW.boxY = Math.max(_ICON_FLOW.imgY, Math.min(_ICON_FLOW.imgY + _ICON_FLOW.drawH - _ICON_FLOW.boxSize, _ICON_FLOW.boxY));
-  const slider = document.getElementById("cropSizeSlider");
-  if (slider && minSide > 0) {
-    slider.value = String(Math.round((_ICON_FLOW.boxSize / minSide) * 100));
-  }
-}
-
-function onCropSizeSliderInput(pctVal) {
-  if (!_ICON_FLOW.imgEl) return;
-  const minSide = Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH);
-  const cx = _ICON_FLOW.boxX + _ICON_FLOW.boxSize / 2;
-  const cy = _ICON_FLOW.boxY + _ICON_FLOW.boxSize / 2;
-  const newSize = minSide * (Math.max(12, Math.min(100, Number(pctVal) || 80)) / 100);
-  _ICON_FLOW.boxSize = newSize;
-  _ICON_FLOW.boxX = cx - newSize / 2;
-  _ICON_FLOW.boxY = cy - newSize / 2;
-  clampCropBox();
-  renderIconCropperCanvas();
-}
-
-function renderIconCropperCanvas() {
-  const cv = document.getElementById("iconCropCanvas");
-  const img = _ICON_FLOW.imgEl;
-  if (!cv || !img) return;
-  const ctx = cv.getContext("2d");
-  const CW = cv.width, CH = cv.height;
-  ctx.clearRect(0, 0, CW, CH);
-
-  ctx.drawImage(img, _ICON_FLOW.imgX, _ICON_FLOW.imgY, _ICON_FLOW.drawW, _ICON_FLOW.drawH);
-
-  const bx = _ICON_FLOW.boxX, by = _ICON_FLOW.boxY, bs = _ICON_FLOW.boxSize;
-  ctx.fillStyle = "rgba(15, 23, 42, 0.54)";
-  ctx.fillRect(0, 0, CW, by);
-  ctx.fillRect(0, by + bs, CW, CH - (by + bs));
-  ctx.fillRect(0, by, bx, bs);
-  ctx.fillRect(bx + bs, by, CW - (bx + bs), bs);
-
-  // Rule of thirds lines
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(bx + bs / 3, by); ctx.lineTo(bx + bs / 3, by + bs);
-  ctx.moveTo(bx + (bs * 2) / 3, by); ctx.lineTo(bx + (bs * 2) / 3, by + bs);
-  ctx.moveTo(bx, by + bs / 3); ctx.lineTo(bx + bs, by + bs / 3);
-  ctx.moveTo(bx, by + (bs * 2) / 3); ctx.lineTo(bx + bs, by + (bs * 2) / 3);
-  ctx.stroke();
-
-  // Main blue crop border
-  ctx.strokeStyle = "#0099ff";
-  ctx.lineWidth = 2;
-  ctx.strokeRect(bx, by, bs, bs);
-
-  // 4 corner handles
-  const hs = 8;
-  const corners = [
-    [bx - hs / 2, by - hs / 2],
-    [bx + bs - hs / 2, by - hs / 2],
-    [bx - hs / 2, by + bs - hs / 2],
-    [bx + bs - hs / 2, by + bs - hs / 2],
-  ];
-  corners.forEach(([hx, hy]) => {
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(hx, hy, hs, hs);
-    ctx.strokeStyle = "#0099ff";
-    ctx.lineWidth = 2;
-    ctx.strokeRect(hx, hy, hs, hs);
-  });
-
-  // Live 1:1 previews
-  const sx = Math.max(0, (bx - _ICON_FLOW.imgX) / _ICON_FLOW.scale);
-  const sy = Math.max(0, (by - _ICON_FLOW.imgY) / _ICON_FLOW.scale);
-  const sSize = Math.max(1, bs / _ICON_FLOW.scale);
-
-  ["cropPreviewLarge", "cropPreviewSmall"].forEach(cid => {
-    const pcv = document.getElementById(cid);
-    if (!pcv) return;
-    const pctx = pcv.getContext("2d");
-    pctx.clearRect(0, 0, pcv.width, pcv.height);
-    pctx.drawImage(img, sx, sy, sSize, sSize, 0, 0, pcv.width, pcv.height);
-  });
-}
-
-(function initCropperCanvasEvents() {
-  const cv = document.getElementById("iconCropCanvas");
-  if (!cv) return;
-
-  function getPos(e) {
-    const r = cv.getBoundingClientRect();
-    return {
-      x: ((e.clientX - r.left) / r.width) * cv.width,
-      y: ((e.clientY - r.top) / r.height) * cv.height,
-    };
-  }
-
-  function hitCorner(px, py) {
-    const bx = _ICON_FLOW.boxX, by = _ICON_FLOW.boxY, bs = _ICON_FLOW.boxSize;
-    const tol = 13;
-    if (Math.hypot(px - bx, py - by) <= tol) return "nw";
-    if (Math.hypot(px - (bx + bs), py - by) <= tol) return "ne";
-    if (Math.hypot(px - bx, py - (by + bs)) <= tol) return "sw";
-    if (Math.hypot(px - (bx + bs), py - (by + bs)) <= tol) return "se";
-    return "";
-  }
-
-  cv.addEventListener("mousedown", (e) => {
-    if (!_ICON_FLOW.imgEl) return;
-    e.preventDefault();
-    const p = getPos(e);
-    const c = hitCorner(p.x, p.y);
-    _ICON_FLOW.dragStartX = p.x;
-    _ICON_FLOW.dragStartY = p.y;
-    if (c) {
-      _ICON_FLOW.dragMode = c;
-    } else if (
-      p.x >= _ICON_FLOW.boxX && p.x <= _ICON_FLOW.boxX + _ICON_FLOW.boxSize &&
-      p.y >= _ICON_FLOW.boxY && p.y <= _ICON_FLOW.boxY + _ICON_FLOW.boxSize
-    ) {
-      _ICON_FLOW.dragMode = "move";
-    } else {
-      _ICON_FLOW.boxX = p.x - _ICON_FLOW.boxSize / 2;
-      _ICON_FLOW.boxY = p.y - _ICON_FLOW.boxSize / 2;
-      clampCropBox();
-      renderIconCropperCanvas();
-      _ICON_FLOW.dragMode = "move";
-    }
-    _ICON_FLOW.origBox = { x: _ICON_FLOW.boxX, y: _ICON_FLOW.boxY, size: _ICON_FLOW.boxSize };
-  });
-
-  window.addEventListener("mousemove", (e) => {
-    if (!_ICON_FLOW.dragMode || !_ICON_FLOW.imgEl || !_ICON_FLOW.origBox) return;
-    const p = getPos(e);
-    const dx = p.x - _ICON_FLOW.dragStartX;
-    const dy = p.y - _ICON_FLOW.dragStartY;
-    const ob = _ICON_FLOW.origBox;
-
-    if (_ICON_FLOW.dragMode === "move") {
-      _ICON_FLOW.boxX = ob.x + dx;
-      _ICON_FLOW.boxY = ob.y + dy;
-    } else if (_ICON_FLOW.dragMode === "se") {
-      const delta = Math.max(dx, dy);
-      _ICON_FLOW.boxSize = ob.size + delta;
-      _ICON_FLOW.boxX = ob.x;
-      _ICON_FLOW.boxY = ob.y;
-    } else if (_ICON_FLOW.dragMode === "nw") {
-      const delta = Math.min(dx, dy);
-      const ns = Math.max(20, Math.min(Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH), ob.size - delta));
-      _ICON_FLOW.boxX = ob.x + ob.size - ns;
-      _ICON_FLOW.boxY = ob.y + ob.size - ns;
-      _ICON_FLOW.boxSize = ns;
-    } else if (_ICON_FLOW.dragMode === "ne") {
-      const delta = Math.max(dx, -dy);
-      const ns = Math.max(20, Math.min(Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH), ob.size + delta));
-      _ICON_FLOW.boxX = ob.x;
-      _ICON_FLOW.boxY = ob.y + ob.size - ns;
-      _ICON_FLOW.boxSize = ns;
-    } else if (_ICON_FLOW.dragMode === "sw") {
-      const delta = Math.max(-dx, dy);
-      const ns = Math.max(20, Math.min(Math.min(_ICON_FLOW.drawW, _ICON_FLOW.drawH), ob.size + delta));
-      _ICON_FLOW.boxX = ob.x + ob.size - ns;
-      _ICON_FLOW.boxY = ob.y;
-      _ICON_FLOW.boxSize = ns;
-    }
-    clampCropBox();
-    renderIconCropperCanvas();
-  });
-
-  window.addEventListener("mouseup", () => {
-    _ICON_FLOW.dragMode = "";
-  });
-
-  cv.addEventListener("wheel", (e) => {
-    if (!_ICON_FLOW.imgEl) return;
-    e.preventDefault();
-    const cx = _ICON_FLOW.boxX + _ICON_FLOW.boxSize / 2;
-    const cy = _ICON_FLOW.boxY + _ICON_FLOW.boxSize / 2;
-    const factor = e.deltaY < 0 ? 0.92 : 1.08;
-    _ICON_FLOW.boxSize *= factor;
-    _ICON_FLOW.boxX = cx - _ICON_FLOW.boxSize / 2;
-    _ICON_FLOW.boxY = cy - _ICON_FLOW.boxSize / 2;
-    clampCropBox();
-    renderIconCropperCanvas();
-  }, { passive: false });
-})();
-
-async function confirmCroppedIconUpload() {
-  const img = _ICON_FLOW.imgEl;
-  if (!img) return;
-  const sx = Math.max(0, (_ICON_FLOW.boxX - _ICON_FLOW.imgX) / _ICON_FLOW.scale);
-  const sy = Math.max(0, (_ICON_FLOW.boxY - _ICON_FLOW.imgY) / _ICON_FLOW.scale);
-  const sSize = Math.max(1, _ICON_FLOW.boxSize / _ICON_FLOW.scale);
-
-  const off = document.createElement("canvas");
-  off.width = 512;
-  off.height = 512;
-  const octx = off.getContext("2d");
-  octx.drawImage(img, sx, sy, sSize, sSize, 0, 0, 512, 512);
-
-  const origStem = (_ICON_FLOW.pendingFile?.name || "图标").replace(/\.[^.]+$/, "");
-  const target = _ICON_FLOW.target;
-
-  off.toBlob(async (blob) => {
-    if (!blob) {
-      showToast("生成截取图像失败");
-      return;
-    }
-    document.getElementById("iconCropEditorModal").classList.remove("open");
-    await uploadAndApplyIconBlob(blob, `${origStem}_截取.png`, target);
-    cancelIconCropFlow();
-  }, "image/png");
-}
-
-async function uploadAndApplyIconBlob(blobOrFile, fileName, target) {
-  const tgt = target || { type: "library_only", id: "", label: "图标库" };
-  const fd = new FormData();
-  fd.append("file", blobOrFile, fileName || "图标.png");
-  fd.append("orig_name", fileName || "图标.png");
-  fd.append("target_type", tgt.type || "");
-  fd.append("target_id", tgt.id || "");
-
-  showToast(tgt.type === "app" ? "正在同步软件图标、快捷方式与图标库..." : "正在保存至图标库并应用图标...");
-  try {
-    const r = await fetch("/api/icon-library/upload", { method: "POST", body: fd });
-    const d = await r.json();
-    if (!d.ok) {
-      showToast("图标上传失败：" + d.error, 4000);
-      return;
-    }
-    if (tgt.type === "app" && d.version) {
-      refreshBrowserIconLinks(d.version);
-      showToast("软件图标已更新（同步至快捷方式与任务栏，并已归档至图标库）！", 3600);
-    } else if (tgt.type === "category" || tgt.type === "folder") {
-      await loadWorkspaceTree();
-      showToast(`已为${tgt.label}设置图标，并自动存入「图标库」！`);
-    } else {
-      showToast("新图标已存入「图标库」！");
-    }
-    if (document.getElementById("iconLibraryModal").classList.contains("open")) {
-      await refreshIconLibraryGrid();
-      closeIconLibraryModal();
-    }
-  } catch (err) {
-    showToast("图标上传异常：" + err.message, 4000);
-  }
-}
-
-async function openIconLibraryModal(target) {
-  _ICON_FLOW.target = target || { type: "library_only", id: "", label: "本地图标库" };
-  const titleEl = document.getElementById("iconLibModalTitle");
-  const clearBtn = document.getElementById("iconLibClearBtn");
-  if (_ICON_FLOW.target.type === "library_only") {
-    titleEl.textContent = "图标库管理";
-    clearBtn.style.display = "none";
-  } else {
-    titleEl.textContent = `设置图标 — ${_ICON_FLOW.target.label}`;
-    clearBtn.style.display = (_ICON_FLOW.target.type === "category" || _ICON_FLOW.target.type === "folder") ? "inline-flex" : "none";
-  }
-  document.getElementById("iconLibraryModal").classList.add("open");
-  await refreshIconLibraryGrid();
-}
-
-function closeIconLibraryModal() {
-  document.getElementById("iconLibraryModal")?.classList.remove("open");
-}
-
-function triggerNewUploadFromLibraryModal() {
-  triggerIconUploadForTarget(_ICON_FLOW.target || { type: "library_only", id: "", label: "本地图标库" });
-}
-
-async function refreshIconLibraryGrid() {
-  const grid = document.getElementById("iconLibGrid");
-  if (!grid) return;
-  try {
-    const r = await fetch("/api/icon-library");
-    const d = await r.json();
-    if (!d.ok) return;
-    const icons = d.icons || [];
-    if (!icons.length) {
-      grid.innerHTML = `<div style="grid-column:1/-1;padding:24px 12px;text-align:center;color:var(--text-muted);font-size:12.5px;">「图标库」暂无已保存图标，点击上方「+ 选择新图片上传」后会自动归档于此，方便后续一键复用。</div>`;
-      return;
-    }
-    grid.innerHTML = icons.map(ic => {
-      return `
-        <div class="icon-lib-tile" data-icon-fn="${escHtml(ic.file_name)}" title="点击直接应用：${escHtml(ic.label)}" onclick="applyIconFromLibrary(this.dataset.iconFn)">
-          <button type="button" class="icon-lib-del" data-icon-fn="${escHtml(ic.file_name)}" title="从图标库删除此图标" onclick="event.stopPropagation(); deleteIconFromLibrary(this.dataset.iconFn)">×</button>
-          <img src="${escHtml(ic.url)}" alt="${escHtml(ic.label)}" />
-          <span class="icon-lib-tile-name">${escHtml(ic.label)}</span>
-        </div>
-      `;
-    }).join("");
-  } catch (_e) {}
-}
-
-async function applyIconFromLibrary(fileName) {
-  const tgt = _ICON_FLOW.target || { type: "library_only", id: "", label: "本地图标库" };
-  if (tgt.type === "library_only") {
-    showToast(`图标库已就绪：右键任意写作栏目或文件夹即可一键套用「${fileName}」`);
-    return;
-  }
-  const r = await fetch("/api/workspace/item-icon", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      target_type: tgt.type,
-      target_id: tgt.id,
-      icon_file: fileName,
-    }),
-  });
-  const d = await r.json();
-  if (!d.ok) {
-    showToast("应用图标失败：" + d.error);
-    return;
-  }
-  if (tgt.type === "app" && d.version) {
-    refreshBrowserIconLinks(d.version);
-    showToast("已从「图标库」一键更换软件主图标，快捷方式与任务栏已同步！");
-  } else {
-    await loadWorkspaceTree();
-    showToast(`已从「图标库」直接为${tgt.label}应用图标！`);
-  }
-  closeIconLibraryModal();
-}
-
-async function clearCurrentTargetCustomIcon() {
-  const tgt = _ICON_FLOW.target;
-  if (!tgt || (tgt.type !== "category" && tgt.type !== "folder")) return;
-  await setTargetCustomIconFile(tgt.type, tgt.id, "", tgt.label);
-  closeIconLibraryModal();
-}
-
-async function setTargetCustomIconFile(targetType, targetId, iconFile, labelText) {
-  const r = await fetch("/api/workspace/item-icon", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ target_type: targetType, target_id: targetId, icon_file: iconFile }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    await loadWorkspaceTree();
-    showToast(iconFile ? `已更新${labelText || ""}图标` : `已恢复${labelText || ""}默认图标`);
-  }
-}
-
-async function deleteIconFromLibrary(fileName) {
-  if (!confirm(`确定从「图标库」中删除图标「${fileName}」吗？`)) return;
-  const r = await fetch(`/api/icon-library/img/${encodeURIComponent(fileName)}`, { method: "DELETE" });
-  const d = await r.json();
-  if (d.ok) {
-    await Promise.all([refreshIconLibraryGrid(), loadWorkspaceTree()]);
-    showToast("已从图标库移除该图标");
-  }
-}
-
-async function openLocalIconLibraryFolder() {
-  await fetch("/api/icon-library/open-folder", { method: "POST" });
-}
 
 // ==================== Software-Native Right-Click Context Menu (`#appContextMenu`) ====================
 let _CTX_MENU_ACTIONS = [];
@@ -4530,9 +1138,9 @@ function runCtxMenuAction(idx) {
         {
           icon: "📝",
           label: "引用此条台词插入写作区",
-          onClick: () => {
-            switchBlock("block3");
-            if (!STATE.currentDocIsRichHtml) {
+          onClick: async () => {
+            await switchBlock("block3");
+            if (!STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly) {
               insertRawTextIntoB3Editor(`\n> **${msender}**（${mtime}）：${mprev}\n`);
               showToast("已引用台词至当前写作文档");
             }
@@ -4635,16 +1243,44 @@ function runCtxMenuAction(idx) {
       const fRel = folderEl.dataset.folderRel;
       const fName = folderEl.dataset.folderName || fRel;
       const fIcon = folderEl.dataset.folderIcon || "";
-      const items = [
+      const isProtFolder = _PROTECTED_B3_FOLDERS.has(fRel);
+      const totalSel = getB3MultiTotalCount();
+      const items = [];
+      if (STATE.b3MultiMode && totalSel > 0) {
+        items.push(
+          { icon: "🗑️", label: `批量删除已选 (${totalSel} 项)`, danger: true, onClick: () => batchDeleteB3Selected() },
+          { icon: "✖️", label: "退出多选模式", onClick: () => exitB3MultiSelectMode() },
+          { sep: true },
+        );
+      }
+      items.push(
         { icon: "📄", label: "在此新建文档", onClick: () => openCreateDocModal(fRel) },
         { icon: "📁", label: "在此新建子文件夹", onClick: () => openCreateFolderModal(fRel) },
+        { icon: "☑️", label: "多选此文件夹内全部文档", onClick: () => selectAllFilesInB3Folder(fRel) },
+      );
+      if (!isProtFolder) {
+        const isFldSel = STATE.b3MultiSelectedFolders.has(fRel);
+        items.push({
+          icon: isFldSel ? "⬜" : "☑️",
+          label: isFldSel ? "从多选列表中移除此文件夹" : "勾选此文件夹（加入多选批量删除）",
+          onClick: () => {
+            if (isFldSel) {
+              STATE.b3MultiSelectedFolders.delete(fRel);
+              renderB3Sidebar();
+            } else {
+              toggleB3MultiSelectMode("", fRel);
+            }
+          },
+        });
+      }
+      items.push(
         { sep: true },
         {
           icon: "🖼️",
           label: "设置文件夹图标",
           onClick: () => openIconLibraryModal({ type: "folder", id: fRel, label: `文件夹「${fName}」`, hasIcon: Boolean(fIcon) }),
         },
-      ];
+      );
       if (fIcon) {
         items.push({
           icon: "🧹",
@@ -4659,7 +1295,7 @@ function runCtxMenuAction(idx) {
         { sep: true },
         { icon: "🗑️", label: "删除文件夹", danger: true, onClick: () => deleteWorkspaceFolder(fRel) },
       );
-      showAppContextMenu(e.clientX, e.clientY, `文件夹：${fName}`, items);
+      showAppContextMenu(e.clientX, e.clientY, STATE.b3MultiMode && totalSel > 0 ? `文件夹：${fName}（已选 ${totalSel} 项）` : `文件夹：${fName}`, items);
       return;
     }
 
@@ -4668,8 +1304,50 @@ function runCtxMenuAction(idx) {
     if (fileEl) {
       const fileRel = fileEl.dataset.fileRel;
       const fileName = fileEl.dataset.fileName || fileRel;
-      showAppContextMenu(e.clientX, e.clientY, `文档：${fileName}`, [
+      const isThisChecked = STATE.b3MultiSelectedFiles.has(fileRel);
+      const totalSel = getB3MultiTotalCount();
+
+      if (STATE.b3MultiMode && isThisChecked && totalSel > 0) {
+        showAppContextMenu(e.clientX, e.clientY, `已多选 ${totalSel} 项`, [
+          { icon: "🗑️", label: `批量删除已选 (${totalSel} 项)`, danger: true, onClick: () => batchDeleteB3Selected() },
+          { icon: "🤖", label: `批量挂载已选文档至 AI (${STATE.b3MultiSelectedFiles.size} 篇)`, onClick: () => batchMountB3SelectedToAi() },
+          { sep: true },
+          { icon: "☑️", label: "全选 / 取消全选当前列表文档", onClick: () => toggleB3SelectAllVisible() },
+          { icon: "📖", label: `单独打开「${fileName}」`, onClick: () => openWorkspaceDoc(fileRel) },
+          { icon: "✖️", label: "退出多选模式", onClick: () => exitB3MultiSelectMode() },
+        ]);
+        return;
+      }
+
+      const fileItems = [
         { icon: "📖", label: "打开文档", onClick: () => openWorkspaceDoc(fileRel) },
+        {
+          icon: "☑️",
+          label: STATE.b3MultiMode ? "勾选此文档加入多选" : "多选文档 / 批量删除",
+          onClick: () => toggleB3MultiSelectMode(fileRel, ""),
+        },
+      ];
+      if (STATE.b3MultiMode && totalSel > 0) {
+        fileItems.push({
+          icon: "🗑️",
+          label: `批量删除当前已选 (${totalSel} 项)`,
+          danger: true,
+          onClick: () => batchDeleteB3Selected(),
+        });
+      }
+      const isMounted = STATE.checkedWorkspacePaths.has(fileRel);
+      fileItems.push(
+        {
+          icon: "🤖",
+          label: isMounted ? "从右侧 AI 取消挂载此文档" : "勾选挂载至右侧 AI 讨论",
+          onClick: () => {
+            if (isMounted) STATE.checkedWorkspacePaths.delete(fileRel);
+            else STATE.checkedWorkspacePaths.add(fileRel);
+            renderB4LoreQuickList();
+            updateComposerMountHint();
+            showToast(isMounted ? "已从 AI 取消挂载" : "🤖 已挂载至右侧 AI 讨论上下文");
+          },
+        },
         { icon: "🔄", label: "刷新", onClick: async () => { await loadWorkspaceTree(); showToast("已刷新列表"); } },
         { icon: "📂", label: "在资源管理器中定位", onClick: () => openExternalPath(fileRel) },
         { sep: true },
@@ -4680,30 +1358,47 @@ function runCtxMenuAction(idx) {
           onClick: async () => {
             if (!confirm(`确定删除文档「${fileName}」吗？`)) return;
             await fetch(`/api/workspace/file?path=${encodeURIComponent(fileRel)}`, { method: "DELETE" });
+            STATE.b3MultiSelectedFiles.delete(fileRel);
+            STATE.checkedWorkspacePaths.delete(fileRel);
             if (STATE.currentDocPath === fileRel) {
-              STATE.currentDocPath = "";
-              document.getElementById("b3DocPathInput").value = "";
-              document.getElementById("b3Editor").value = "";
-              document.getElementById("b3PreviewInner").innerHTML = "";
+              resetB3EditorAfterDelete();
             }
             await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
             showToast("已删除文档");
           },
         },
-      ]);
+      );
+      showAppContextMenu(e.clientX, e.clientY, `文档：${fileName}`, fileItems);
       return;
     }
 
     // 6. Blank area inside Block 3 sidebar / file list
     if (e.target.closest(".b3-sidebar")) {
-      showAppContextMenu(e.clientX, e.clientY, "写作空间目录", [
+      const totalSel = getB3MultiTotalCount();
+      const blankItems = [
         { icon: "🔄", label: "刷新", onClick: async () => { await loadWorkspaceTree(); showToast("已刷新写作目录"); } },
         { icon: "📄", label: "新建文档", onClick: () => openCreateDocModal() },
         { icon: "📁", label: "新建文件夹", onClick: () => openCreateFolderModal() },
+        {
+          icon: STATE.b3MultiMode ? "✖️" : "☑️",
+          label: STATE.b3MultiMode ? "退出多选模式" : "开启多选 / 批量删除",
+          onClick: () => toggleB3MultiSelectMode(),
+        },
+      ];
+      if (STATE.b3MultiMode && totalSel > 0) {
+        blankItems.push({
+          icon: "🗑️",
+          label: `批量删除已选 (${totalSel} 项)`,
+          danger: true,
+          onClick: () => batchDeleteB3Selected(),
+        });
+      }
+      blankItems.push(
         { icon: "➕", label: "增加新的栏目", onClick: () => openAddCategoryModal() },
         { sep: true },
         { icon: "🗂️", label: "图标库管理", onClick: () => openIconLibraryModal({ type: "library_only", id: "", label: "本地图标库" }) },
-      ]);
+      );
+      showAppContextMenu(e.clientX, e.clientY, "写作空间目录", blankItems);
       return;
     }
 
@@ -4783,15 +1478,32 @@ function runCtxMenuAction(idx) {
     const selTxt = (window.getSelection && window.getSelection().toString()) || "";
     const globalItems = [];
     if (selTxt.trim()) {
-      const inB3Doc = Boolean(e.target.closest("#b3WysiwygEditor, #b3PreviewInner")) && !STATE.currentDocIsRichHtml;
+      const inB3Doc = Boolean(e.target.closest("#b3WysiwygEditor, #b3PreviewInner")) && !STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly;
       if (inB3Doc && selTxt.trim().length >= 2) {
+        const fromWys = Boolean(e.target.closest("#b3WysiwygEditor")) && STATE.b3WysiwygActive && STATE.b3ViewMode === "edit";
+        const curSelObj = window.getSelection ? window.getSelection() : null;
+        const savedRange = (fromWys && curSelObj && curSelObj.rangeCount > 0) ? curSelObj.getRangeAt(0).cloneRange() : null;
         const launchPolishFromPreview = (pMode) => {
-          if (STATE.b3WysiwygActive) syncWysiwygToEditor();
+          if (STATE.b3WysiwygActive && STATE.b3ViewMode === "edit") {
+            clearTimeout(STATE._mdTimer);
+            syncWysiwygToEditor();
+          }
           const fullSrc = document.getElementById("b3Editor").value;
-          const hitPos = fullSrc.indexOf(selTxt.trim());
-          const sIdx = hitPos >= 0 ? hitPos : fullSrc.length;
-          const eIdx = hitPos >= 0 ? hitPos + selTxt.trim().length : fullSrc.length;
-          openAiInlinePolishModal(pMode, selTxt.trim(), sIdx, eIdx);
+          const cleanSel = selTxt.trim();
+          const hitPos = fullSrc.indexOf(cleanSel);
+          let sIdx = hitPos >= 0 ? hitPos : -1;
+          let eIdx = hitPos >= 0 ? hitPos + cleanSel.length : -1;
+          if (sIdx < 0) {
+            const mapped = _locateRenderedTextInMarkdown(fullSrc, cleanSel);
+            if (mapped) {
+              sIdx = mapped.start;
+              eIdx = mapped.end;
+            } else {
+              sIdx = fullSrc.length;
+              eIdx = fullSrc.length;
+            }
+          }
+          openAiInlinePolishModal(pMode, cleanSel, sIdx, eIdx, { fromWysiwyg: fromWys, wysRange: savedRange });
         };
         globalItems.push(
           { icon: "✨", label: "AI 扩写环境与动作细节", onClick: () => launchPolishFromPreview("expand") },
@@ -4838,148 +1550,10 @@ function runCtxMenuAction(idx) {
   });
 })();
 
-let _ABOUT_DATA = null;
-
-async function loadAboutPanel() {
-  try {
-    const r = await fetch("/api/app/about");
-    const d = await r.json();
-    if (!d.ok) return;
-    _ABOUT_DATA = d;
-
-    document.getElementById("aboutAppName").textContent = d.app_name || "Trpg is all you need";
-    document.getElementById("aboutVerBadge").textContent = `v${d.version}`;
-    document.getElementById("aboutSubtitle").textContent = d.app_subtitle || "";
-
-    const rt = d.runtime || {};
-    const pills = [
-      `<span class="env-chip">Python ${escHtml(rt.python || "")} · ${escHtml(rt.os || "")}</span>`,
-      rt.antigravity_ls_alive
-        ? `<span class="env-chip ok">● 反重力本地会话在线</span>`
-        : `<span class="env-chip">○ 反重力离线</span>`,
-      rt.deepseek_harness_installed
-        ? `<span class="env-chip ok">● DeepSeek Harness v${escHtml(rt.deepseek_harness_version || "0.2.3")} 就绪</span>`
-        : `<span class="env-chip">○ DeepSeek Harness 未安装</span>`,
-      `<span class="env-chip ok">● 分级轮转日志已启用</span>`,
-      `<span class="env-chip ok">⚖️ ${escHtml((d.credits && d.credits.license_spdx) || "GPL-3.0")} 开源协议</span>`,
-    ];
-    document.getElementById("aboutEnvPills").innerHTML = pills.join("");
-
-    const gh = d.github || {};
-    const urlDisp = document.getElementById("aboutGithubUrlDisplay");
-    if (urlDisp) urlDisp.textContent = gh.repo_url || "https://github.com/Aerisfengling/Trpg-is-all-you-need";
-    const brDisp = document.getElementById("aboutGithubBranchDisplay");
-    if (brDisp) brDisp.textContent = gh.branch || "main";
-
-    // Render Project Introduction & Co-Creation Credits (Auto-synced from backend/version_info.py)
-    const intro = d.project_intro || {};
-    if (intro.headline) {
-      document.getElementById("aboutIntroHeadline").textContent = intro.headline;
-    }
-    document.getElementById("aboutIntroSyncBadge").textContent = `功能说明已同步至 v${d.version}`;
-    if (intro.summary) {
-      document.getElementById("aboutIntroSummary").textContent = intro.summary;
-    }
-    if (Array.isArray(intro.features)) {
-      document.getElementById("aboutIntroFeatures").innerHTML = intro.features.map(ft => `
-        <div class="about-feat-box">
-          <div class="about-feat-title">${escHtml(ft.title)}</div>
-          <div class="about-feat-desc">${escHtml(ft.desc)}</div>
-        </div>
-      `).join("");
-    }
-    if (intro.sync_note) {
-      document.getElementById("aboutIntroFoot").textContent = intro.sync_note;
-    }
-
-    // Render Open-Source License & Upstream Third-Party Credits
-    const cr = d.credits || {};
-    const licBadge = document.getElementById("aboutLicenseBadge");
-    if (licBadge && cr.license_spdx) licBadge.textContent = cr.license_spdx;
-    const crBody = document.getElementById("aboutCreditsBody");
-    if (crBody) {
-      const upHtml = (cr.upstream_projects || []).map(u => `
-        <div style="margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border);">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
-            <b style="color:var(--text-primary);">${escHtml(u.name)}</b>
-            <span class="env-chip" style="font-size:11px;padding:1px 7px;">${escHtml(u.license)}</span>
-            <a href="${escHtml(u.url)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--qq-blue);text-decoration:none;">${escHtml(u.url)} ↗</a>
-          </div>
-          <div style="font-size:12.5px;color:var(--text-secondary);">${escHtml(u.scope)}</div>
-        </div>
-      `).join("");
-      crBody.innerHTML = `
-        <div style="margin-bottom:6px;"><b style="color:var(--text-primary);">${escHtml(cr.license_name || "GNU General Public License v3.0 (GPL-3.0)")}</b> · ${escHtml(cr.copyright || "")}</div>
-        <div style="font-size:12.5px;margin-bottom:8px;">${escHtml(cr.license_summary || "")}</div>
-        ${upHtml}
-        <div style="margin-top:9px;font-size:12px;color:var(--text-muted);"><b>开源运行库声明：</b>${escHtml(cr.runtime_libs || "")}</div>
-        <div style="margin-top:4px;font-size:12px;color:var(--text-muted);">${escHtml(cr.ecosystem_note || "")}</div>
-      `;
-    }
-
-    // Render Changelog
-    const clBox = document.getElementById("aboutPaneChangelog");
-    clBox.innerHTML = (d.changelog || []).map(item => `
-      <div class="cl-item">
-        <span class="cl-dot"></span>
-        <div class="cl-head">
-          <span class="cl-ver">v${escHtml(item.version)}</span>
-          <span class="cl-date">${escHtml(item.date)}</span>
-          <span class="cl-tag">${escHtml(item.tag)}</span>
-        </div>
-        <ul class="cl-list">
-          ${(item.highlights || []).map(h => `<li>${escHtml(h)}</li>`).join("")}
-        </ul>
-      </div>
-    `).join("");
-
-    // Render 4-Block Architecture Map
-    const archBox = document.getElementById("aboutPaneArch");
-    archBox.innerHTML = `<div class="arch-grid">` + (d.architecture || []).map(m => `
-      <div class="arch-row">
-        <div class="arch-row-top">
-          <b style="font-size:14px;color:var(--text-primary);">${escHtml(m.block)}</b>
-          <span class="ver-pill" style="font-size:11px;">${escHtml(m.tag)}</span>
-        </div>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:4px;">${escHtml(m.desc)}</div>
-        <div class="arch-code-line">后端：${escHtml(m.backend)}</div>
-        <div class="arch-code-line">前端：${escHtml(m.frontend)}</div>
-      </div>
-    `).join("") + `</div>`;
-
-    // Also load system logs if currently on syslog subtab
-    if (document.getElementById("aboutPaneSyslog").style.display !== "none") {
-      await loadSystemLogs();
-    }
-  } catch (_e) {}
-}
-
-function switchAboutSubTab(tabId) {
-  document.querySelectorAll("[data-atab]").forEach(b => b.classList.toggle("active", b.dataset.atab === tabId));
-  document.getElementById("aboutPaneChangelog").style.display = tabId === "changelog" ? "block" : "none";
-  document.getElementById("aboutPaneSyslog").style.display = tabId === "syslog" ? "block" : "none";
-  document.getElementById("aboutPaneArch").style.display = tabId === "arch" ? "block" : "none";
-  document.getElementById("aboutSyslogControls").style.display = tabId === "syslog" ? "flex" : "none";
-  if (tabId === "syslog") loadSystemLogs();
-}
-
 const OFFICIAL_GITHUB_REPO_URL = "https://github.com/Aerisfengling/Trpg-is-all-you-need";
 const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 let _PENDING_UPDATE_INFO = null;
 let _LAST_AUTO_UPDATE_CHECK_MS = 0;
-
-async function saveGithubConfig() {
-  showToast("官方 GitHub 仓库链接已永久固定，不支持修改");
-}
-
-function openGithubLink(which) {
-  const gh = (_ABOUT_DATA && _ABOUT_DATA.github) || {};
-  const base = gh.repo_url || OFFICIAL_GITHUB_REPO_URL;
-  let url = base;
-  if (which === "issues") url = gh.issues_url || `${base}/issues`;
-  else if (which === "releases") url = gh.releases_url || `${base}/releases`;
-  window.open(url, "_blank", "noopener");
-}
 
 function _parseSemverArr(v) {
   const clean = String(v || "").trim().replace(/^[vV]/, "").split("-")[0];
@@ -5070,61 +1644,6 @@ async function runAutoGithubUpdateCheck(source = "startup") {
   }
 }
 
-async function checkGithubUpdate(fromManualBtn = true) {
-  const bar = document.getElementById("aboutUpdateResultBar");
-  if (bar) {
-    bar.style.display = "block";
-    bar.style.color = "var(--text-secondary)";
-    bar.textContent = "正在连接官方 GitHub 仓库检查最新版本...";
-  }
-  try {
-    const r = await fetch("/api/app/check-update");
-    const d = await r.json();
-    if (!d.ok) {
-      if (bar) {
-        bar.style.color = "var(--red)";
-        bar.textContent = d.error || "检查更新失败";
-      } else {
-        showToast(d.error || "检查更新失败");
-      }
-      return;
-    }
-    if (bar) {
-      bar.style.color = d.has_update ? "var(--qq-blue)" : "var(--text-secondary)";
-      bar.innerHTML = escHtml(d.message || "") + (
-        d.release_url ? ` <a href="${escHtml(d.release_url)}" target="_blank" rel="noopener" style="color:var(--qq-blue);font-weight:600;margin-left:8px;">查看 Release 详情 ↗</a>` : ""
-      );
-    }
-    if (d.has_update && fromManualBtn) {
-      openGithubUpdatePromptModal(d);
-    }
-  } catch (e) {
-    if (bar) {
-      bar.style.color = "var(--red)";
-      bar.textContent = "检查失败：" + e.message;
-    }
-  }
-}
-
-async function loadSystemLogs() {
-  const tag = document.getElementById("syslogTagFilter").value;
-  const level = document.getElementById("syslogLevelFilter").value;
-  try {
-    const r = await fetch(`/api/app/system-logs?limit=160&tag=${encodeURIComponent(tag)}&level=${encodeURIComponent(level)}`);
-    const d = await r.json();
-    if (!d.ok) return;
-    document.getElementById("syslogFilePathHint").textContent = `日志文件位置：${d.log_file}（自动按 5MB × 5 份轮转保存）`;
-    const box = document.getElementById("syslogConsoleBox");
-    box.textContent = (d.entries && d.entries.length)
-      ? d.entries.map(e => e.formatted).join("\n")
-      : "暂无匹配的运行日志记录。";
-    box.scrollTop = box.scrollHeight;
-  } catch (_e) {}
-}
-
-async function openSystemLogsFolder() {
-  await fetch("/api/app/open-system-logs", { method: "POST" });
-}
 
 // ==================== Global Studio Settings (`⚙ 设置`: Theme, Font Scale, Auto-Save, Tray, Backup, Custom Keywords) ====================
 const _DEFAULT_STAT_KW = "HP, MP, SAN, IP, FP, PD, MD, AC, DC, STA, 生命, 体力, 魔力, 理智, 护甲, 精神, 灵力, 污染度, 压力, 希望, 恐惧";
@@ -5162,6 +1681,9 @@ function applyStudioSettingsToUI(st) {
   if (dkEl) dkEl.value = STATE.studioSettings.dice_keywords;
 
   restartAutoSaveTimer();
+  if (typeof notifyActiveExtensionThemeChanged === "function") {
+    notifyActiveExtensionThemeChanged(STATE.studioSettings.theme_mode);
+  }
 }
 
 function restartAutoSaveTimer() {
@@ -5172,7 +1694,7 @@ function restartAutoSaveTimer() {
   const mins = Number(STATE.studioSettings.auto_save_minutes || 0);
   if (mins <= 0) return;
   STATE._autoSaveTimer = setInterval(() => {
-    if (STATE.editorDirty && !STATE.currentDocIsRichHtml) {
+    if (STATE.editorDirty && !STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly && STUDIO_BUS.isRoomLoaded("block3")) {
       saveCurrentDoc({ silent: true });
     }
   }, mins * 60 * 1000);
@@ -5189,6 +1711,7 @@ async function loadStudioSettings() {
 function openStudioSettingsModal() {
   applyStudioSettingsToUI(STATE.studioSettings);
   document.getElementById("studioSettingsModal").classList.add("open");
+  loadExtensionsAndOptionalFeatures();
 }
 
 function closeStudioSettingsModal() {
@@ -5266,15 +1789,101 @@ async function handleRestoreBackupZip(files) {
     showToast("恢复失败：" + d.error);
     return;
   }
-  await Promise.all([loadStudioSettings(), loadWorkspaceTree(), loadUploads(), loadLogMountOptions()]);
+  const refreshTasks = [loadStudioSettings(), loadWorkspaceTree(), loadUploads(), loadLogMountOptions()];
+  if (typeof loadAppIconMeta === "function") refreshTasks.push(loadAppIconMeta());
+  if (typeof loadExtensionsAndOptionalFeatures === "function") refreshTasks.push(loadExtensionsAndOptionalFeatures());
+  await Promise.all(refreshTasks);
   showToast(`✓ 成功恢复 ${d.restored_files} 个文件！`);
 }
 
+function _locateRenderedTextInMarkdown(mdSrc, renderedNeedle) {
+  const src = String(mdSrc || "");
+  const needle = String(renderedNeedle || "").replace(/\s+/g, " ").trim();
+  if (!src || !needle) return null;
+  // Build a plain-text projection of Markdown with exact source start/end index per character
+  const chars = [];
+  const starts = [];
+  const ends = [];
+  let i = 0;
+  while (i < src.length) {
+    // Skip leading heading hashes / blockquote arrows at line start
+    if (i === 0 || src[i - 1] === "\n") {
+      const mLead = src.slice(i).match(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/);
+      if (mLead) {
+        i += mLead[0].length;
+        continue;
+      }
+    }
+    // Wikilink [[target|alias]] or [[target]]
+    if (src[i] === "[" && src[i + 1] === "[") {
+      const closeIdx = src.indexOf("]]", i + 2);
+      if (closeIdx > i + 2 && closeIdx - i < 120) {
+        const inner = src.slice(i + 2, closeIdx);
+        const bar = inner.indexOf("|");
+        const disp = bar >= 0 ? inner.slice(bar + 1) : inner;
+        for (let k = 0; k < disp.length; k++) {
+          chars.push(disp[k]);
+          starts.push(k === 0 ? i : i + 2 + (bar >= 0 ? bar + 1 : 0) + k);
+          ends.push(k === disp.length - 1 ? closeIdx + 2 : i + 2 + (bar >= 0 ? bar + 1 : 0) + k + 1);
+        }
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+    // Inline markdown emphasis / code / strike tokens (** __ ~~ * _ `)
+    if (
+      (src[i] === "*" && src[i + 1] === "*") ||
+      (src[i] === "_" && src[i + 1] === "_") ||
+      (src[i] === "~" && src[i + 1] === "~")
+    ) {
+      i += 2;
+      continue;
+    }
+    if (src[i] === "*" || src[i] === "`") {
+      i += 1;
+      continue;
+    }
+    const ch = /\s/.test(src[i]) ? " " : src[i];
+    if (ch === " " && chars.length && chars[chars.length - 1] === " ") {
+      ends[ends.length - 1] = i + 1;
+    } else {
+      chars.push(ch);
+      starts.push(i);
+      ends.push(i + 1);
+    }
+    i += 1;
+  }
+  const plain = chars.join("");
+  const pos = plain.indexOf(needle);
+  if (pos < 0) return null;
+  let sIdx = starts[pos];
+  let eIdx = ends[pos + needle.length - 1];
+  // Expand to include immediately wrapping or unpaired ** / ~~ / __ / * / ` delimiters so we never leave dangling markers
+  for (const delim of ["**", "~~", "__", "*", "`"]) {
+    const dl = delim.length;
+    if (sIdx >= dl && src.slice(sIdx - dl, sIdx) === delim && src.slice(eIdx, eIdx + dl) === delim) {
+      sIdx -= dl;
+      eIdx += dl;
+      continue;
+    }
+    const seg = src.slice(sIdx, eIdx);
+    const count = seg.split(delim).length - 1;
+    if (count % 2 === 1) {
+      if (sIdx >= dl && src.slice(sIdx - dl, sIdx) === delim) {
+        sIdx -= dl;
+      } else if (src.slice(eIdx, eIdx + dl) === delim) {
+        eIdx += dl;
+      }
+    }
+  }
+  return { start: sIdx, end: eIdx };
+}
+
 // Pain point #07: Selection AI Inline Expand / Novel-Polish / Concise / Conflict Check
-async function openAiInlinePolishModal(mode, selectedText, selStart, selEnd) {
+async function openAiInlinePolishModal(mode, selectedText, selStart, selEnd, extraCtx) {
   const titles = {
     expand: "✨ AI 扩写环境渲染与动作细节",
-    novel: "🖋️ AI 润色为沉浸跑团小说体",
+    novel: "🖋️ AI 润色成跑团小说体",
     concise: "📝 AI 精简提炼为设定词条摘要",
     conflict: "🔍 AI 核查与当前挂载世界书设定冲突",
   };
@@ -5284,7 +1893,14 @@ async function openAiInlinePolishModal(mode, selectedText, selStart, selEnd) {
     concise: `请将下面这段内容精炼为条理清晰、适合放入 Gm 世界书速查卡的要点摘要（直接输出结果）：\n\n${selectedText}`,
     conflict: `请结合已挂载的世界书设定与上下文，仔细核查下面这段草稿是否存在人名、战力、时间线或世界观设定前后矛盾之处，并给出修正建议：\n\n${selectedText}`,
   };
-  STATE.inlinePolishCtx = { mode, selStart, selEnd, origText: selectedText };
+  STATE.inlinePolishCtx = {
+    mode,
+    selStart,
+    selEnd,
+    origText: selectedText,
+    fromWysiwyg: Boolean(extraCtx && extraCtx.fromWysiwyg),
+    wysRange: (extraCtx && extraCtx.wysRange) || null,
+  };
   document.getElementById("aiPolishTitle").textContent = titles[mode] || "✨ AI 选区创作助手";
   document.getElementById("aiPolishOrigBox").textContent = selectedText;
   const resBox = document.getElementById("aiPolishResultBox");
@@ -5295,6 +1911,9 @@ async function openAiInlinePolishModal(mode, selectedText, selStart, selEnd) {
   document.getElementById("aiInlinePolishModal").classList.add("open");
 
   try {
+    if (!STATE.currentDocIsRichHtml && STATE.b3WysiwygActive && STATE.b3ViewMode !== "preview") {
+      syncWysiwygToEditor();
+    }
     const resp = await fetch("/api/agy/chat-stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5309,6 +1928,16 @@ async function openAiInlinePolishModal(mode, selectedText, selStart, selEnd) {
         workspace_paths: Array.from(STATE.checkedWorkspacePaths),
       }),
     });
+    if (!resp.ok || !resp.body) {
+      let errMsg = `请求失败 (HTTP ${resp.status})`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.error) errMsg = errJson.error;
+      } catch (_je) {}
+      stEl.textContent = "请求失败";
+      resBox.value = errMsg;
+      return;
+    }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buf = "";
@@ -5356,12 +1985,44 @@ function applyAiInlinePolish(how) {
     return;
   }
   const ta = document.getElementById("b3Editor");
-  if (how === "replace") {
-    ta.value = ta.value.substring(0, ctx.selStart) + resultTxt + ta.value.substring(ctx.selEnd);
-  } else {
-    ta.value = ta.value.substring(0, ctx.selEnd) + "\n\n" + resultTxt + ta.value.substring(ctx.selEnd);
+  const wys = document.getElementById("b3WysiwygEditor");
+  let appliedViaWys = false;
+  if (
+    ctx.fromWysiwyg &&
+    ctx.wysRange &&
+    wys &&
+    STATE.b3WysiwygActive &&
+    STATE.b3ViewMode === "edit" &&
+    wys.contains(ctx.wysRange.commonAncestorContainer)
+  ) {
+    try {
+      const marker = `\u2063__TRPG_POLISH_${Date.now()}_${Math.random().toString(36).slice(2, 6)}__\u2063`;
+      const rng = ctx.wysRange.cloneRange();
+      if (how === "replace") {
+        rng.deleteContents();
+        rng.insertNode(document.createTextNode(marker));
+      } else {
+        rng.collapse(false);
+        rng.insertNode(document.createTextNode(marker));
+      }
+      clearTimeout(STATE._mdTimer);
+      syncWysiwygToEditor();
+      if (ta.value.includes(marker)) {
+        ta.value = ta.value.replace(marker, how === "replace" ? resultTxt : ("\n\n" + resultTxt));
+        appliedViaWys = true;
+      }
+    } catch (_e) {
+      appliedViaWys = false;
+    }
   }
-  if (STATE.b3WysiwygActive) syncEditorToWysiwyg();
+  if (!appliedViaWys) {
+    if (how === "replace") {
+      ta.value = ta.value.substring(0, ctx.selStart) + resultTxt + ta.value.substring(ctx.selEnd);
+    } else {
+      ta.value = ta.value.substring(0, ctx.selEnd) + "\n\n" + resultTxt + ta.value.substring(ctx.selEnd);
+    }
+  }
+  if (STATE.b3WysiwygActive && STATE.b3ViewMode === "edit") syncEditorToWysiwyg();
   onEditorInput();
   closeAiInlinePolishModal();
   showToast(how === "replace" ? "✨ 已用 AI 润色文本替换选区！" : "✨ 已将 AI 结果插入原文下方！");
@@ -5573,6 +2234,9 @@ function recordGmDiceRoll(exprLabel, detailStr, totalStr) {
   document.getElementById("gmDiceHistoryList").innerHTML = STATE.diceHistory
     .map(h => `<div style="padding:3px 6px;border-radius:5px;background:var(--bg-sidebar);">${escHtml(h)}</div>`)
     .join("");
+  if (typeof notifyActiveExtensionDiceRolled === "function") {
+    notifyActiveExtensionDiceRolled({ expr: exprLabel, detail: detailStr, total: totalStr, time: stamp });
+  }
 }
 
 function rollQuickGmDice(expr) {
@@ -5585,35 +2249,102 @@ function rollCustomGmDice() {
 }
 
 function evalAndRecordDiceExpr(rawExpr) {
-  const clean = rawExpr.replace(/\s+/g, "").toLowerCase();
-  const termRe = /([+-]?)(\d*)d(\d+)|([+-]?\d+)/g;
-  let m;
+  const clean = String(rawExpr || "").replace(/\s+/g, "").toLowerCase();
+  if (!clean) {
+    showToast("请输入骰子表达式，例如：1d100、2d20kh1+5、3d6*2+4");
+    return;
+  }
+  const termRe = /([+-]?)(?:(\d*)d(\d+)(?:(kh|kl|dh|dl|k)(\d+))?(?:([*/])(\d+))?|(\d+)(?:([*/])(\d+))?)/y;
+  let pos = 0;
   let total = 0;
   const parts = [];
   let matchedAny = false;
-  while ((m = termRe.exec(clean)) !== null) {
-    if (!m[0]) break;
+
+  while (pos < clean.length) {
+    termRe.lastIndex = pos;
+    const m = termRe.exec(clean);
+    if (!m || !m[0] || (pos > 0 && !m[1])) {
+      showToast("表达式有误！支持：1d100、3d6+4、2d20kh1+5(优势)、2d20kl1(劣势)、2d6*2", 3600);
+      return;
+    }
+    pos = termRe.lastIndex;
     matchedAny = true;
+    const sign = m[1] === "-" ? -1 : 1;
+
     if (m[3] !== undefined) {
-      const sign = m[1] === "-" ? -1 : 1;
-      const cnt = Math.min(100, Math.max(1, parseInt(m[2] || "1", 10)));
-      const faces = Math.min(10000, Math.max(2, parseInt(m[3], 10)));
+      const rawCnt = parseInt(m[2] || "1", 10);
+      const rawFaces = parseInt(m[3], 10);
+      if (!rawCnt || rawCnt < 1 || rawCnt > 100 || !rawFaces || rawFaces < 2 || rawFaces > 10000) {
+        showToast("骰子数量范围 1~100，面数范围 2~10000");
+        return;
+      }
       const rolls = [];
-      for (let i = 0; i < cnt; i++) rolls.push(Math.floor(Math.random() * faces) + 1);
-      const sub = rolls.reduce((a, b) => a + b, 0) * sign;
-      total += sub;
-      parts.push(`${sign < 0 ? "-" : (parts.length ? "+" : "")}[${rolls.join(",")}]`);
-    } else if (m[4] !== undefined) {
-      const v = parseInt(m[4], 10) || 0;
-      total += v;
-      parts.push(v >= 0 && parts.length ? `+${v}` : `${v}`);
+      for (let i = 0; i < rawCnt; i++) rolls.push(Math.floor(Math.random() * rawFaces) + 1);
+
+      let kept = rolls.slice();
+      let keepNote = "";
+      if (m[4]) {
+        const mode = m[4] === "k" ? "kh" : m[4];
+        const kNum = Math.min(rawCnt, Math.max(0, parseInt(m[5] || "1", 10)));
+        const indexed = rolls.map((v, idx) => ({ v, idx }));
+        if (mode === "kh") {
+          const keepSet = new Set(indexed.slice().sort((a, b) => b.v - a.v).slice(0, kNum).map(x => x.idx));
+          kept = rolls.filter((_, idx) => keepSet.has(idx));
+          keepNote = `取高${kNum}`;
+        } else if (mode === "kl") {
+          const keepSet = new Set(indexed.slice().sort((a, b) => a.v - b.v).slice(0, kNum).map(x => x.idx));
+          kept = rolls.filter((_, idx) => keepSet.has(idx));
+          keepNote = `取低${kNum}`;
+        } else if (mode === "dh") {
+          const dropSet = new Set(indexed.slice().sort((a, b) => b.v - a.v).slice(0, kNum).map(x => x.idx));
+          kept = rolls.filter((_, idx) => !dropSet.has(idx));
+          keepNote = `去高${kNum}`;
+        } else if (mode === "dl") {
+          const dropSet = new Set(indexed.slice().sort((a, b) => a.v - b.v).slice(0, kNum).map(x => x.idx));
+          kept = rolls.filter((_, idx) => !dropSet.has(idx));
+          keepNote = `去低${kNum}`;
+        }
+      }
+
+      let sub = kept.reduce((a, b) => a + b, 0);
+      let mulNote = "";
+      if (m[6]) {
+        const factor = parseInt(m[7], 10);
+        if (!factor || factor <= 0) {
+          showToast("乘除系数必须为正整数");
+          return;
+        }
+        sub = m[6] === "*" ? (sub * factor) : Math.floor(sub / factor);
+        mulNote = `${m[6]}${factor}`;
+      }
+      total += sub * sign;
+      const prefix = sign < 0 ? "-" : (parts.length ? "+" : "");
+      const rollLabel = keepNote ? `[${rolls.join(",")}|${keepNote}➔${kept.join(",")}]` : `[${rolls.join(",")}]`;
+      parts.push(`${prefix}${rollLabel}${mulNote}`);
+    } else if (m[8] !== undefined) {
+      let v = parseInt(m[8], 10) || 0;
+      let mulNote = "";
+      if (m[9]) {
+        const factor = parseInt(m[10], 10);
+        if (!factor || factor <= 0) {
+          showToast("乘除系数必须为正整数");
+          return;
+        }
+        v = m[9] === "*" ? (v * factor) : Math.floor(v / factor);
+        mulNote = `${m[9]}${factor}`;
+      }
+      const signedV = v * sign;
+      total += signedV;
+      const prefix = signedV < 0 ? "-" : (parts.length ? "+" : "");
+      parts.push(`${prefix}${Math.abs(signedV)}${mulNote ? `(${m[8]}${mulNote})` : ""}`);
     }
   }
+
   if (!matchedAny) {
-    showToast("骰子表达式格式示例：1d100、3d6+4、2d20-2");
+    showToast("骰子表达式格式示例：1d100、3d6+4、2d20kh1+5");
     return;
   }
-  recordGmDiceRoll(rawExpr, parts.join(""), String(total));
+  recordGmDiceRoll(rawExpr.trim(), parts.join(""), String(total));
 }
 
 function rollDaggerheartDualD12() {
@@ -5631,13 +2362,13 @@ function clearGmDiceHistory() {
   document.getElementById("gmDiceHistoryList").innerHTML = "";
 }
 
-function insertLatestDiceToEditor() {
+async function insertLatestDiceToEditor() {
   if (!STATE.latestDiceText) {
     showToast("请先投一次骰子");
     return;
   }
-  switchBlock("block3");
-  if (STATE.currentDocIsRichHtml) {
+  await switchBlock("block3");
+  if (STATE.currentDocIsRichHtml || STATE.currentDocReadOnly) {
     navigator.clipboard.writeText(STATE.latestDiceText);
     showToast("当前为只读视图，暗骰结果已复制到剪贴板");
     return;
@@ -5647,7 +2378,7 @@ function insertLatestDiceToEditor() {
 }
 
 async function forceExitStudioWindow() {
-  if (STATE.editorDirty && !STATE.currentDocIsRichHtml) {
+  if (STATE.editorDirty && !STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly && STUDIO_BUS.isRoomLoaded("block3")) {
     await saveCurrentDoc({ silent: true });
   }
   await fetch("/api/app/window-action", {
@@ -5657,33 +2388,703 @@ async function forceExitStudioWindow() {
   });
 }
 
-// Poll background auto-sync updates quietly every 20s so UI & mount options stay fresh
+
+// ==================== [乐高开关 & 独立沙盒扩展仓总控] (对应 backend/extension_manager.py) ====================
+STATE.optionalFeatures = { rail_search: true, rail_dice: true, rail_feedback: true };
+STATE.installedExtensions = [];
+STATE.activeExtensionId = "";
+
+function applyOptionalFeatureSwitchesToRail(opt) {
+  const cfg = Object.assign({ rail_search: true, rail_dice: true, rail_feedback: true }, opt || {});
+  STATE.optionalFeatures = cfg;
+  const searchBtn = document.getElementById("railSearchBtn");
+  if (searchBtn) searchBtn.style.display = cfg.rail_search ? "" : "none";
+  const diceBtn = document.getElementById("railDiceBtn");
+  if (diceBtn) {
+    diceBtn.style.display = cfg.rail_dice ? "" : "none";
+    if (!cfg.rail_dice) {
+      const pop = document.getElementById("gmDicePopover");
+      if (pop) pop.style.display = "none";
+    }
+  }
+  const fbBtn = document.getElementById("railFeedbackBtn");
+  if (fbBtn) fbBtn.style.display = cfg.rail_feedback ? "" : "none";
+}
+
+function _renderExtensionIconHtml(ext, sizePx = 20) {
+  if (ext && ext.icon_type === "image" && ext.icon_url) {
+    return `<img src="${escHtml(ext.icon_url)}" alt="" style="width:${sizePx}px;height:${sizePx}px;border-radius:5px;object-fit:cover;display:block;flex-shrink:0;" />`;
+  }
+  if (ext && ext.icon_type === "glyph" && ext.icon) {
+    const fs = Math.max(14, sizePx - 1);
+    return `<span style="width:${sizePx}px;height:${sizePx}px;display:inline-flex;align-items:center;justify-content:center;font-size:${fs}px;line-height:1;flex-shrink:0;">${escHtml(ext.icon)}</span>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" style="width:${sizePx}px;height:${sizePx}px;flex-shrink:0;">
+    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/>
+    <line x1="7" y1="7" x2="7.01" y2="7"/>
+  </svg>`;
+}
+
+function renderRailExtensionsSlot() {
+  const slot = document.getElementById("railExtensionsSlot");
+  if (!slot) return;
+  const enabledExts = (STATE.installedExtensions || []).filter(x => x.enabled && x.compatible);
+  const extViewActive = Boolean(document.getElementById("blockExtensionView")?.classList.contains("active"));
+  slot.innerHTML = enabledExts.map(ext => {
+    const bKey = `ext:${ext.id}`;
+    const isActive = extViewActive && STATE.activeExtensionId === ext.id;
+    return `
+      <button type="button" class="rail-btn ${isActive ? "active" : ""}" data-ext-block="${escHtml(bKey)}" data-ext-id="${escHtml(ext.id)}"
+        title="${escHtml(ext.name)} v${escHtml(ext.version)}（独立安全沙盒扩展）"
+        onclick="openExtensionRoom(this.dataset.extId)">
+        ${_renderExtensionIconHtml(ext, 20)}
+        <span>${escHtml(ext.short_label || "扩展")}</span>
+      </button>
+    `;
+  }).join("");
+}
+
+function renderExtensionBaySettingsUI(data) {
+  const teleBox = document.getElementById("archRuntimeStatusBox");
+  if (teleBox) {
+    const wb = (data && data.worker_bay) || {};
+    const rooms = STUDIO_BUS.getLoadedRoomsSummary();
+    const guardTxt = wb.job_object_guarded ? "Win32 内核防孤儿守护已激活" : "进程超时守护已激活";
+    const lastTxt = wb.last_task_name ? ` · 最近隔离任务: ${escHtml(wb.last_task_name)} (${wb.last_elapsed_ms || 0}ms)` : "";
+    teleBox.innerHTML =
+      `<div>🏠 <b>前端按需房间</b>：当前仅点亮 <span style="color:var(--qq-blue);font-weight:700;">${escHtml(rooms.join("、") || "核心底座")}</span>（未点开的板块占 0 内存）</div>` +
+      `<div style="margin-top:3px;">⚙️ <b>后台独立小车间</b>：<span style="color:var(--green);font-weight:700;">${escHtml(wb.state_label || "空闲睡眠中")}</span> · ${guardTxt} · 已隔离完成 ${Number(wb.total_completed || 0)} 次重活${lastTxt}</div>`;
+  }
+
+  const optBox = document.getElementById("optionalFeaturesList");
+  if (optBox && data && Array.isArray(data.optional_catalog)) {
+    const curOpt = data.optional_features || STATE.optionalFeatures;
+    optBox.innerHTML = data.optional_catalog.map(item => {
+      const checked = curOpt[item.id] !== false;
+      return `
+        <label class="ext-card-row" style="cursor:pointer;">
+          <div style="min-width:0;">
+            <div style="font-size:12.5px;font-weight:700;color:var(--text-primary);">${escHtml(item.name)}</div>
+            <div style="font-size:11px;color:var(--text-muted);">${escHtml(item.desc)}</div>
+          </div>
+          <input type="checkbox" data-feat-id="${escHtml(item.id)}" ${checked ? "checked" : ""} onchange="toggleOptionalStudioFeature(this.dataset.featId, this.checked)" style="width:16px;height:16px;accent-color:var(--qq-blue);flex-shrink:0;" />
+        </label>
+      `;
+    }).join("");
+  }
+
+  const extList = document.getElementById("installedExtensionsList");
+  if (extList) {
+    const exts = (data && data.extensions) || STATE.installedExtensions || [];
+    const slots = (data && data.official_slots) || [];
+    const rowsHtml = [];
+
+    exts.forEach(ext => {
+      const compatWarn = !ext.compatible
+        ? `<div style="font-size:11px;color:var(--red);margin-top:2px;">⚠️ ${escHtml(ext.compat_message || "版本不匹配")}</div>`
+        : "";
+      const storageTag = Number(ext.storage_kb || 0) > 0
+        ? `<span class="ver-pill" style="font-size:10px;opacity:0.88;">💾 存档 ${ext.storage_kb} KB</span>`
+        : "";
+      rowsHtml.push(`
+        <div class="ext-card-row">
+          <div style="min-width:0;flex:1;display:flex;align-items:flex-start;gap:9px;">
+            <div style="margin-top:2px;">${_renderExtensionIconHtml(ext, 22)}</div>
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <b style="font-size:12.5px;color:var(--text-primary);">${escHtml(ext.name)}</b>
+                <span class="ver-pill" style="font-size:10.5px;">v${escHtml(ext.version)} · ${ext.size_kb} KB</span>
+                ${storageTag}
+              </div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escHtml(ext.description || "独立安全沙盒扩展模块")}</div>
+              ${compatWarn}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            ${ext.enabled && ext.compatible ? `<button type="button" class="btn-action accent" style="height:26px;font-size:11.5px;padding:0 9px;" data-ext-id="${escHtml(ext.id)}" onclick="closeStudioSettingsModal();openExtensionRoom(this.dataset.extId)">打开</button>` : ""}
+            <input type="checkbox" title="启用或停用此扩展模块" data-ext-id="${escHtml(ext.id)}" ${ext.enabled ? "checked" : ""} ${!ext.compatible ? "disabled" : ""} onchange="toggleInstalledExtension(this.dataset.extId, this.checked)" style="width:16px;height:16px;accent-color:var(--qq-blue);" />
+            <button type="button" class="btn-ghost" style="height:26px;font-size:11.5px;color:var(--red);padding:0 6px;" data-ext-id="${escHtml(ext.id)}" data-ext-name="${escHtml(ext.name)}" onclick="uninstallExtensionModule(this.dataset.extId, this.dataset.extName)">卸载</button>
+          </div>
+        </div>
+      `);
+    });
+
+    slots.forEach(sl => {
+      if (exts.some(x => x.id === sl.slot_id)) return;
+      rowsHtml.push(`
+        <div class="ext-card-row" style="background:var(--bg-subtle);border-style:dashed;">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <b style="font-size:12.5px;color:var(--text-secondary);">${escHtml(sl.name)}</b>
+              <span class="env-chip ok" style="font-size:10.5px;">${escHtml(sl.badge)}</span>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escHtml(sl.desc)}</div>
+          </div>
+        </div>
+      `);
+    });
+
+    extList.innerHTML = rowsHtml.join("");
+  }
+}
+
+async function loadExtensionsAndOptionalFeatures() {
+  try {
+    const r = await fetch("/api/app/extensions");
+    const d = await r.json();
+    if (!d.ok) return;
+    STATE.installedExtensions = d.extensions || [];
+    applyOptionalFeatureSwitchesToRail(d.optional_features);
+    renderRailExtensionsSlot();
+    renderExtensionBaySettingsUI(d);
+  } catch (_e) {}
+}
+
+function openExtensionBayInSettings() {
+  openStudioSettingsModal();
+  const det = document.getElementById("settingsExtensionBayDetails");
+  if (det) {
+    det.open = true;
+    setTimeout(() => det.scrollIntoView({ behavior: "smooth", block: "nearest" }), 60);
+  }
+}
+
+async function toggleOptionalStudioFeature(featureId, enabled) {
+  try {
+    const r = await fetch("/api/app/extensions/optional-toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feature_id: featureId, enabled: Boolean(enabled) }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      applyOptionalFeatureSwitchesToRail(d.optional_features);
+      showToast(enabled ? "已开启侧栏快捷工具" : "已隐藏侧栏快捷工具（界面更精简）");
+    }
+  } catch (_e) {}
+}
+
+async function handleInstallExtensionZip(fileList) {
+  if (!fileList || !fileList.length) return;
+  const files = Array.from(fileList);
+  showToast(files.length > 1 ? `正在批量校验并安装 ${files.length} 个扩展包...` : "正在校验扩展包安全性与版本兼容...");
+  const installedList = [];
+  const failedList = [];
+  for (const f of files) {
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    try {
+      const r = await fetch("/api/app/extensions/install", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!d.ok) {
+        failedList.push(`${f.name}: ${d.error || "校验未通过"}`);
+      } else {
+        installedList.push(d.installed);
+      }
+    } catch (err) {
+      failedList.push(`${f.name}: ${err.message}`);
+    }
+  }
+  await loadExtensionsAndOptionalFeatures();
+  const extViewActive = Boolean(document.getElementById("blockExtensionView")?.classList.contains("active"));
+  if (extViewActive && STATE.activeExtensionId && installedList.some(x => x && x.id === STATE.activeExtensionId)) {
+    reloadActiveExtensionSandbox();
+  }
+  if (files.length === 1) {
+    if (failedList.length) {
+      showToast("扩展包安装拦截：" + failedList[0].replace(/^[^:]+:\s*/, ""), 4800);
+      return;
+    }
+    const inst = installedList[0];
+    if (inst && inst.upgraded_from) {
+      showToast(`🧩 已将「${inst.name}」从 v${inst.upgraded_from} 无损升级至 v${inst.version}（已保留原有存档）！`, 4200);
+    } else if (inst) {
+      showToast(`🧩 已安全安装扩展「${inst.name} v${inst.version}」，左侧栏已挂载入口！`, 3600);
+    }
+    return;
+  }
+  const okMsg = installedList.length ? `成功安装/升级 ${installedList.length} 个扩展` : "";
+  const errMsg = failedList.length ? `拦截 ${failedList.length} 个（${failedList[0]}）` : "";
+  showToast(`🧩 批量处理完成：${[okMsg, errMsg].filter(Boolean).join("；")}`, 4800);
+}
+
+async function toggleInstalledExtension(extId, enabled) {
+  try {
+    const r = await fetch("/api/app/extensions/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: extId, enabled: Boolean(enabled) }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      showToast("切换失败：" + d.error, 3800);
+      await loadExtensionsAndOptionalFeatures();
+      return;
+    }
+    if (!enabled && STATE.activeExtensionId === extId) {
+      STATE.activeExtensionId = "";
+      const frame = document.getElementById("extSandboxFrame");
+      if (frame) {
+        frame.src = "about:blank";
+        frame.removeAttribute("src");
+      }
+      await switchBlock("block1");
+    }
+    await loadExtensionsAndOptionalFeatures();
+    showToast(enabled ? "已启用扩展模块" : "已停用扩展模块（已释放沙盒资源）");
+  } catch (_e) {}
+}
+
+async function uninstallExtensionModule(extId, extName) {
+  const displayName = extName || extId;
+  if (!confirm(`确定卸载扩展模块「${displayName}」吗？`)) return;
+
+  let hasData = false;
+  let storageKb = 0;
+  let extraFolders = [];
+  try {
+    const pr = await fetch(`/api/app/extensions/${encodeURIComponent(extId)}/uninstall-preview`);
+    const pd = await pr.json();
+    if (pd && pd.ok) {
+      hasData = Boolean(pd.has_storage);
+      storageKb = Number(pd.storage_kb || 0);
+      extraFolders = Array.isArray(pd.extra_folders) ? pd.extra_folders : [];
+    }
+  } catch (_e) {
+    const extObj = (STATE.installedExtensions || []).find(x => x.id === extId);
+    hasData = Boolean(extObj && Number(extObj.storage_kb || 0) > 0);
+    storageKb = extObj ? Number(extObj.storage_kb || 0) : 0;
+    extraFolders = (extObj && Array.isArray(extObj.extra_folder_items)) ? extObj.extra_folder_items : [];
+  }
+
+  let clearData = false;
+  if (hasData) {
+    clearData = confirm(
+      `检测到「${displayName}」留有 ${storageKb} KB 本地存档。\n\n` +
+      `点「确定」彻底清空该扩展存档；\n` +
+      `点「取消」仅卸载程序并保留存档（方便日后重装继续用）。`
+    );
+  }
+
+  let deleteExtraFolders = false;
+  if (extraFolders.length > 0) {
+    const folderLines = extraFolders.map(
+      fd => `• ${fd.rel_path}（${fd.file_count || 0} 个文件 · ${fd.size_kb || 0} KB）`
+    ).join("\n");
+    deleteExtraFolders = confirm(
+      `检测到插件「${displayName}」额外生成了以下 ${extraFolders.length} 个文件夹：\n\n` +
+      `${folderLines}\n\n` +
+      `是否一同删除这些文件夹及其内部所有文件？\n` +
+      `点「确定」＝ 一同彻底删除上述文件夹与内部文件；\n` +
+      `点「取消」＝ 仅卸载插件，保留这些文件夹与文件。`
+    );
+  }
+
+  try {
+    const qs = new URLSearchParams();
+    if (clearData) qs.set("clear_data", "1");
+    if (deleteExtraFolders) qs.set("delete_extra_folders", "1");
+    const qStr = qs.toString() ? `?${qs.toString()}` : "";
+    const r = await fetch(`/api/app/extensions/${encodeURIComponent(extId)}${qStr}`, { method: "DELETE" });
+    const d = await r.json();
+    if (!d.ok) {
+      showToast("卸载失败：" + d.error);
+      return;
+    }
+    if (STATE.activeExtensionId === extId) {
+      STATE.activeExtensionId = "";
+      const frame = document.getElementById("extSandboxFrame");
+      if (frame) {
+        frame.src = "about:blank";
+        frame.removeAttribute("src");
+      }
+      await switchBlock("block1");
+    }
+    await loadExtensionsAndOptionalFeatures();
+    if (deleteExtraFolders && Array.isArray(d.deleted_extra_folders) && d.deleted_extra_folders.length > 0) {
+      if (typeof loadWorkspaceTree === "function") {
+        try { await loadWorkspaceTree({ skipAutoOpen: true }); } catch (_e) {}
+      }
+    }
+    const notes = [];
+    if (clearData) notes.push("已清空存档");
+    if (deleteExtraFolders && d.deleted_extra_folders && d.deleted_extra_folders.length) {
+      notes.push(`已一并清理 ${d.deleted_extra_folders.length} 个插件文件夹`);
+    }
+    showToast(notes.length ? `已卸载「${displayName}」（${notes.join("、")}）` : `已卸载扩展模块「${displayName}」`);
+  } catch (_e) {}
+}
+
+async function openExtensionRoom(extId) {
+  const ext = (STATE.installedExtensions || []).find(x => x.id === extId && x.enabled && x.compatible);
+  if (!ext) {
+    showToast("该扩展未启用或版本不兼容");
+    return;
+  }
+  await switchBlock(`ext:${ext.id}`);
+  document.getElementById("extActiveTitle").textContent = ext.name;
+  document.getElementById("extActiveVer").textContent = `v${ext.version} · 独立无同源安全沙盒`;
+  const frame = document.getElementById("extSandboxFrame");
+  if (STATE.activeExtensionId !== ext.id || !frame.getAttribute("src")) {
+    STATE.activeExtensionId = ext.id;
+    frame.src = `${ext.sandbox_url}?v=${Date.now()}`;
+  }
+}
+
+function reloadActiveExtensionSandbox() {
+  if (!STATE.activeExtensionId) return;
+  const ext = (STATE.installedExtensions || []).find(x => x.id === STATE.activeExtensionId);
+  const frame = document.getElementById("extSandboxFrame");
+  if (ext && frame) {
+    frame.src = `${ext.sandbox_url}?v=${Date.now()}`;
+    showToast(`已重载扩展模块「${ext.name}」`);
+  }
+}
+
+async function _buildSanitizedReplayBridgePayload(opts = {}) {
+  const offset = Math.max(0, Number(opts.offset || 0) || 0);
+  const limit = Math.max(1, Math.min(5000, Number(opts.limit || 1500) || 1500));
+  const r = await fetch(`/api/app/extensions/replay-snapshot?offset=${offset}&limit=${limit}`);
+  const d = await r.json();
+  return {
+    theme_mode: STATE.studioSettings?.theme_mode || "light",
+    speaker_colors: STATE.speakerColors || {},
+    session: d.ok ? d : { loaded: false, total_lines: 0, offset: 0, limit: 0, has_more: false, next_offset: 0, lines: [], character_states: [] },
+  };
+}
+
+function notifyActiveExtensionThemeChanged(themeMode) {
+  const extView = document.getElementById("blockExtensionView");
+  const frame = document.getElementById("extSandboxFrame");
+  if (!STATE.activeExtensionId || !extView || !extView.classList.contains("active") || !frame || !frame.contentWindow) return;
+  frame.contentWindow.postMessage({ type: "TRPG_THEME_CHANGED", payload: { theme_mode: themeMode || "light" } }, "*");
+}
+
+function notifyActiveExtensionDiceRolled(rollPayload) {
+  const extView = document.getElementById("blockExtensionView");
+  const frame = document.getElementById("extSandboxFrame");
+  if (!STATE.activeExtensionId || !extView || !extView.classList.contains("active") || !frame || !frame.contentWindow) return;
+  frame.contentWindow.postMessage({ type: "TRPG_DICE_ROLLED", payload: rollPayload }, "*");
+}
+
+async function pushReplayContextToActiveExtension() {
+  const frame = document.getElementById("extSandboxFrame");
+  if (!STATE.activeExtensionId || !frame || !frame.contentWindow) {
+    showToast("当前没有正在运行的扩展模块");
+    return;
+  }
+  const snap = await _buildSanitizedReplayBridgePayload();
+  frame.contentWindow.postMessage({ type: "TRPG_STUDIO_SNAPSHOT", payload: snap }, "*");
+  showToast("📤 已向沙盒扩展投递最新跑团对白与血条快照");
+}
+
+const _EXT_RATE_LAST_MS = Object.create(null);
+function _allowExtActionRate(extId, bucket, minIntervalMs) {
+  const key = `${extId}::${bucket}`;
+  const now = Date.now();
+  const prev = _EXT_RATE_LAST_MS[key] || 0;
+  if (now - prev < minIntervalMs) return false;
+  _EXT_RATE_LAST_MS[key] = now;
+  return true;
+}
+
+const _SAFE_EXT_DOWNLOAD_EXTS = new Set([".json", ".md", ".txt", ".csv", ".srt", ".ass", ".vtt", ".xml", ".yaml", ".yml"]);
+const _WIN_RESERVED_FILENAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const _EXT_BRIDGE_CAPABILITIES = [
+  "get_capabilities",
+  "get_replay_snapshot",
+  "get_theme",
+  "toast",
+  "storage_get",
+  "storage_set",
+  "read_package_text",
+  "copy_text",
+  "download_file",
+  "save_markdown_draft",
+];
+
+function _sanitizeExtOutputFilename(rawName, defaultBase, fallbackExt) {
+  let cleaned = String(rawName || "")
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/[ .]+$/g, "")
+    .trim()
+    .slice(0, 80);
+  if (!cleaned) cleaned = defaultBase + fallbackExt;
+  const stem = cleaned.split(".")[0];
+  if (_WIN_RESERVED_FILENAME_RE.test(stem)) {
+    cleaned = "_" + cleaned;
+  }
+  return cleaned;
+}
+
+function _buildUniqueDraftRelPath(fname) {
+  const baseRel = `drafts/${fname}`;
+  const mods = Array.isArray(STATE.workspaceModules) ? STATE.workspaceModules : [];
+  const draftMod = mods.find(m => m && m.id === "drafts");
+  const existingFiles = (draftMod && Array.isArray(draftMod.files)) ? draftMod.files : [];
+  const exists = existingFiles.some(f => f && String(f.rel_path || "").toLowerCase() === baseRel.toLowerCase());
+  if (!exists) return { relPath: baseRel, renamed: false };
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const dot = fname.lastIndexOf(".");
+  const stem = dot > 0 ? fname.slice(0, dot) : fname;
+  const ext = dot > 0 ? fname.slice(dot) : ".md";
+  return { relPath: `drafts/${stem.slice(0, 62)}_${stamp}${ext}`, renamed: true };
+}
+
+async function _copyTextWithFallback(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch (_e) {
+    return false;
+  }
+}
+
+// Strict controlled `postMessage` broker for opaque-origin sandboxed extensions (active view only + rate limits + user consent!)
+window.addEventListener("message", async (ev) => {
+  const extView = document.getElementById("blockExtensionView");
+  if (!extView || !extView.classList.contains("active")) return;
+  const frame = document.getElementById("extSandboxFrame");
+  if (!frame || !frame.contentWindow || ev.source !== frame.contentWindow) return;
+  const extId = String(STATE.activeExtensionId || "").trim();
+  if (!extId) return;
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object" || msg.type !== "TRPG_EXT_REQUEST") return;
+  const expectedSource = ev.source;
+  const reqId = String(msg.reqId || "");
+  const action = String(msg.action || "");
+  const reply = (ok, extra = {}) => {
+    const curView = document.getElementById("blockExtensionView");
+    const curFrame = document.getElementById("extSandboxFrame");
+    if (
+      STATE.activeExtensionId === extId &&
+      curView && curView.classList.contains("active") &&
+      curFrame && curFrame.contentWindow && curFrame.contentWindow === expectedSource
+    ) {
+      curFrame.contentWindow.postMessage({ type: "TRPG_EXT_RESPONSE", reqId, ok: Boolean(ok), ...extra }, "*");
+    }
+  };
+
+  if (action === "get_capabilities") {
+    reply(true, { payload: { bridge_version: "1.1", ext_id: extId, actions: _EXT_BRIDGE_CAPABILITIES } });
+  } else if (action === "get_replay_snapshot") {
+    const snap = await _buildSanitizedReplayBridgePayload({ offset: msg.offset, limit: msg.limit });
+    reply(true, { payload: snap });
+  } else if (action === "get_theme") {
+    reply(true, { payload: { theme_mode: STATE.studioSettings?.theme_mode || "light" } });
+  } else if (action === "toast" && typeof msg.text === "string") {
+    if (!_allowExtActionRate(extId, "toast", 400)) {
+      reply(false, { error: "提示弹窗过于频繁，请稍后再试" });
+      return;
+    }
+    showToast(`🧩 [${extId}] ${msg.text.slice(0, 80)}`);
+    reply(true);
+  } else if (action === "storage_get") {
+    try {
+      const keysArr = Array.isArray(msg.keys) ? msg.keys.map(k => String(k || "").trim()).filter(Boolean) : [];
+      const q = keysArr.length ? `?keys=${encodeURIComponent(keysArr.join(","))}` : "";
+      const r = await fetch(`/api/app/extensions/${encodeURIComponent(extId)}/storage${q}`);
+      const d = await r.json();
+      if (!d.ok) reply(false, { error: d.error || "读取存档失败" });
+      else reply(true, { payload: d.data || {} });
+    } catch (err) {
+      reply(false, { error: err.message });
+    }
+  } else if (action === "storage_set") {
+    if (!_allowExtActionRate(extId, "storage_set", 220)) {
+      reply(false, { error: "存档写入过于频繁，请稍候" });
+      return;
+    }
+    try {
+      const r = await fetch(`/api/app/extensions/${encodeURIComponent(extId)}/storage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: msg.mode || "merge",
+          data: msg.data,
+          keys: Array.isArray(msg.keys) ? msg.keys : undefined,
+        }),
+      });
+      const d = await r.json();
+      if (!d.ok) reply(false, { error: d.error || "保存存档失败" });
+      else reply(true, { payload: { size_bytes: d.size_bytes, key_count: d.key_count } });
+    } catch (err) {
+      reply(false, { error: err.message });
+    }
+  } else if (action === "read_package_text") {
+    try {
+      const relPath = String(msg.path || "").trim();
+      const r = await fetch(`/api/app/extensions/${encodeURIComponent(extId)}/asset-text?path=${encodeURIComponent(relPath)}`);
+      const d = await r.json();
+      if (!d.ok) reply(false, { error: d.error || "读取包内文件失败" });
+      else reply(true, { payload: { path: d.path, text: d.text, json: d.json } });
+    } catch (err) {
+      reply(false, { error: err.message });
+    }
+  } else if (action === "copy_text") {
+    if (!_allowExtActionRate(extId, "copy_text", 500)) {
+      reply(false, { error: "复制频率过高，请稍候" });
+      return;
+    }
+    const text = typeof msg.text === "string" ? msg.text : "";
+    if (!text || text.length > 512 * 1024) {
+      reply(false, { error: "待复制内容为空或超出 512KB 上限" });
+      return;
+    }
+    const ok = await _copyTextWithFallback(text);
+    if (ok) showToast(`📋 [${extId}] 已复制到系统剪贴板`);
+    reply(ok, ok ? {} : { error: "剪贴板写入被拒绝" });
+  } else if (action === "download_file") {
+    if (!_allowExtActionRate(extId, "download_file", 1200)) {
+      reply(false, { error: "文件下载过于频繁，请稍候" });
+      return;
+    }
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (!content || content.length > 8 * 1024 * 1024) {
+      reply(false, { error: "导出内容为空或超出 8MB 安全上限" });
+      return;
+    }
+    const safeName = _sanitizeExtOutputFilename(msg.filename, `${extId}_export`, ".txt");
+    const dotIdx = safeName.lastIndexOf(".");
+    const extLow = dotIdx >= 0 ? safeName.slice(dotIdx).toLowerCase() : "";
+    if (!_SAFE_EXT_DOWNLOAD_EXTS.has(extLow)) {
+      reply(false, { error: `安全拦截：不允许扩展下载「${extLow || "无后缀"}」类型文件（仅允许 .json/.md/.txt/.csv/.srt/.ass/.vtt 等纯数据文档）` });
+      return;
+    }
+    try {
+      const mime = extLow === ".json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8";
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = safeName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      showToast(`💾 [${extId}] 已安全导出文件：${safeName}`);
+      reply(true, { payload: { filename: safeName } });
+    } catch (err) {
+      reply(false, { error: err.message });
+    }
+  } else if (action === "save_markdown_draft") {
+    if (!_allowExtActionRate(extId, "save_markdown_draft", 1500)) {
+      reply(false, { error: "保存草稿过于频繁，请稍候" });
+      return;
+    }
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (!content.trim() || content.length > 2 * 1024 * 1024) {
+      reply(false, { error: "草稿内容为空或超出 2MB 上限" });
+      return;
+    }
+    let fname = _sanitizeExtOutputFilename(msg.filename || msg.title, `${extId}_笔记`, ".md");
+    if (!fname.toLowerCase().endsWith(".md")) fname += ".md";
+    if (!Array.isArray(STATE.workspaceModules) || !STATE.workspaceModules.length) {
+      await fetchWorkspaceTreeLite();
+    }
+    const { relPath, renamed } = _buildUniqueDraftRelPath(fname);
+    const extObj = (STATE.installedExtensions || []).find(x => x.id === extId);
+    const extLabel = (extObj && extObj.name) || extId;
+    const renameHint = renamed ? "\n（检测到草稿箱已有同名文档，已自动追加时间戳避开重名，绝不覆盖旧稿）" : "";
+    if (!confirm(`扩展模块「${extLabel}」请求将一段 ${content.length} 字的 Markdown 笔记保存到你的左侧写作草稿箱：\n\n目标路径：${relPath}${renameHint}\n\n是否同意保存？`)) {
+      reply(false, { error: "用户已取消保存" });
+      return;
+    }
+    try {
+      const r = await fetch("/api/workspace/file", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath, content }),
+      });
+      const d = await r.json();
+      if (!d.ok) {
+        reply(false, { error: d.error || "写入草稿箱失败" });
+        return;
+      }
+      await loadWorkspaceTree();
+      showToast(`📝 已同意「${extLabel}」存入草稿箱：${relPath}`, 3600);
+      reply(true, { payload: { rel_path: relPath } });
+    } catch (err) {
+      reply(false, { error: err.message });
+    }
+  } else {
+    reply(false, { error: "Unsupported sandbox action" });
+  }
+});
+
+(function initExtensionDropZone() {
+  window.addEventListener("DOMContentLoaded", () => {
+    const dz = document.getElementById("extDropInstallZone");
+    if (!dz) return;
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        handleInstallExtensionZip(e.dataTransfer.files);
+      }
+    });
+  });
+})();
+
+// Poll background auto-sync updates quietly every 20s (only refreshes already-awake rooms!)
 setInterval(async () => {
   try {
     const r = await fetch("/api/qq/auto-sync");
     const d = await r.json();
     if (d.ok && d.last_global_sync_ts && d.last_global_sync_ts > STATE.lastGlobalSyncTs) {
       STATE.lastGlobalSyncTs = d.last_global_sync_ts;
-      await Promise.all([loadWorkspaceTree(), loadLogMountOptions(), loadQQGroups()]);
+      const tasks = [fetchWorkspaceTreeLite()];
+      if (STUDIO_BUS.isRoomLoaded("block4")) tasks.push(loadLogMountOptions());
+      if (STUDIO_BUS.isRoomLoaded("block1")) tasks.push(loadQQGroups());
+      await Promise.all(tasks);
     }
   } catch (_e) {}
 }, 20000);
 
-// ==================== Bootstrap ====================
+// ==================== Modular Lazy Bootstrap ====================
 window.addEventListener("DOMContentLoaded", async () => {
-  applyB3ViewVisibility();
+  const rightOpen = !document.getElementById("rightStage")?.classList.contains("collapsed");
+  const bootRooms = [STUDIO_BUS.ensureRoomLoaded("block1")];
+  if (rightOpen) bootRooms.push(STUDIO_BUS.ensureRoomLoaded("block4"));
+  await Promise.all(bootRooms);
+
   checkQQStatus();
-  await Promise.all([
+  const initTasks = [
     loadStudioSettings(),
     loadAppIconMeta(),
+    loadExtensionsAndOptionalFeatures(),
     loadQQGroups(),
     restoreActiveSessionIfLoaded(),
-    loadWorkspaceTree(),
-    loadUploads(),
-    loadLogMountOptions(),
-    loadAgyConfig(),
-  ]);
-  renderCtxPills();
+    fetchWorkspaceTreeLite(),
+  ];
+  if (rightOpen) {
+    initTasks.push(loadUploads(), loadLogMountOptions(), loadAgyConfig());
+  }
+  await Promise.all(initTasks);
+  if (rightOpen && typeof renderCtxPills === "function") {
+    renderCtxPills();
+  }
+
+  // Note: `room_block2.js` (染色), `room_block3.js` (写作与所见即所得), and `room_about.js` (关于/裁剪器/社区弹窗)
+  // remain 100% sleeping on disk at startup (0 parse cost, 0 hidden DOM render) until opened!
 
   // Check GitHub release update automatically on every startup (~1.2s non-blocking delay) and every 24 hours!
   setTimeout(() => { runAutoGithubUpdateCheck("startup"); }, 1200);

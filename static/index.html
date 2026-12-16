@@ -57,6 +57,9 @@
           <span>写作</span>
         </button>
 
+        <!-- Dynamic Sandboxed Extensions Slot (Populated by STUDIO_BUS when optional `.zip` extensions are enabled) -->
+        <div id="railExtensionsSlot" style="display:flex;flex-direction:column;gap:4px;width:100%;align-items:center;"></div>
+
         <button class="rail-btn" data-block="blockAbout" onclick="switchBlock('blockAbout')" title="关于 Trpg is all you need · 版本日志 · GitHub 接口与运行日志">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"/>
@@ -64,6 +67,14 @@
             <line x1="12" y1="8" x2="12.01" y2="8"/>
           </svg>
           <span>关于</span>
+        </button>
+
+        <button class="rail-btn" id="railFeedbackBtn" onclick="openCommunityPortalModal()" title="官方交流 QQ 群与问题反馈保密入口（防爬防刷保护，不直发裸链）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="M9.5 11.5l2 2 3.5-3.5"/>
+          </svg>
+          <span>反馈</span>
         </button>
       </div>
 
@@ -156,7 +167,7 @@
               </label>
               <div style="display:flex;align-items:center;gap:5px;">
                 <span>条数</span>
-                <input type="number" id="b1Limit" class="input-clean" value="800" min="50" max="5000" style="width:72px;height:28px;padding:0 7px;" />
+                <input type="number" id="b1Limit" class="input-clean" value="" placeholder="不限" min="10" max="50000" title="留空默认不限（最高 50,000 条），也可手动填具体条数如 800" style="width:72px;height:28px;padding:0 7px;" />
               </div>
             </div>
 
@@ -187,6 +198,7 @@
               <button class="btn-ghost" id="b1CopyExportBtn" style="display:none;color:var(--qq-blue);font-weight:600;" onclick="copyLastExportFileToClipboard()" title="将刚导出的文件放入系统剪贴板，切到 QQ 群直接 Ctrl+V 发送">📋 复制发群</button>
               <button class="btn-ghost" onclick="exportBaseLog('txt')">导出 TXT</button>
               <button class="btn-ghost" onclick="exportBaseLog('json')">导出 JSON</button>
+              <button class="btn-ghost" onclick="openB1ExportMembersModal()" title="按唯一 QQ 号筛选指定成员导出专属 Markdown，彻底杜绝改名片混人">👤 按人导出</button>
               <button class="btn-action accent" onclick="switchBlock('block2')">去染色导出 →</button>
             </div>
           </header>
@@ -258,6 +270,9 @@
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
               <input type="checkbox" id="b2HideTimestamps" onchange="saveProfileAndRefresh()" /> 取消显示消息时间（纯净小说/剧本排版）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;" title="默认勾选隐藏 QQ 号保护跑团分享隐私；取消勾选后会在角色名后附带 (QQ:xxx) 防止改名片混人">
+              <input type="checkbox" id="b2HideQqUin" checked onchange="saveProfileAndRefresh()" /> 隐藏发言人 QQ 号（取消则显示防混人）
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
               <input type="checkbox" id="b2DiceBadges" checked onchange="saveProfileAndRefresh()" /> 检定大成功/大失败高亮徽章
@@ -365,7 +380,7 @@
               <button class="btn-action accent" id="b2OpenInB3Btn" style="display:none;" onclick="openLastExportedInB3()">在写作区查看 →</button>
             </div>
           </header>
-          <iframe id="b2PreviewFrame" style="flex:1;width:100%;border:none;background:#ffffff;"></iframe>
+          <iframe id="b2PreviewFrame" sandbox="allow-scripts" style="flex:1;width:100%;border:none;background:#ffffff;"></iframe>
         </div>
       </section>
 
@@ -387,9 +402,23 @@
           <div class="b3-nav-cats" id="b3ModuleTabs"></div>
           <div class="b3-target-dir-bar" id="b3TargetDirBar">
             <span class="b3-target-dir-path" id="b3TargetDirLabel">目录: 世界书与设定集</span>
-            <div style="display:flex;align-items:center;gap:4px;">
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
               <button class="f-mini-btn" id="b3ChronicleBtn" style="display:none;color:var(--qq-blue);font-weight:700;" onclick="toggleB3ChronicleView()" title="按战役时间轴浏览归档跑团 Log">🗓️ 时间轴</button>
               <button class="f-mini-btn" id="b3ResetDirBtn" style="display:none;" onclick="resetB3TargetSubdir()" title="切回当前模块根目录">根目录</button>
+              <button class="f-mini-btn" id="b3MultiSelectBtn" onclick="toggleB3MultiSelectMode()" title="开启或退出多选模式（也支持直接按住 Ctrl / Shift 点击文档多选）">多选</button>
+            </div>
+          </div>
+          <div class="b3-batch-bar" id="b3BatchBar" style="display:none;">
+            <div class="b3-batch-top">
+              <span class="b3-batch-count" id="b3BatchCountLabel">已选 0 项</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button type="button" class="f-mini-btn" id="b3BatchSelectAllBtn" onclick="toggleB3SelectAllVisible()" title="全选或取消全选当前列表可见文档">全选</button>
+                <button type="button" class="f-mini-btn" onclick="exitB3MultiSelectMode()" title="退出多选模式 (Esc)">退出</button>
+              </div>
+            </div>
+            <div class="b3-batch-actions">
+              <button type="button" class="b3-batch-btn mount" id="b3BatchMountAiBtn" onclick="batchMountB3SelectedToAi()" title="将选中的文档一键勾选挂载至右侧 AI 讨论栏">🤖 挂载至 AI</button>
+              <button type="button" class="b3-batch-btn danger" id="b3BatchDeleteBtn" onclick="batchDeleteB3Selected()" disabled title="一键批量删除所有选中的文档与文件夹 (Delete)">🗑️ 批量删除</button>
             </div>
           </div>
           <div class="b3-file-list" id="b3FileList"></div>
@@ -409,6 +438,7 @@
                 <button class="seg-btn" data-vmode="edit" onclick="setB3ViewMode('edit')">编辑</button>
                 <button class="seg-btn" data-vmode="split" onclick="setB3ViewMode('split')">双栏</button>
               </div>
+              <button class="btn-ghost" id="b3WysiwygToggleBtn" onclick="toggleB3WysiwygMode()" title="切换 Markdown 纯源码编辑模式（点击「编辑」默认为所见即所得）">&lt;/&gt; 源码</button>
               <button class="btn-action accent" id="b3SaveBtn" onclick="saveCurrentDoc()">保存</button>
             </div>
           </header>
@@ -424,7 +454,6 @@
                 <button class="btn-ghost" onclick="insertMdSyntax('> ', '')">引用</button>
                 <button class="btn-ghost" onclick="insertMdSyntax('[[', ']]')">双链</button>
                 <button class="btn-ghost" onclick="insertClockTemplate()">命刻</button>
-                <button class="btn-ghost" id="b3WysiwygToggleBtn" onclick="toggleB3WysiwygMode()" title="切换纯文本 Markdown 源码或所见即所得可视化编辑">✨ 所见即所得</button>
                 <span class="b3-toolbar-divider"></span>
               </div>
               <span id="b3WordCountBadge" class="word-count-pill" title="当前文档总字数与预计阅读耗时">0 字</span>
@@ -466,14 +495,14 @@
             </aside>
             <!-- Pain point #20: Campaign Chronicle Timeline View -->
             <div id="b3ChroniclePane" class="white-scroll-pane" style="display:none;"></div>
-            <iframe id="b3RichDocFrame" style="display:none;flex:1;width:100%;height:100%;border:none;background:#ffffff;"></iframe>
+            <iframe id="b3RichDocFrame" style="display:none;flex:1;width:100%;height:100%;border:none;background:var(--bg-canvas);"></iframe>
 
             <div id="b3RefDrawer" class="ref-log-drawer">
               <div style="height:40px;padding:0 14px;border-bottom:1px solid var(--border);background:var(--bg-sidebar);display:flex;align-items:center;justify-content:space-between;font-size:12.5px;font-weight:700;">
                 <span>当前提取群聊对照</span>
                 <button class="btn-ghost" onclick="toggleB3RefDrawer()">关闭</button>
               </div>
-              <iframe id="b3RefFrame" style="flex:1;border:none;width:100%;background:#ffffff;"></iframe>
+              <iframe id="b3RefFrame" sandbox="allow-scripts" style="flex:1;border:none;width:100%;background:var(--bg-canvas);"></iframe>
             </div>
           </div>
         </div>
@@ -501,8 +530,10 @@
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
                 <button class="btn-action" onclick="openEnvDoctorModal()">🩺 环境自检</button>
+                <button class="btn-action" onclick="openExtensionBayInSettings()">🧩 模块与扩展仓</button>
                 <button class="btn-action" onclick="downloadFullBackupZip()">📦 导出全量备份</button>
                 <button class="btn-action" onclick="openIconLibraryModal({type:'app', id:'app', label:'软件主图标（同步快捷方式与任务栏）'})">图标库 / 更换图标</button>
+                <button class="btn-action accent" onclick="openCommunityPortalModal()">🛡️ 交流群与反馈</button>
                 <button class="btn-action accent" onclick="checkGithubUpdate()">检查更新</button>
               </div>
             </div>
@@ -540,6 +571,20 @@
                 </div>
               </div>
               <div id="aboutCreditsBody" style="font-size:13px;line-height:1.68;color:var(--text-secondary);"></div>
+            </div>
+
+            <!-- 1.8 Protected Official QQ Group & Anti-Spam Feedback Portal Card (Zero Raw URLs in DOM) -->
+            <div class="about-card" id="aboutCommunityShieldCard">
+              <div class="about-card-head">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="about-card-title">🛡️ 官方交流群与问题反馈（保密防刷通道）</span>
+                  <span class="env-chip ok" style="font-size:11.5px;">🔒 防爬虫混淆保护 · 不直发裸链</span>
+                </div>
+                <button class="btn-cta" style="height:32px;font-size:12.5px;padding:0 14px;" onclick="openCommunityPortalModal()">打开反馈与加群保密面板</button>
+              </div>
+              <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.65;">
+                为防止开源代码被自动化爬虫扫号骚扰或恶意刷爆反馈表单，官方 QQ 交流群号与在线反馈收集表均采用<strong>本机点击按需解锁唤起</strong>，不在界面或源码中明文直发链接。点击右上角按钮（或左侧边栏<strong>「反馈」</strong>盾牌图标）即可一键复制群号、安全打开反馈收集表与修复进度看板。
+              </div>
             </div>
 
             <!-- 2. Permanently Locked Official GitHub Repository & Auto-Update Interface Card -->
@@ -607,6 +652,26 @@
             </div>
 
           </div>
+        </div>
+      </section>
+
+      <!-- ==================== [SECTION 6 · 沙盒扩展独立房间] 严格无同源 allow-scripts 隔离容器 (对应 backend/extension_manager.py) ==================== -->
+      <section id="blockExtensionView" class="block-view">
+        <div class="stage-main" style="display:flex;flex-direction:column;height:100%;background:var(--bg-canvas);">
+          <header class="stage-header" style="justify-content:space-between;gap:12px;">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+              <span class="ver-pill" style="font-size:11.5px;">🧩 独立沙盒扩展模块</span>
+              <b id="extActiveTitle" style="font-size:14.5px;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">扩展模块</b>
+              <span id="extActiveVer" style="font-size:11.5px;color:var(--text-muted);"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              <button type="button" class="btn-action" style="height:30px;font-size:12px;" onclick="pushReplayContextToActiveExtension()" title="通过只读传话总线向当前沙盒扩展投递最新提取的对白与血条快照">📤 同步当前跑团快照</button>
+              <button type="button" class="btn-action" style="height:30px;font-size:12px;" onclick="reloadActiveExtensionSandbox()">🔄 重载模块</button>
+              <button type="button" class="btn-action" style="height:30px;font-size:12px;" onclick="openExtensionBayInSettings()">⚙️ 模块管理</button>
+            </div>
+          </header>
+          <!-- STRICT SECURITY: sandbox="allow-scripts" WITHOUT allow-same-origin prevents reading X-Studio-Token or calling /api/* -->
+          <iframe id="extSandboxFrame" sandbox="allow-scripts" referrerpolicy="no-referrer" style="flex:1;width:100%;height:100%;border:none;background:var(--bg-canvas);"></iframe>
         </div>
       </section>
 
@@ -716,10 +781,11 @@
         <div class="composer-box">
           <textarea id="b4ChatInput" placeholder="输入问题或创作指令（Enter 发送，Shift + Enter 换行）..."></textarea>
           <div class="composer-actions">
-            <span id="composerMountHint" style="font-size:11.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52%;">已同步：当前文档</span>
-            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-              <button type="button" class="btn-action" style="height:30px;padding:0 10px;font-size:11.5px;" onclick="exportMountedPromptForWebAi()" title="零 API Key 模式：将当前勾选的群聊 Log、世界书与问题一键打包复制到剪贴板，可直接粘贴到免费网页版 DeepSeek / 豆包 / Kimi">📋 打包去网页AI</button>
-              <button class="btn-cta" id="b4SendBtn" style="height:32px;padding:0 16px;font-size:13px;border-radius:8px;" onclick="sendAgyMessage()">发送</button>
+            <span id="composerMountHint" style="font-size:11.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:38%;">已同步：当前文档</span>
+            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+              <button type="button" id="b4EcoModeBtn" class="btn-action b4-eco-pill eco-on" style="height:30px;padding:0 9px;font-size:11.5px;" onclick="toggleB4EcoMode()" title="省流直答模式（默认开启）：10万字以内直接贴正文一轮答完，严禁 AI 乱翻硬盘滚雪球烧额度；点击可切换为允许深度查文件模式">🍃 省流直答</button>
+              <button type="button" class="btn-action" style="height:30px;padding:0 9px;font-size:11.5px;" onclick="exportMountedPromptForWebAi()" title="零 API Key 模式：将当前勾选的群聊 Log、世界书与问题一键打包复制到剪贴板，可直接粘贴到免费网页版 DeepSeek / 豆包 / Kimi">📋 打包网页AI</button>
+              <button class="btn-cta" id="b4SendBtn" style="height:32px;padding:0 15px;font-size:13px;border-radius:8px;" onclick="onB4SendOrStopClick()">发送</button>
             </div>
           </div>
         </div>
@@ -920,9 +986,47 @@
     </div>
   </div>
 
+  <!-- Block 1: Export by QQ UIN (Member Filter) Modal -->
+  <div class="modal-mask" id="b1ExportMembersModal">
+    <div class="modal-panel" style="width:540px;max-width:94vw;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+        <h3 style="font-size:16.5px;margin:0;">👤 按 QQ 号筛人导出专属 Markdown</h3>
+        <button type="button" class="btn-ghost" style="font-size:12px;" onclick="closeB1ExportMembersModal()">关闭</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;line-height:1.5;">
+        严格按唯一 QQ 号聚合全部曾用名片，只导出所选成员本人发言至 <code>workspace/logs/</code>，供 AI 侧写或归档不混人。
+      </p>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+        <input type="text" id="b1MemberSearchInput" class="input-clean" style="flex:1;height:32px;" placeholder="搜群名片、昵称或 QQ 号..." oninput="renderB1ExportMembersList()" />
+        <button type="button" class="btn-ghost" style="height:32px;font-size:12px;" onclick="selectAllB1Members(true)">全选当前</button>
+        <button type="button" class="btn-ghost" style="height:32px;font-size:12px;" onclick="selectAllB1Members(false)">清空</button>
+      </div>
+      <div id="b1MembersChecklist" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px 8px;background:var(--bg-sidebar);margin-bottom:10px;"></div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="b1MemberIncludeQuoted" checked /> 附带其回复的上一句引用上下文
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="b1MemberIncludeUin" checked /> 正文发言人后标注 QQ 号
+        </label>
+      </div>
+      <div class="field-group" style="margin-bottom:12px;">
+        <label style="font-size:12px;">自定义文件名（可选，留空自动按成员名 + QQ 号命名）</label>
+        <input type="text" id="b1MemberExportFileName" class="input-clean" placeholder="例如：水_专属发言集" />
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span id="b1MemberSelectedSummary" style="font-size:12px;color:var(--text-muted);">已选 0 位成员</span>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-action" onclick="closeB1ExportMembersModal()">取消</button>
+          <button type="button" class="btn-cta" id="b1MemberExportConfirmBtn" style="height:34px;" onclick="confirmB1ExportMembers()">导出专属 .md</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Image Zoom Lightbox -->
   <div class="modal-mask" id="imgLightbox" onclick="this.classList.remove('open')">
-    <img id="imgLightboxTarget" src="" style="max-width:90vw;max-height:88vh;border-radius:12px;box-shadow:var(--shadow-lg);background:#fff;" />
+    <img id="imgLightboxTarget" src="" style="max-width:90vw;max-height:88vh;border-radius:12px;box-shadow:var(--shadow-lg);background:transparent;" />
   </div>
 
   <!-- Icon Library Reuse & Upload Picker Modal (`图标库`) -->
@@ -1105,6 +1209,39 @@
         </div>
       </details>
 
+      <!-- 分房通电架构：按需房间状态 + 独立后台小车间 + 功能开关与拖入式本地扩展仓 -->
+      <details id="settingsExtensionBayDetails" style="margin-top:10px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--bg-sidebar);">
+        <summary style="font-size:12.5px;font-weight:700;cursor:pointer;color:var(--text-primary);display:flex;align-items:center;justify-content:space-between;">
+          <span>🧩 功能模块开关与本地扩展仓（分房隔离架构）</span>
+          <span class="ver-pill" style="font-size:10.5px;">按需加载 · 0 臃肿</span>
+        </summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+          <!-- Runtime Rooms & Worker Bay Live Telemetry -->
+          <div id="archRuntimeStatusBox" style="padding:8px 10px;border-radius:8px;background:var(--bg-canvas);border:1px solid var(--border);font-size:11.5px;color:var(--text-secondary);line-height:1.6;">
+            正在读取独立小车间与房间按需加载状态...
+          </div>
+
+          <!-- Optional Sidebar Feature Toggles -->
+          <div>
+            <div style="font-size:12px;font-weight:700;color:var(--text-primary);margin-bottom:6px;">周边快捷工具开关（核心四板块常驻，周边工具可按喜好精简界面）：</div>
+            <div id="optionalFeaturesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+
+          <!-- Offline Drag & Drop Extension Package Installer -->
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:700;color:var(--text-primary);">本地扩展模块仓（免外网，支持从群文件下好直接拖入安装）：</span>
+              <input type="file" id="extZipFileInput" accept=".zip" multiple style="display:none;" onchange="handleInstallExtensionZip(this.files); this.value='';" />
+              <button type="button" class="btn-action accent" style="height:26px;font-size:11.5px;padding:0 10px;" onclick="document.getElementById('extZipFileInput').click()">+ 导入扩展包 (.zip)</button>
+            </div>
+            <div id="extDropInstallZone" class="ext-drop-zone" onclick="document.getElementById('extZipFileInput').click()">
+              📦 将扩展模块压缩包（<code>.zip</code>）拖入此处，或点击选择本地包离线安装（自动校验版本兼容并在独立安全沙盒运行）
+            </div>
+            <div id="installedExtensionsList" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;"></div>
+          </div>
+        </div>
+      </details>
+
       <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
         <button type="button" class="btn-cta" style="height:35px;padding:0 20px;" onclick="closeStudioSettingsModal()">完成</button>
       </div>
@@ -1236,6 +1373,65 @@
         </div>
         <button type="button" class="btn-cta" style="height:34px;padding:0 18px;" onclick="closeEnvDoctorModal()">开始使用</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Protected Anti-Scrape Official QQ Group & Feedback Portal Modal (Zero Raw Links Exposed) -->
+  <div class="modal-mask" id="communityPortalModal">
+    <div class="modal-panel" style="width:490px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h3 style="font-size:17px;margin:0;">🛡️ 官方交流群与问题反馈</h3>
+          <span class="env-chip ok" style="font-size:11px;">保密防刷保护</span>
+        </div>
+        <button type="button" class="btn-ghost" style="height:28px;padding:0 8px;" onclick="closeCommunityPortalModal()">关闭</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 14px;line-height:1.6;">
+        为保护交流群与收集表免受爬虫扫号及恶意刷表攻击，此处采用<strong>保密按钮按需唤起</strong>，不在页面直接暴露明文网址。
+      </p>
+
+      <!-- Card 1: Official QQ Group -->
+      <div style="padding:12px 14px;border-radius:12px;background:var(--bg-sidebar);border:1px solid var(--border);margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <b style="font-size:13.5px;color:var(--text-primary);">🐧 官方跑团工具交流反馈群</b>
+          <span style="font-size:11.5px;color:var(--text-muted);">解锁 15 秒后自动恢复遮罩</span>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <div id="commGroupMaskedBox" style="flex:1;min-width:160px;height:34px;padding:0 12px;border-radius:8px;background:var(--bg-canvas);border:1px dashed var(--border);display:flex;align-items:center;font-size:13.5px;font-weight:700;color:var(--text-primary);letter-spacing:0.5px;">
+            群号已加密保护（点击右侧复制）
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn-cta" style="height:34px;font-size:12.5px;padding:0 13px;" onclick="unlockAndCopyOfficialGroup(false)">📋 解锁复制群号</button>
+            <button type="button" class="btn-action accent" style="height:34px;font-size:12.5px;padding:0 11px;" onclick="unlockAndCopyOfficialGroup(true)" title="复制群号并尝试直接拉起本机 QQ 加群卡片">唤起 QQ</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 2: Bug Report & Feature Wishlist Form -->
+      <div style="padding:12px 14px;border-radius:12px;background:var(--bg-sidebar);border:1px solid var(--border);margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+          <b style="font-size:13.5px;color:var(--text-primary);">📝 Bug 反馈 & 新功能许愿池</b>
+          <span style="font-size:11.5px;color:var(--qq-blue);font-weight:600;">只填不改 · 免登录防刷屏</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px;">
+          点击下方保密按钮将由本机安全唤起默认浏览器打开在线收集表（支持上传报错截图或日志，别人无法查看或篡改你提交的内容）。
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn-cta" style="flex:1.2;height:35px;font-size:12.5px;" id="btnOpenProtectedForm" onclick="triggerProtectedCommunityOpen('open_feedback_form')">🚀 安全打开反馈收集表</button>
+          <button type="button" class="btn-action" style="flex:1;height:35px;font-size:12px;" onclick="copySanitizedDiagForFeedback()" title="自动复制软件版本、系统环境与已抹除个人路径/QQ号的报错摘要，方便填表时直接粘贴">🩺 复制脱敏排错摘要</button>
+        </div>
+      </div>
+
+      <!-- Card 3: Read-only Public Progress Board -->
+      <div style="padding:10px 14px;border-radius:12px;background:var(--bg-sidebar);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="min-width:0;">
+          <b style="font-size:13px;color:var(--text-primary);">📊 已知问题 & 修复进度看板</b>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">全员只读透明查看各问题评级与排期进展</div>
+        </div>
+        <button type="button" class="btn-action accent" style="height:32px;font-size:12.5px;padding:0 13px;flex-shrink:0;" id="btnOpenProtectedBoard" onclick="triggerProtectedCommunityOpen('open_progress_board')">📖 打开进度看板</button>
+      </div>
+
+      <div id="commPortalStatusHint" style="display:none;margin-top:10px;padding:8px 12px;border-radius:8px;background:var(--qq-blue-soft);color:var(--qq-blue);font-size:12px;font-weight:600;"></div>
     </div>
   </div>
 
