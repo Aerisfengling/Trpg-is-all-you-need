@@ -9,6 +9,7 @@ import hashlib
 import hmac as hmac_mod
 import json
 import os
+import re
 import struct
 import subprocess
 from pathlib import Path
@@ -81,6 +82,25 @@ if os.name == "nt":
 
     _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     _kernel32.LocalFree.restype = ctypes.c_void_p
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.ReadProcessMemory.argtypes = [
+        wt.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.ReadProcessMemory.restype = wt.BOOL
+    _kernel32.VirtualQueryEx.argtypes = [
+        wt.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(_MBI),
+        ctypes.c_size_t,
+    ]
+    _kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
 else:
     _kernel32 = None
     _crypt32 = None
@@ -326,7 +346,8 @@ def _get_qq_pids() -> list[tuple[int, int]]:
         parts = line.strip('"').split('","')
         if len(parts) >= 5 and parts[1].isdigit():
             pid = int(parts[1])
-            mem = int(parts[4].replace(",", "").replace(" K", "").strip() or "0")
+            mem_digits = re.sub(r"\D+", "", parts[4])
+            mem = int(mem_digits) if mem_digits else 0
             pids.append((pid, mem))
     pids.sort(key=lambda x: x[1], reverse=True)
     return pids
@@ -337,7 +358,7 @@ def _read_proc_mem(h: int, addr: int, sz: int) -> bytes | None:
         return None
     buf = ctypes.create_string_buffer(sz)
     n = ctypes.c_size_t(0)
-    if _kernel32.ReadProcessMemory(h, ctypes.c_uint64(addr), buf, sz, ctypes.byref(n)):
+    if _kernel32.ReadProcessMemory(wt.HANDLE(h), ctypes.c_void_p(addr), buf, ctypes.c_size_t(sz), ctypes.byref(n)):
         return buf.raw[: n.value]
     return None
 
@@ -348,8 +369,9 @@ def _enum_proc_regions(h: int) -> list[tuple[int, int, int]]:
     regs: list[tuple[int, int, int]] = []
     addr = 0
     mbi = _MBI()
+    w_handle = wt.HANDLE(h)
     while addr < 0x7FFFFFFFFFFF:
-        if _kernel32.VirtualQueryEx(h, ctypes.c_uint64(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)) == 0:
+        if _kernel32.VirtualQueryEx(w_handle, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi)) == 0:
             break
         if mbi.State == 0x1000 and mbi.Protect in _READABLE_PROTECT and 0 < mbi.RegionSize < 256 * 1024 * 1024:
             regs.append((mbi.BaseAddress, mbi.RegionSize, mbi.Protect))
