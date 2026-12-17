@@ -54,7 +54,7 @@ PRIVACY_FORBIDDEN_PATTERNS = (
     "github_config.json",
     "parsed_cache",
     "all_keys.json",
-    "sender_index",
+    "sender_index.sqlite",
     ".sqlite",
     "keys_",
     "trpg_studio.log",
@@ -139,12 +139,12 @@ def resolve_base_python_home() -> Path:
 
 def resolve_mcp_server_dir() -> Path:
     for cand in (
-        STUDIO_ROOT.parent / "qq-trpg-mcp" / "server",
         STUDIO_ROOT / "qq_mcp" / "server",
+        STUDIO_ROOT.parent / "qq-trpg-mcp" / "server",
     ):
         if (cand / "qq_store.py").is_file():
             return cand.resolve()
-    raise FileNotFoundError("未找到 qq-trpg-mcp/server 或 qq_mcp/server 目录")
+    raise FileNotFoundError("未找到 qq_mcp/server 或 qq-trpg-mcp/server 目录")
 
 
 def compile_native_exe(cs_path: Path, out_exe: Path, ico_path: Path) -> None:
@@ -285,12 +285,13 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
             "*.pyc",
             "keys_*.json",
             "all_keys.json",
-            "*sender_index*",
+            "sender_index.sqlite*",
             "*.sqlite*",
             "*.db",
             "*.log",
         ),
     )
+    (pkg_dir / "qq_mcp" / "__init__.py").write_text("", encoding="utf-8")
     if (STUDIO_ROOT / "qq_mcp" / "LICENSE").is_file():
         shutil.copy2(STUDIO_ROOT / "qq_mcp" / "LICENSE", pkg_dir / "qq_mcp" / "LICENSE")
 
@@ -343,6 +344,36 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     for p in pkg_dir.rglob("*"):
         if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):
             p.unlink()
+
+    # 8.5 Cold-import smoke gate using the bundled portable runtime (blocks broken builds!)
+    portable_py = pkg_dir / "runtime" / "python.exe"
+    if not portable_py.is_file():
+        raise RuntimeError(f"成品包缺少内置解释器: {portable_py}")
+    smoke_code = (
+        "import sys; sys.path.insert(0, '.'); "
+        "import backend.app_server; "
+        "import qq_mcp.server.qq_store; "
+        "import qq_mcp.server.sender_index; "
+        "import qq_mcp.server.crypto_vfs; "
+        "import qq_mcp.server.media_resolver; "
+        "print('COLD_IMPORT_OK')"
+    )
+    smoke_env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+    smoke_env["PYTHONNOUSERSITE"] = "1"
+    smoke_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    smoke_res = subprocess.run(
+        [str(portable_py), "-I", "-c", smoke_code],
+        cwd=str(pkg_dir),
+        env=smoke_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if smoke_res.returncode != 0 or "COLD_IMPORT_OK" not in (smoke_res.stdout or ""):
+        raise RuntimeError(
+            f"成品包冷导入冒烟门禁失败 (rc={smoke_res.returncode}):\n"
+            f"STDOUT:\n{smoke_res.stdout}\nSTDERR:\n{smoke_res.stderr}"
+        )
 
     zip_path_str = ""
     if make_zip:
