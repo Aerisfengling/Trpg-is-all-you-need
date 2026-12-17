@@ -340,12 +340,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     # 7. Bundle embedded Python runtime (`runtime/`)
     runtime_files = copy_embedded_python_runtime(pkg_dir / "runtime")
 
-    # 8. Final privacy audit: assert zero forbidden files leaked
-    for p in pkg_dir.rglob("*"):
-        if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):
-            p.unlink()
-
-    # 8.5 Cold-import smoke gate using the bundled portable runtime (blocks broken builds!)
+    # 8. Cold-import smoke gate BEFORE final privacy audit (blocks broken builds!)
     portable_py = pkg_dir / "runtime" / "python.exe"
     if not portable_py.is_file():
         raise RuntimeError(f"成品包缺少内置解释器: {portable_py}")
@@ -375,6 +370,14 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
             f"STDOUT:\n{smoke_res.stdout}\nSTDERR:\n{smoke_res.stderr}"
         )
 
+    # 8.5 Post-smoke cleanup & final privacy audit: strip any runtime/smoke side-effects
+    smoke_logs_dir = pkg_dir / "system_logs"
+    if smoke_logs_dir.exists():
+        shutil.rmtree(smoke_logs_dir, ignore_errors=True)
+    for p in list(pkg_dir.rglob("*")):
+        if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):
+            p.unlink()
+
     zip_path_str = ""
     if make_zip:
         zip_p = out_root / f"{APP_NAME}_v{APP_VERSION}_Windows免安装绿色版.zip"
@@ -382,6 +385,17 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
             for fp in pkg_dir.rglob("*"):
                 if fp.is_file():
                     zf.write(fp, fp.relative_to(out_root).as_posix())
+        # Post-zip hard privacy assertion gate: guarantee ZERO forbidden files in the archive
+        with zipfile.ZipFile(zip_p, "r") as zf:
+            leaked = [
+                name
+                for name in zf.namelist()
+                if any(pat in Path(name).name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS)
+                or "/system_logs/" in f"/{name.lower()}"
+            ]
+        if leaked:
+            zip_p.unlink(missing_ok=True)
+            raise RuntimeError(f"ZIP 成品隐私门禁拦截到敏感文件残留: {leaked}")
         zip_path_str = str(zip_p.resolve())
 
     return {
