@@ -190,7 +190,20 @@ def _write_icon_files(square_512: Image.Image, *, is_custom: bool) -> dict[str, 
             "png_path": str(ICON_PNG_PATH.resolve()),
             "ico_path": str(versioned_ico.resolve()),
         }
-        ICON_META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _tmp_m = ICON_META_PATH.with_name(f".{ICON_META_PATH.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        try:
+            _tmp_m.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            for _att in range(5):
+                try:
+                    os.replace(_tmp_m, ICON_META_PATH)
+                    break
+                except (PermissionError, OSError):
+                    if _att == 4:
+                        raise
+                    time.sleep(0.015 * (_att + 1))
+        except Exception:
+            _tmp_m.unlink(missing_ok=True)
+            raise
         return meta
 
 
@@ -213,10 +226,23 @@ def get_icon_meta() -> dict[str, Any]:
             "png_path": str(ICON_PNG_PATH.resolve()),
             "ico_path": str(ICON_ICO_PATH.resolve()),
         }
-        try:
-            ICON_META_PATH.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass
+        with _ICON_FILE_LOCK:
+            _tmp_m2 = ICON_META_PATH.with_name(f".{ICON_META_PATH.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                _tmp_m2.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                for _att in range(5):
+                    try:
+                        os.replace(_tmp_m2, ICON_META_PATH)
+                        break
+                    except (PermissionError, OSError):
+                        if _att == 4:
+                            raise
+                        time.sleep(0.015 * (_att + 1))
+            except OSError:
+                try:
+                    _tmp_m2.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return meta
     default_im = _generate_default_emblem(512)
     meta = _write_icon_files(default_im, is_custom=False)
@@ -535,9 +561,23 @@ def _load_dismissed_icons() -> set[str]:
 
 def _save_dismissed_icons(names: set[str]) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_p = ICON_DISMISSED_PATH.with_name(f".{ICON_DISMISSED_PATH.name}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp_p.write_text(json.dumps(sorted(names), ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_p, ICON_DISMISSED_PATH)
+    tmp_p = ICON_DISMISSED_PATH.with_name(f".{ICON_DISMISSED_PATH.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp_p.write_text(json.dumps(sorted(names), ensure_ascii=False, indent=2), encoding="utf-8")
+        for _att in range(5):
+            try:
+                os.replace(tmp_p, ICON_DISMISSED_PATH)
+                break
+            except (PermissionError, OSError):
+                if _att == 4:
+                    raise
+                time.sleep(0.015 * (_att + 1))
+    except Exception:
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def mark_icon_dismissed(file_name: str) -> None:

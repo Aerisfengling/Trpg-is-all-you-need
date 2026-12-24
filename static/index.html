@@ -20,7 +20,7 @@
   <link id="appFaviconPng" rel="icon" type="image/png" sizes="256x256" href="/api/app/icon.png" />
   <link rel="apple-touch-icon" href="/api/app/icon.png" />
   <link id="appWebManifest" rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.5" />
 </head>
 <body>
   <div class="app-root">
@@ -149,25 +149,26 @@
 
           <div class="filter-footer">
             <div class="time-pills" id="periodChips">
-              <button class="t-pill active" onclick="selectPeriod(this, '')">最近消息</button>
+              <button class="t-pill active" onclick="selectPeriod(this, 'recent')">最近500条</button>
               <button class="t-pill" onclick="selectPeriod(this, 'today')">今日</button>
               <button class="t-pill" onclick="selectPeriod(this, '3d')">近3天</button>
               <button class="t-pill" onclick="selectPeriod(this, '7d')">近7天</button>
               <button class="t-pill" onclick="selectPeriod(this, '30d')">近30天</button>
+              <button class="t-pill" onclick="selectPeriod(this, 'all')">全部历史</button>
             </div>
 
             <div class="b1-date-grid">
-              <input type="text" id="b1StartTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="起始 YYYY-MM-DD" />
-              <input type="text" id="b1EndTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="截止 YYYY-MM-DD" />
+              <input type="text" id="b1StartTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="起始 YYYY-MM-DD" oninput="onManualDateInput()" />
+              <input type="text" id="b1EndTime" class="input-clean" style="width:100%;min-width:0;height:30px;padding:0 8px;font-size:11.5px;" placeholder="截止 YYYY-MM-DD" oninput="onManualDateInput()" />
             </div>
 
-            <div style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--text-secondary);">
-              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
-                <input type="checkbox" id="b1AutoSlice" /> 截取 <code>.log on~end</code>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;font-size:12.5px;color:var(--text-secondary);">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="支持 .log new / on / off / halt / end，自动拼接中场暂停续录并剔除暂停闲聊">
+                <input type="checkbox" id="b1AutoSlice" /> 按 <code>.log</code> 切片
               </label>
-              <div style="display:flex;align-items:center;gap:5px;">
-                <span>条数</span>
-                <input type="number" id="b1Limit" class="input-clean" value="" placeholder="不限" min="10" max="50000" title="留空默认不限（最高 50,000 条），也可手动填具体条数如 800" style="width:72px;height:28px;padding:0 7px;" />
+              <div style="display:flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;">
+                <span style="white-space:nowrap;flex-shrink:0;">条数</span>
+                <input type="number" id="b1Limit" class="input-clean" value="" placeholder="自动" min="10" max="50000" title="选「最近500条」留空默认 500 条秒出；选日期或「全部历史」留空默认不限（最高 50,000 条）" style="width:72px;height:28px;padding:0 7px;" />
               </div>
             </div>
 
@@ -268,6 +269,9 @@
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
               <input type="checkbox" id="b2HideRawCmds" onchange="saveProfileAndRefresh()" /> 隐藏 <code>.r/.st</code> 原始指令行（仅留结算）
             </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;" title="默认不勾选，100% 保留骰娘报点；勾选后预览、导出及送入 Replay 剧场均自动过滤骰娘消息">
+              <input type="checkbox" id="b2HideDiceBot" onchange="saveProfileAndRefresh()" /> 隐藏骰娘报点消息（默认保留）
+            </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:7px;cursor:pointer;">
               <input type="checkbox" id="b2HideTimestamps" onchange="saveProfileAndRefresh()" /> 取消显示消息时间（纯净小说/剧本排版）
             </label>
@@ -335,7 +339,7 @@
               <button type="button" class="export-fmt-option" data-ekind="word_doc" onclick="selectB2ExportFormat('word_doc')">
                 <span class="ef-radio"></span>
                 <span class="ef-body">
-                  <span class="ef-title">Word 文档 .doc</span>
+                  <span class="ef-title">Word 文档 .docx</span>
                   <span class="ef-sub">Office 编辑打印</span>
                 </span>
               </button>
@@ -374,13 +378,70 @@
               <div class="stage-subtitle" id="b2StatsBadge">提取群聊后可在此实时预览角色配色与场外过滤效果</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button class="btn-action" id="b2ImportExtLogBtn" onclick="openB2ExternalLogModal()" title="导入外部 .json/.txt/.md/.docx/.doc 跑团记录（兼容海豹标准 JSON、海豹 TXT、Word 文档、QQ复制、赵骰与工作台导出格式）">导入外部 Log</button>
+              <button class="btn-action accent" id="b2SendToReplayBtn" style="display:none;" onclick="sendB2SessionToReplayStudio()" title="将当前已洗净染色的会话一键送入 Replay 剧场工坊（热插拔入口）">送入 Replay 剧场</button>
               <button class="btn-action accent" id="b2CopyFileBtn" style="display:none;" onclick="copyLastExportFileToClipboard()" title="将刚导出的文件实体复制到 Windows 剪贴板，切到 QQ 群直接按 Ctrl+V 发送">📋 复制文件发群</button>
               <button class="btn-ghost" onclick="openExternalPath('logs')">打开导出文件夹</button>
               <button class="btn-action" id="b2OpenBrowserBtn" style="display:none;" onclick="openLastExportedInBrowser()">浏览器打开看动图</button>
               <button class="btn-action accent" id="b2OpenInB3Btn" style="display:none;" onclick="openLastExportedInB3()">在写作区查看 →</button>
             </div>
           </header>
-          <iframe id="b2PreviewFrame" sandbox="allow-scripts" style="flex:1;width:100%;border:none;background:#ffffff;"></iframe>
+          <iframe id="b2PreviewFrame" sandbox="allow-scripts" style="flex:1;width:100%;border:none;background:var(--bg-canvas);"></iframe>
+          <!-- External Log Import Modal (Block 2 · Pure-White NTQQ Rounded Style) -->
+          <div id="b2ImportExtModal" class="modal-mask" onclick="if(event.target===this)closeB2ExternalLogModal()">
+            <div class="modal-panel ext-import-panel">
+              <div class="ext-import-header">
+                <div>
+                  <div class="ext-import-title">导入外部跑团 Log</div>
+                  <div class="ext-import-sub">原生支持海豹标准 .json、海豹 .txt、Markdown .md、Word .docx 与 QQ/赵骰记录</div>
+                </div>
+                <button type="button" class="btn-ghost ext-close-btn" onclick="closeB2ExternalLogModal()" aria-label="关闭">×</button>
+              </div>
+
+              <input type="file" id="b2ExtLogFileInput" accept=".json,.txt,.md,.docx,.doc" hidden onchange="onB2ExternalLogFilePicked(this.files)" />
+
+              <div id="b2ExtDropzone" class="ext-dropzone" role="button" tabindex="0"
+                   onclick="document.getElementById('b2ExtLogFileInput')?.click()"
+                   onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();document.getElementById('b2ExtLogFileInput')?.click();}"
+                   ondragover="event.preventDefault();this.classList.add('dragover')"
+                   ondragleave="this.classList.remove('dragover')"
+                   ondrop="onB2ExternalLogDrop(event)">
+                <svg class="ext-dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 16V4"></path>
+                  <path d="m7 9 5-5 5 5"></path>
+                  <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+                </svg>
+                <div class="ext-dropzone-title">点击选择或拖入 Log 文件</div>
+                <div class="ext-dropzone-hint">支持海豹标准 .json / 海豹 .txt / Markdown .md / Word .docx · 大文件零卡顿解析</div>
+              </div>
+
+              <div id="b2ExtFileCard" class="ext-file-card" style="display:none;">
+                <div class="ext-file-meta">
+                  <div class="ext-file-name" id="b2ExtFileName"></div>
+                  <div class="ext-file-size" id="b2ExtFileSize"></div>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button type="button" class="btn-ghost ext-mini-btn" onclick="document.getElementById('b2ExtLogFileInput')?.click()">更换</button>
+                  <button type="button" class="btn-ghost ext-mini-btn" onclick="clearB2ExternalLogFile()">清除</button>
+                </div>
+              </div>
+
+              <div class="field-group" style="margin-top:14px;margin-bottom:10px;">
+                <label for="b2ExtLogTitle">团记标题（可选，留空自动识别）</label>
+                <input type="text" id="b2ExtLogTitle" class="input-clean" placeholder="例如：奥瑞亚伊尔城篇" style="width:100%;" />
+              </div>
+
+              <details class="ext-paste-details" id="b2ExtPasteDetails">
+                <summary>或直接粘贴少量文本</summary>
+                <textarea id="b2ExtLogTextarea" class="input-clean" rows="5" placeholder="可将少量跑团记录直接粘贴到这里（大文件建议直接拖入上方上传区）..." style="width:100%;resize:vertical;margin-top:8px;"></textarea>
+              </details>
+
+              <div class="ext-import-footer">
+                <button type="button" class="btn-ghost" onclick="closeB2ExternalLogModal()">取消</button>
+                <button type="button" class="btn-cta" id="b2ExtImportSubmitBtn" onclick="submitB2ExternalLogImport()">开始导入并染色</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -520,7 +581,7 @@
                 <div style="min-width:0;">
                   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                     <h1 style="font-size:22px;font-weight:800;color:var(--text-primary);margin:0;" id="aboutAppName">Trpg is all you need</h1>
-                    <span class="ver-pill" id="aboutVerBadge">v0.4.0</span>
+                    <span class="ver-pill" id="aboutVerBadge">版本读取中...</span>
                   </div>
                   <p style="font-size:13.5px;color:var(--text-secondary);margin-top:5px;" id="aboutSubtitle">
                     Gm 全能跑团提取 · 染色导出 · 多级世界书 · 双引擎 AI 创作工作台
@@ -726,6 +787,7 @@
           <option value="raw">含括号</option>
         </select>
         <button class="btn-ghost" id="b4MultiLogToggleBtn" style="height:26px;padding:0 7px;font-size:11.5px;flex-shrink:0;" onclick="toggleMultiLogDrawer()" title="同时勾选挂载多份历史跑团 Log 进行跨场次对比">+多份</button>
+        <span id="b4ExtKnowledgeBadge" style="display:none;height:22px;padding:0 7px;border-radius:99px;font-size:11px;font-weight:600;color:var(--qq-blue);background:rgba(0,153,255,0.1);border:1px solid rgba(0,153,255,0.22);align-items:center;flex-shrink:0;white-space:nowrap;cursor:default;"></span>
       </div>
 
       <!-- Expandable Multi-Log Comparison Picker -->
@@ -1440,7 +1502,7 @@
     <div class="modal-panel" style="width:460px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
         <h3 style="font-size:17px;margin:0;">🎉 发现新版本可更新</h3>
-        <span class="ver-pill" id="updModalVerBadge">v1.0.3</span>
+        <span class="ver-pill" id="updModalVerBadge">版本读取中...</span>
       </div>
       <p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px;line-height:1.6;" id="updModalHeadline">
         检测到官方 GitHub 仓库发布了新版本，是否现在前往下载更新？
@@ -1498,6 +1560,6 @@
 
   <div class="toast-light" id="toastBox"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=1.0.5"></script>
 </body>
 </html>

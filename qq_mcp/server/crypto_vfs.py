@@ -12,6 +12,7 @@ import os
 import re
 import struct
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -536,20 +537,24 @@ def extract_qqnt_keys(
 
     existing, was_plaintext = load_keys_cache(kpath)
 
-    verified: dict[str, dict[str, str]] = {}
-    remaining: dict[str, tuple[str, bytes]] = {}
-    for name, (salt_hex, p1) in targets.items():
-        if not force_refresh:
-            ent = existing.get(name)
-            if isinstance(ent, dict) and ent.get("enc_key"):
-                try:
-                    ek = bytes.fromhex(str(ent["enc_key"]))
-                    if verify_qqnt_enc_key(ek, p1):
-                        verified[name] = {"enc_key": ek.hex(), "salt": salt_hex}
-                        continue
-                except Exception:
-                    pass
-        remaining[name] = (salt_hex, p1)
+    def _partition_targets(cur_existing: dict[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, tuple[str, bytes]]]:
+        v_map: dict[str, dict[str, str]] = {}
+        r_map: dict[str, tuple[str, bytes]] = {}
+        for name, (salt_hex, p1) in targets.items():
+            if not force_refresh:
+                ent = cur_existing.get(name)
+                if isinstance(ent, dict) and ent.get("enc_key"):
+                    try:
+                        ek = bytes.fromhex(str(ent["enc_key"]))
+                        if verify_qqnt_enc_key(ek, p1):
+                            v_map[name] = {"enc_key": ek.hex(), "salt": salt_hex}
+                            continue
+                    except Exception:
+                        pass
+            r_map[name] = (salt_hex, p1)
+        return v_map, r_map
+
+    verified, remaining = _partition_targets(existing)
 
     if not remaining:
         if was_plaintext and verified and os.name == "nt":
@@ -558,45 +563,75 @@ def extract_qqnt_keys(
             save_keys_cache(kpath, merged)
         return verified
 
-    if os.name != "nt" or not _kernel32:
-        raise RuntimeError("QQNT key extraction requires Windows with running QQ.exe")
-
-    pids = _get_qq_pids()
-    if not pids:
-        raise RuntimeError("QQ.exe is not running; open QQ first to refresh keys")
-
-    for pid, _mem in pids:
+    with _KEYS_EXTRACT_LOCK:
+        # Double-check disk cache after acquiring lock so concurrent stores don't double-scan QQ.exe
+        existing, was_plaintext = load_keys_cache(kpath)
+        verified, remaining = _partition_targets(existing)
         if not remaining:
-            break
-        h = _kernel32.OpenProcess(0x0410, False, pid)
-        if not h:
-            continue
-        try:
-            all_regs_prot = _enum_proc_regions(h)
-            rw_regs = [(b, s) for b, s, p in all_regs_prot if p in _WRITABLE_PROTECT]
-            all_regs = [(b, s) for b, s, _ in all_regs_prot]
+            if was_plaintext and verified and os.name == "nt":
+                merged = dict(existing)
+                merged.update(verified)
+                save_keys_cache(kpath, merged)
+            return verified
 
-            extracted = _scan_process_for_keys(h, remaining, rw_regs)
-            for name, meta in extracted.items():
-                verified[name] = meta
-                remaining.pop(name, None)
+        if os.name != "nt" or not _kernel32:
+            raise RuntimeError("QQNT key extraction requires Windows with running QQ.exe")
 
-            if remaining and len(all_regs) > len(rw_regs):
-                extracted_fallback = _scan_process_for_keys(h, remaining, all_regs)
-                for name, meta in extracted_fallback.items():
+        pids = _get_qq_pids()
+        if not pids:
+            raise RuntimeError("QQ.exe is not running; open QQ first to refresh keys")
+
+        # Pass 1: scan ONLY fast writable regions (rw_regs) across ALL QQ.exe processes first
+        # so a large 1.6GB renderer process doesn't stall cold extraction with a full fallback scan.
+        fallback_pids: list[int] = []
+        for pid, _mem in pids:
+            if not remaining:
+                break
+            h = _kernel32.OpenProcess(0x0410, False, pid)
+            if not h:
+                continue
+            try:
+                all_regs_prot = _enum_proc_regions(h)
+                rw_regs = [(b, s) for b, s, p in all_regs_prot if p in _WRITABLE_PROTECT]
+                if len(all_regs_prot) > len(rw_regs):
+                    fallback_pids.append(pid)
+
+                extracted = _scan_process_for_keys(h, remaining, rw_regs)
+                for name, meta in extracted.items():
                     verified[name] = meta
                     remaining.pop(name, None)
-        finally:
-            _kernel32.CloseHandle(h)
+            finally:
+                _kernel32.CloseHandle(h)
 
-    if verified:
-        merged = dict(existing)
-        merged.update(verified)
-        save_keys_cache(kpath, merged)
+        # Pass 2: only if some keys are still missing after scanning rw_regs on every process,
+        # scan the remaining non-writable regions.
+        if remaining:
+            for pid in fallback_pids:
+                if not remaining:
+                    break
+                h = _kernel32.OpenProcess(0x0410, False, pid)
+                if not h:
+                    continue
+                try:
+                    all_regs_prot = _enum_proc_regions(h)
+                    ro_regs = [(b, s) for b, s, p in all_regs_prot if p not in _WRITABLE_PROTECT]
+                    if not ro_regs:
+                        continue
+                    extracted_fallback = _scan_process_for_keys(h, remaining, ro_regs)
+                    for name, meta in extracted_fallback.items():
+                        verified[name] = meta
+                        remaining.pop(name, None)
+                finally:
+                    _kernel32.CloseHandle(h)
 
-    if remaining:
-        raise RuntimeError(f"Could not verify keys for QQNT DBs: {sorted(remaining.keys())}")
-    return verified
+        if verified:
+            merged = dict(existing)
+            merged.update(verified)
+            save_keys_cache(kpath, merged)
+
+        if remaining:
+            raise RuntimeError(f"Could not verify keys for QQNT DBs: {sorted(remaining.keys())}")
+        return verified
 
 
 def _build_wal_index(wal_path: Path) -> tuple[int, dict[int, int]]:
@@ -656,6 +691,7 @@ class _SharedEncryptedDBCache:
     """Persistent per-DB decrypted 4KB page cache with Salt/Checkpoint-verified incremental WAL tracking."""
 
     def __init__(self, norm_path: str, enc_key: bytes, max_cached: int = 8192) -> None:
+        self._lock = threading.RLock()
         self.norm_path = norm_path
         self.enc_key = enc_key
         self.max_cached = max_cached
@@ -675,19 +711,24 @@ class _SharedEncryptedDBCache:
         self.checkpoint_resets: int = 0
 
     def full_reset(self, new_db_sig: tuple[int, int]) -> None:
-        self.db_sig = new_db_sig
-        self.wal_hdr24 = b""
-        self.wal_committed_pos = 0
-        self.wal_last_size = 0
-        self.wal_last_mtime_ns = 0
-        self.wal_map.clear()
-        self.uncommitted_fallback_used = False
-        self.max_wal_pg = 0
-        self.page_cache.clear()
-        self.checkpoint_resets += 1
+        with self._lock:
+            self.db_sig = new_db_sig
+            self.wal_hdr24 = b""
+            self.wal_committed_pos = 0
+            self.wal_last_size = 0
+            self.wal_last_mtime_ns = 0
+            self.wal_map.clear()
+            self.uncommitted_fallback_used = False
+            self.max_wal_pg = 0
+            self.page_cache.clear()
+            self.checkpoint_resets += 1
 
     def sync_with_disk(self, db_fn: str, enc_key: bytes) -> int:
         """Synchronize main DB & `-wal` state; returns logical decrypted database byte size."""
+        with self._lock:
+            return self._sync_with_disk_locked(db_fn, enc_key)
+
+    def _sync_with_disk_locked(self, db_fn: str, enc_key: bytes) -> int:
         if enc_key != self.enc_key:
             self.enc_key = enc_key
             self.full_reset((-1, -1))
@@ -819,27 +860,33 @@ class _SharedEncryptedDBCache:
         return max(base_raw_size, self.max_wal_pg * PAGE_SZ) if self.max_wal_pg else base_raw_size
 
 
+_KEYS_EXTRACT_LOCK = threading.Lock()
+_SHARED_DB_CACHES_LOCK = threading.Lock()
 _SHARED_DB_CACHES: dict[str, _SharedEncryptedDBCache] = {}
 
 
 def clear_shared_vfs_page_caches() -> None:
     """Explicitly clear all shared encrypted DB page caches (used on `force_refresh=True`)."""
-    _SHARED_DB_CACHES.clear()
+    with _SHARED_DB_CACHES_LOCK:
+        _SHARED_DB_CACHES.clear()
 
 
 def get_shared_db_cache_stats() -> dict[str, dict[str, int]]:
     """Return hit/miss/incremental/checkpoint counters per DB for diagnostics & tests."""
-    return {
-        Path(k).name: {
-            "cached_pages": len(v.page_cache),
-            "wal_pages": len(v.wal_map),
-            "hits": v.cache_hits,
-            "misses": v.cache_misses,
-            "incremental_syncs": v.incremental_syncs,
-            "checkpoint_resets": v.checkpoint_resets,
-        }
-        for k, v in _SHARED_DB_CACHES.items()
-    }
+    with _SHARED_DB_CACHES_LOCK:
+        items = list(_SHARED_DB_CACHES.items())
+    out: dict[str, dict[str, int]] = {}
+    for k, v in items:
+        with v._lock:
+            out[Path(k).name] = {
+                "cached_pages": len(v.page_cache),
+                "wal_pages": len(v.wal_map),
+                "hits": v.cache_hits,
+                "misses": v.cache_misses,
+                "incremental_syncs": v.incremental_syncs,
+                "checkpoint_resets": v.checkpoint_resets,
+            }
+    return out
 
 
 def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAULT_VFS_NAME) -> Any:
@@ -867,14 +914,17 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
             self._wal_fp = None
             self._raw_size = 0
             if self._is_encrypted and self._enc_key is not None:
-                sc = _SHARED_DB_CACHES.get(norm)
-                if sc is None:
-                    sc = _SharedEncryptedDBCache(norm, self._enc_key)
-                    _SHARED_DB_CACHES[norm] = sc
+                with _SHARED_DB_CACHES_LOCK:
+                    sc = _SHARED_DB_CACHES.get(norm)
+                    if sc is None:
+                        sc = _SharedEncryptedDBCache(norm, self._enc_key)
+                        _SHARED_DB_CACHES[norm] = sc
                 self._shared_cache = sc
                 self._raw_size = sc.sync_with_disk(fn, self._enc_key)
                 self._db_fp = open(fn, "rb")
-                if sc.wal_map:
+                with sc._lock:
+                    has_wal = bool(sc.wal_map)
+                if has_wal:
                     try:
                         self._wal_fp = open(fn + "-wal", "rb")
                     except OSError:
@@ -889,18 +939,21 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
 
         def _get_plain_page(self, pgno: int) -> bytes:
             sc = self._shared_cache
+            wal_off: int | None = None
             if sc is not None:
-                cached = sc.page_cache.get(pgno)
-                if cached is not None:
-                    sc.cache_hits += 1
-                    sc.page_cache.move_to_end(pgno)
-                    return cached
-                sc.cache_misses += 1
+                with sc._lock:
+                    cached = sc.page_cache.get(pgno)
+                    if cached is not None:
+                        sc.cache_hits += 1
+                        sc.page_cache.move_to_end(pgno)
+                        return cached
+                    sc.cache_misses += 1
+                    wal_off = sc.wal_map.get(pgno)
 
             raw_page = b""
-            if sc is not None and pgno in sc.wal_map and self._wal_fp is not None:
+            if wal_off is not None and self._wal_fp is not None:
                 try:
-                    self._wal_fp.seek(sc.wal_map[pgno])
+                    self._wal_fp.seek(wal_off)
                     raw_page = self._wal_fp.read(PAGE_SZ)
                 except OSError:
                     raw_page = b""
@@ -913,9 +966,10 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
 
             plain = decrypt_qqnt_page(self._enc_key, raw_page, pgno)  # type: ignore[arg-type]
             if sc is not None:
-                sc.page_cache[pgno] = plain
-                if len(sc.page_cache) > sc.max_cached:
-                    sc.page_cache.popitem(last=False)
+                with sc._lock:
+                    sc.page_cache[pgno] = plain
+                    if len(sc.page_cache) > sc.max_cached:
+                        sc.page_cache.popitem(last=False)
             return plain
 
         def xRead(self, amount: int, offset: int) -> bytes:

@@ -18,6 +18,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import re
 import secrets
 import sys
 import time
@@ -47,6 +48,10 @@ from backend.block2_render_routes import BLOCK2_ROUTES  # noqa: E402
 from backend.block3_writing_routes import BLOCK3_ROUTES  # noqa: E402
 from backend.block4_ai_routes import BLOCK4_ROUTES  # noqa: E402
 from backend.extension_manager import EXTENSION_ROUTES  # noqa: E402
+try:  # Optional hot-plug Replay Studio backend routes (zero-error when plugin removed)
+    from backend.replay_studio import REPLAY_STUDIO_ROUTES  # noqa: E402
+except ImportError:
+    REPLAY_STUDIO_ROUTES = []
 from backend.worker_supervisor import WORKER_SUPERVISOR  # noqa: E402
 from backend.icon_manager import (
     SHORTCUT_NAME,
@@ -129,6 +134,9 @@ class StudioDiagnosticsMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            if path.startswith("/static/") and path.lower().endswith((".js", ".css", ".html")):
+                response.headers["Cache-Control"] = "no-cache, max-age=0"
             elapsed_ms = (time.perf_counter() - t0) * 1000
             if path.startswith("/api/") and path != "/api/agy/chat-stream" and elapsed_ms >= 2500:
                 core_log.info("慢请求提示: %s %s -> HTTP %d (%.0fms)", request.method, path, response.status_code, elapsed_ms)
@@ -170,10 +178,11 @@ class JsonObjectBodyGuardMiddleware:
     """Pure ASGI middleware validating that non-empty non-multipart mutating API payloads parse to a JSON object (`dict`)."""
 
     _SKIP_MAIN_CTYPES = ("multipart/form-data", "application/octet-stream")
+    _MAX_JSON_BODY_BYTES = 64 * 1024 * 1024
     _BINARY_UPLOAD_PATHS = {
         "/api/icon-library/upload",
         "/api/workspace/backup-restore",
-        "/api/ai/upload",
+        "/api/uploads",
         "/api/app/extensions/install",
     }
 
@@ -193,7 +202,18 @@ class JsonObjectBodyGuardMiddleware:
                         break
                 main_ctype = ctype.split(";", 1)[0].strip()
                 if main_ctype not in self._SKIP_MAIN_CTYPES and path not in self._BINARY_UPLOAD_PATHS:
+                    for hk, hv in headers_raw:
+                        if hk.lower() == b"content-length":
+                            try:
+                                if int(hv.decode("latin-1").strip()) > self._MAX_JSON_BODY_BYTES:
+                                    resp = JSONResponse({"ok": False, "error": "请求体超过 64MB 安全上限"}, status_code=413)
+                                    await resp(scope, receive, send)
+                                    return
+                            except ValueError:
+                                pass
+                            break
                     chunks: list[bytes] = []
+                    total_len = 0
                     more_body = True
                     while more_body:
                         msg = await receive()
@@ -201,6 +221,11 @@ class JsonObjectBodyGuardMiddleware:
                             return
                         body_part = msg.get("body") or b""
                         if body_part:
+                            total_len += len(body_part)
+                            if total_len > self._MAX_JSON_BODY_BYTES:
+                                resp = JSONResponse({"ok": False, "error": "请求体超过 64MB 安全上限"}, status_code=413)
+                                await resp(scope, receive, send)
+                                return
                             chunks.append(body_part)
                         more_body = bool(msg.get("more_body", False))
                     full_body = b"".join(chunks)
@@ -245,27 +270,26 @@ async def index_page(request: Request) -> Response:
         ua = (request.headers.get("user-agent") or "unknown")[:120]
         core_log.info("前端主界面已命中加载 (UA=%s)", ua)
     idx_file = STATIC_DIR / "index.html"
-    css_v = int((STATIC_DIR / "styles.css").stat().st_mtime)
-    js_v = max((int(p.stat().st_mtime) for p in STATIC_DIR.rglob("*.js")), default=0)
-    html_s = (
-        idx_file.read_text(encoding="utf-8")
-        .replace(
-            '<meta charset="UTF-8" />',
-            f'<meta charset="UTF-8" />\n  <meta name="studio-token" content="{STUDIO_SESSION_TOKEN}" />\n  <meta name="studio-asset-ver" content="{js_v}" />',
-            1,
-        )
-        .replace('href="/static/styles.css"', f'href="/static/styles.css?v={css_v}"')
-        .replace('src="/static/app.js"', f'src="/static/app.js?v={js_v}"')
+    css_mtime = int((STATIC_DIR / "styles.css").stat().st_mtime)
+    js_mtime = max((int(p.stat().st_mtime) for p in STATIC_DIR.rglob("*.js")), default=0)
+    css_v = f"{APP_VERSION}-{css_mtime}"
+    js_v = f"{APP_VERSION}-{js_mtime}"
+    html_s = idx_file.read_text(encoding="utf-8").replace(
+        '<meta charset="UTF-8" />',
+        f'<meta charset="UTF-8" />\n  <meta name="studio-token" content="{STUDIO_SESSION_TOKEN}" />\n  <meta name="studio-asset-ver" content="{js_v}" />',
+        1,
     )
+    html_s = re.sub(r'href="/static/styles\.css(?:\?[^"]*)?"', f'href="/static/styles.css?v={css_v}"', html_s, count=1)
+    html_s = re.sub(r'src="/static/app\.js(?:\?[^"]*)?"', f'src="/static/app.js?v={js_v}"', html_s, count=1)
     return HTMLResponse(html_s, headers={"Cache-Control": "no-cache, max-age=0"})
 
 
 async def _app_window_watchdog_loop() -> None:
-    """Auto-reap detached `pythonw.exe` backend ~9s after all standalone `--app` windows close (unless hidden to tray)."""
+    """Auto-reap detached `pythonw.exe` backend ~2.5s after all standalone `--app` windows close (unless hidden to tray)."""
     saw_app_window = False
     missing_ticks = 0
     while True:
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(1.25)
         if is_shutting_down():
             break
         try:
@@ -279,7 +303,7 @@ async def _app_window_watchdog_loop() -> None:
                 missing_ticks = 0
             elif saw_app_window and not has_tray_or_hidden_state():
                 missing_ticks += 1
-                if missing_ticks >= 3:
+                if missing_ticks >= 2:
                     core_log.info("检测到独立主窗口已关闭且无活跃浏览器会话，后台服务进程自动退出释放端口")
                     await asyncio.to_thread(force_close_studio_window, True, 0.1)
                     break
@@ -321,15 +345,48 @@ async def _lifespan(_app: Starlette):
     core_log.info("%s 后台服务正常退出", APP_NAME)
 
 
+def _compute_backend_code_mtime() -> float:
+    backend_dir = STUDIO_ROOT / "backend"
+    latest = 0.0
+    if backend_dir.is_dir():
+        for fp in backend_dir.rglob("*.py"):
+            try:
+                mt = fp.stat().st_mtime
+                if mt > latest:
+                    latest = mt
+            except OSError:
+                pass
+    return round(latest, 3)
+
+
+_BACKEND_BOOT_MTIME: float = _compute_backend_code_mtime()
+
+
 async def api_health(request: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "service": "trpg-is-all-you-need", "version": APP_VERSION})
+    return JSONResponse(
+        {
+            "ok": True,
+            "service": "trpg-is-all-you-need",
+            "version": APP_VERSION,
+            "code_mtime": _BACKEND_BOOT_MTIME,
+        }
+    )
+
+
+async def api_app_shutdown(_request: Request) -> JSONResponse:
+    """Gracefully shut down running backend (token-guarded by StudioDiagnosticsMiddleware) so launcher can reload updated code."""
+    core_log.info("收到启动器平滑重启指令，准备退出旧后台进程")
+    await asyncio.to_thread(force_close_studio_window, True, 0.15)
+    return JSONResponse({"ok": True})
 
 
 routes = [
     Route("/", index_page),
     Route("/api/health", api_health, methods=["GET"]),
+    Route("/api/app/shutdown", api_app_shutdown, methods=["POST"]),
     *ABOUT_ROUTES,
     *EXTENSION_ROUTES,
+    *REPLAY_STUDIO_ROUTES,
     *BLOCK1_ROUTES,
     *BLOCK2_ROUTES,
     *BLOCK3_ROUTES,

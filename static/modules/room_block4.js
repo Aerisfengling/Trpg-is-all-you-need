@@ -77,6 +77,21 @@ function renderLogMountBar() {
     mBtn.textContent = exCnt > 0 ? `+多份(${exCnt})` : "+多份";
     mBtn.style.color = exCnt > 0 ? "var(--qq-blue)" : "";
   }
+  const ekBadge = document.getElementById("b4ExtKnowledgeBadge");
+  if (ekBadge) {
+    const ekList = (STATE.logMountOptions && Array.isArray(STATE.logMountOptions.active_extension_knowledge))
+      ? STATE.logMountOptions.active_extension_knowledge
+      : [];
+    if (ekList.length > 0) {
+      ekBadge.style.display = "inline-flex";
+      ekBadge.textContent = `插件知识 ×${ekList.length}`;
+      ekBadge.title = "已自动注入以下启用插件的内置 AI 知识：\n" + ekList.map(x => `- ${x.ext_name}（${x.chars} 字）`).join("\n");
+    } else {
+      ekBadge.style.display = "none";
+      ekBadge.textContent = "";
+      ekBadge.title = "";
+    }
+  }
   updateComposerMountHint();
 }
 
@@ -417,8 +432,9 @@ async function submitCloudDocImport() {
   btn.disabled = true;
   btn.textContent = "正在读取云文档...";
   st.style.display = "block";
-  st.style.background = "var(--qq-blue-soft)";
-  st.style.color = "#005bb5";
+  st.style.background = "";
+  st.style.color = "";
+  st.className = "cloud-import-status is-loading";
   st.textContent = crawlLayers
     ? "正在打开分享链接并递归遍历多层嵌套子页面与表格，请稍候（通常需 3~10 秒）..."
     : "正在读取云文档分享内容，请稍候...";
@@ -437,8 +453,9 @@ async function submitCloudDocImport() {
     });
     const d = await r.json();
     if (!d.ok) {
-      st.style.background = "#fef2f2";
-      st.style.color = "#b91c1c";
+      st.style.background = "";
+      st.style.color = "";
+      st.className = "cloud-import-status is-error";
       st.textContent = "导入未成功：" + (d.error || "未知错误");
       btn.disabled = false;
       btn.textContent = "重试导入";
@@ -705,20 +722,24 @@ function updateAgyBadge(d) {
 
   if (d.provider === "antigravity_desktop") {
     if (d.ls_alive) {
-      badge.textContent = `● 本地直连 (${d.model || "flash"})`;
+      badge.textContent = `● 直连 (${d.model || "flash"})`;
+      badge.title = d.badge_hint || `已免 Key 直连本机反重力客户端（当前模型：${d.model || "flash"}），点此切换引擎或模型`;
       badge.style.color = "var(--green)";
       badge.style.background = "var(--green-soft)";
     } else {
-      badge.textContent = "● 点此选免费AI";
+      badge.textContent = "● 选免费AI";
+      badge.title = d.badge_hint || "未检测到本机反重力客户端，点此一键切换智谱 GLM（免费）/ DeepSeek / 硅基流动等引擎";
       badge.style.color = "var(--amber)";
       badge.style.background = "var(--amber-soft)";
     }
   } else if (d.has_api_key || d.provider === "ollama_local" || d.provider === "lmstudio_local") {
     badge.textContent = `● ${d.model || "已就绪"}`;
+    badge.title = d.badge_hint || `当前 AI 引擎已就绪（模型：${d.model || "默认"}），点此修改配置`;
     badge.style.color = "var(--green)";
     badge.style.background = "var(--green-soft)";
   } else {
-    badge.textContent = "● 点此填Key激活";
+    badge.textContent = "● 点此填Key";
+    badge.title = d.badge_hint || "尚未配置当前 AI 引擎的 API Key，点此填写激活";
     badge.style.color = "var(--amber)";
     badge.style.background = "var(--amber-soft)";
   }
@@ -1277,12 +1298,6 @@ async function sendAgyMessage() {
   }
 }
 
-function unwrapOuterMarkdownFence(text) {
-  const s = String(text || "").trim();
-  const m = s.match(/^```(?:markdown|md)\s*\r?\n([\s\S]*?)\r?\n```$/i);
-  return m ? m[1].trim() : s;
-}
-
 async function insertReplyAtCursor(btn) {
   const md = unwrapOuterMarkdownFence(btn.parentElement._rawMd || "");
   await switchBlock("block3");
@@ -1313,24 +1328,36 @@ async function appendReplyToEditor(btn) {
 }
 
 async function saveReplyAsNewDoc(btn) {
+  if (btn && btn.dataset.saving === "1") return;
   const md = unwrapOuterMarkdownFence(btn.parentElement._rawMd || "");
   const targetDir = getEffectiveTargetFolder() || "drafts";
   const title = prompt(`保存至「${targetDir}」的文档标题：`, `跑团纪要_${new Date().toISOString().slice(5, 16).replace(/[:T]/g, "-")}.md`);
   if (!title) return;
-  const cleanTitle = title.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/^[.\s]+|[.\s]+$/g, "") || "AI回复纪要";
-  const rel = `${targetDir}/${/\.md$/i.test(cleanTitle) ? cleanTitle : cleanTitle + ".md"}`;
-  await switchBlock("block3", { skipAutoOpen: true });
-  if (STATE.editorDirty && STATE.currentDocPath && !STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly) {
-    await saveCurrentDoc({ silent: true });
+  if (btn) {
+    btn.disabled = true;
+    btn.dataset.saving = "1";
   }
-  STATE._openDocSeq = (STATE._openDocSeq || 0) + 1;
-  resetB3EditorAfterDelete();
-  STATE.currentDocPath = rel;
-  document.getElementById("b3DocPathInput").value = rel;
-  document.getElementById("b3Editor").value = md;
-  applyB3ViewVisibility();
-  onEditorInput();
-  await saveCurrentDoc();
+  try {
+    const cleanTitle = title.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/^[.\s]+|[.\s]+$/g, "") || "AI回复纪要";
+    const rel = `${targetDir}/${/\.md$/i.test(cleanTitle) ? cleanTitle : cleanTitle + ".md"}`;
+    await switchBlock("block3", { skipAutoOpen: true });
+    if (STATE.editorDirty && STATE.currentDocPath && !STATE.currentDocIsRichHtml && !STATE.currentDocReadOnly) {
+      await saveCurrentDoc({ silent: true });
+    }
+    STATE._openDocSeq = (STATE._openDocSeq || 0) + 1;
+    resetB3EditorAfterDelete();
+    STATE.currentDocPath = rel;
+    document.getElementById("b3DocPathInput").value = rel;
+    document.getElementById("b3Editor").value = md;
+    applyB3ViewVisibility();
+    onEditorInput();
+    await saveCurrentDoc();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      delete btn.dataset.saving;
+    }
+  }
 }
 
 function copyReplyText(btn) {

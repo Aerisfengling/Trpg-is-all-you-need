@@ -218,6 +218,7 @@ _PROTECTED_EXTRA_FOLDER_RELS = {
     "workspace/characters",
     "workspace/clocks",
     "workspace/logs",
+    "workspace/worldbook",
     "workspace/rulebooks",
     "workspace/rulebooks/dnd5e",
     "workspace/rulebooks/coc7th",
@@ -237,9 +238,35 @@ _PROTECTED_EXTRA_FOLDER_RELS = {
     "static",
 }
 _MAX_DECLARED_EXTRA_FOLDERS = 12
+_EXTRA_FOLDER_CONTAINER_ROOTS = {"workspace", "workspace/extensions", "config", "config/extension_data"}
 
 
-def _normalize_declared_extra_folders(raw_folders: Any) -> list[str]:
+def _is_protected_extra_folder(low: str, ext_id: str = "") -> bool:
+    """Block exact core dirs, cross-plugin dirs, and any sub-path beneath protected user dirs."""
+    if low in _PROTECTED_EXTRA_FOLDER_RELS:
+        return True
+    eid = str(ext_id or "").strip().lower()
+    if low.startswith("config/extension_data/"):
+        if not eid:
+            return True
+        allowed = f"config/extension_data/{eid}"
+        return not (low == allowed or low.startswith(allowed + "/"))
+    if low.startswith("workspace/extensions/"):
+        if not eid:
+            return True
+        allowed = f"workspace/extensions/{eid}"
+        return not (low == allowed or low.startswith(allowed + "/"))
+    if eid:
+        asset_allowed = f"workspace/assets/ext_{eid}"
+        if low == asset_allowed or low.startswith(asset_allowed + "/"):
+            return False
+    for prot in _PROTECTED_EXTRA_FOLDER_RELS:
+        if prot not in _EXTRA_FOLDER_CONTAINER_ROOTS and low.startswith(prot + "/"):
+            return True
+    return False
+
+
+def _normalize_declared_extra_folders(raw_folders: Any, ext_id: str = "") -> list[str]:
     """Validate optional manifest `extra_folders` / `data_folders` entries (strictly relative inside workspace/ or config/extension_data/)."""
     if not isinstance(raw_folders, list):
         return []
@@ -264,7 +291,7 @@ def _normalize_declared_extra_folders(raw_folders: Any) -> list[str]:
         ):
             continue
         low = norm.lower()
-        if low in _PROTECTED_EXTRA_FOLDER_RELS:
+        if _is_protected_extra_folder(low, ext_id=ext_id):
             continue
         if not (low.startswith("workspace/") or low.startswith("config/extension_data/")):
             continue
@@ -276,31 +303,42 @@ def _normalize_declared_extra_folders(raw_folders: Any) -> list[str]:
     return out
 
 
-def _resolve_safe_extra_folder_path(rel_path: str) -> Path | None:
+def _resolve_safe_extra_folder_path(rel_path: str, ext_id: str = "") -> Path | None:
     """Resolve a declared or convention extra folder strictly inside `WORKSPACE_DIR` or `EXTENSION_DATA_DIR`."""
     norm = str(rel_path or "").strip().replace("\\", "/").strip("/")
     low = norm.lower()
-    if not norm or low in _PROTECTED_EXTRA_FOLDER_RELS:
+    if not norm or _is_protected_extra_folder(low, ext_id=ext_id):
         return None
     if low.startswith("workspace/"):
-        sub = norm[len("workspace/") :]
+        prefix = "workspace/"
+        sub = norm[len(prefix) :]
+        raw_base = WORKSPACE_DIR
         base = normalize_resolved_path(WORKSPACE_DIR)
         cand = WORKSPACE_DIR / sub
     elif low.startswith("config/extension_data/"):
-        sub = norm[len("config/extension_data/") :]
+        prefix = "config/extension_data/"
+        sub = norm[len(prefix) :]
+        raw_base = EXTENSION_DATA_DIR
         base = normalize_resolved_path(EXTENSION_DATA_DIR)
         cand = EXTENSION_DATA_DIR / sub
     else:
         return None
-    if not sub or any(pt in (".", "..") or pt.startswith(".") for pt in Path(sub).parts):
+    sub_parts = Path(sub).parts
+    if not sub or any(pt in (".", "..") or pt.startswith(".") for pt in sub_parts):
         return None
-    if cand.is_symlink():
-        return None
+    cur_check = raw_base
+    for pt in sub_parts:
+        cur_check = cur_check / pt
+        if cur_check.is_symlink():
+            return None
     try:
         resolved = normalize_resolved_path(cand)
     except OSError:
         return None
     if not resolved.is_relative_to(base) or resolved == base:
+        return None
+    resolved_rel = prefix + resolved.relative_to(base).as_posix()
+    if _is_protected_extra_folder(resolved_rel.lower(), ext_id=ext_id):
         return None
     return resolved
 
@@ -332,7 +370,7 @@ def discover_extension_extra_folders_sync(ext_id: str, manifest: dict[str, Any] 
     found: list[dict[str, Any]] = []
     seen_resolved: set[Path] = set()
     for rel in candidates:
-        resolved = _resolve_safe_extra_folder_path(rel)
+        resolved = _resolve_safe_extra_folder_path(rel, ext_id=ext_id)
         if not resolved or not resolved.is_dir() or resolved in seen_resolved:
             continue
         seen_resolved.add(resolved)
@@ -356,6 +394,36 @@ def discover_extension_extra_folders_sync(ext_id: str, manifest: dict[str, Any] 
             }
         )
     return found
+
+
+_AI_KNOWLEDGE_ALLOWED_EXTS = {".md", ".txt"}
+_AI_KNOWLEDGE_MAX_FILE_BYTES = 64 * 1024
+_AI_KNOWLEDGE_PER_EXT_CHARS = 6000
+_AI_KNOWLEDGE_TOTAL_CHARS = 12000
+
+
+def _normalize_declared_ai_knowledge(raw_val: Any) -> list[str]:
+    """Validate optional manifest `ai_knowledge` relative .md/.txt paths (up to 3, zero traversal)."""
+    if not raw_val:
+        return []
+    raw_list = [raw_val] if isinstance(raw_val, str) else (list(raw_val) if isinstance(raw_val, list) else [])
+    out: list[str] = []
+    for item in raw_list:
+        if not isinstance(item, str):
+            continue
+        rel = item.strip().replace("\\", "/")
+        if not rel or rel.startswith("/") or ":" in rel or "\x00" in rel:
+            continue
+        parts = Path(rel).parts
+        if any(pt in (".", "..") or pt.startswith(".") for pt in parts):
+            continue
+        if Path(rel).suffix.lower() not in _AI_KNOWLEDGE_ALLOWED_EXTS:
+            continue
+        if rel not in out:
+            out.append(rel)
+        if len(out) >= 3:
+            break
+    return out
 
 
 def _validate_and_normalize_manifest(raw_manifest: Any) -> dict[str, Any]:
@@ -392,8 +460,10 @@ def _validate_and_normalize_manifest(raw_manifest: Any) -> dict[str, Any]:
             icon_type = "glyph"
 
     extra_folders = _normalize_declared_extra_folders(
-        raw_manifest.get("extra_folders") or raw_manifest.get("data_folders")
+        raw_manifest.get("extra_folders") or raw_manifest.get("data_folders"),
+        ext_id=ext_id,
     )
+    ai_knowledge = _normalize_declared_ai_knowledge(raw_manifest.get("ai_knowledge"))
 
     return {
         "id": ext_id,
@@ -407,7 +477,68 @@ def _validate_and_normalize_manifest(raw_manifest: Any) -> dict[str, Any]:
         "min_app_version": min_v,
         "max_app_version": max_v,
         "extra_folders": extra_folders,
+        "ai_knowledge": ai_knowledge,
     }
+
+
+def collect_active_extension_ai_knowledge_sync() -> list[dict[str, Any]]:
+    """Read-only hot-plug collector: gather built-in AI knowledge docs from enabled & compatible extensions."""
+    out: list[dict[str, Any]] = []
+    used_total = 0
+    for ext in list_installed_extensions():
+        if not ext.get("enabled") or ext.get("compatible") is False:
+            continue
+        rels = ext.get("ai_knowledge") or []
+        if not rels:
+            continue
+        ext_id = str(ext.get("id") or "")
+        ext_dir = EXTENSIONS_DIR / ext_id
+        if not ext_dir.is_dir() or ext_dir.is_symlink():
+            continue
+        ext_abs = normalize_resolved_path(ext_dir)
+        chunks: list[str] = []
+        used_ext = 0
+        for rel in rels:
+            if used_ext >= _AI_KNOWLEDGE_PER_EXT_CHARS or used_total >= _AI_KNOWLEDGE_TOTAL_CHARS:
+                break
+            raw_cand = ext_dir / rel
+            if raw_cand.is_symlink():
+                continue
+            try:
+                resolved = normalize_resolved_path(raw_cand)
+            except Exception:
+                continue
+            if not resolved.is_relative_to(ext_abs) or not resolved.is_file():
+                continue
+            if resolved.suffix.lower() not in _AI_KNOWLEDGE_ALLOWED_EXTS:
+                continue
+            try:
+                raw_bytes = resolved.read_bytes()[:_AI_KNOWLEDGE_MAX_FILE_BYTES]
+                txt = raw_bytes.decode("utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not txt:
+                continue
+            cap = min(_AI_KNOWLEDGE_PER_EXT_CHARS - used_ext, _AI_KNOWLEDGE_TOTAL_CHARS - used_total)
+            if len(txt) > cap:
+                txt = txt[: max(0, cap - 1)].rstrip() + "\n…"
+            chunks.append(txt)
+            used_ext += len(txt)
+            used_total += len(txt)
+        if chunks:
+            merged = "\n\n".join(chunks)
+            ext_name = str(ext.get("name") or ext_id)
+            out.append(
+                {
+                    "ext_id": ext_id,
+                    "ext_name": ext_name,
+                    "version": str(ext.get("version") or ""),
+                    "title": f"扩展插件内置知识：{ext_name}",
+                    "content": merged,
+                    "chars": len(merged),
+                }
+            )
+    return out
 
 
 def list_installed_extensions() -> list[dict[str, Any]]:
@@ -780,7 +911,7 @@ async def api_extension_uninstall_delete(request: Request) -> JSONResponse:
         def _rm_extra() -> None:
             for item in extra_folders_snapshot:
                 rel = str(item.get("rel_path") or "")
-                target = _resolve_safe_extra_folder_path(rel)
+                target = _resolve_safe_extra_folder_path(rel, ext_id=ext_id)
                 if not target or not target.is_dir():
                     continue
                 try:

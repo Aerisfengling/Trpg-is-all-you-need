@@ -1,5 +1,29 @@
 # Trpg is all you need — 版本更新日志 (Changelog)
 
+## v1.0.5 (2026-12-24) — 41GB 级库秒开 · 提取刷新防卡死 · 标准 `.docx` 导出升级 · Replay 剧场工坊完整后端 & 沙盒零拷贝流式升级
+- **启动器跨环境稳定性修复 (`launch_studio.py`)**：
+  - 新增 Windows 进程 Mandatory Integrity Level（完整性级别）自动检测，在受限/低完整性沙盒工作区运行时自动选用安全兼容策略并平稳回退，防止独立窗口白屏或启动异常。
+- **41GB 级超大型 QQNT 数据库提速 & 筛选逻辑修复 (`qq_mcp/server/`、`backend/block1_qq_routes.py`、`static/modules/room_block1.js`)**：
+  - **群列表与状态秒开**：针对 41GB+ 超大型 `profile_info_v6`（9 万+ 行），取消冷启动全表扫描，改为按需索引精准查询 (`_load_profile_subset`)；双遍内存密钥探测先扫可写区再兜底只读区；叠加 30s 会话列表 / 15s 状态短缓存与单飞合并，实测查询提速数百倍。
+  - **日期筛选优先级修复 & 默认「最近500条」秒开**：明确填写起止日期时优先于快捷周期预设（`parse_period_or_range`），前端切换周期与手填日期自动互斥清空；默认选中胶囊升级为明确的 **「最近500条 (`recent`)」**（未手填条数时默认拉 500 条秒出，实测热查 ~31ms / 冷查 ~680ms），并新增显式 **「全部历史 (`all`)」** 胶囊，彻底避免默认误拉 50,000 条全库卡顿。
+- **提取对话途中按 `F5` 刷新防卡死（轻重双通道物理隔离） (`backend/state.py`、`backend/block1_qq_routes.py`、`qq_mcp/server/`)**：
+  - 新增独立轻量元数据引擎 `QQ_META_STORE` + `_QQ_META_EXEC`，将 `/api/qq/status` 与 `/api/qq/groups` 与重型 `/api/qq/fetch-log` 物理隔离，大群提取跑满 30 秒期间并发刷新群列表与状态仍保持 ~21–23ms 秒返；
+  - 补齐 `crypto_vfs.py` 共享明文页缓存线程锁与密钥探测互斥锁、全局递增 VFS 名称防冲突；
+  - `fetch-log` 增加 `request.is_disconnected()` 断连监听与 `cancel_event` 取消信号，页面 `F5` 刷新后立即中止旧任务释放资源；前端 `loadQQGroups()` 增加 20s 超时保护与可点击重试按钮。
+- **染色排版正式升级为原生标准 `.docx` 导出 & 染色页同步刷新修复 (`backend/log_renderer.py`、`backend/block2_render_routes.py`、`static/`)**：
+  - **原生 OOXML `.docx`**：使用纯标准库 `zipfile` + `PIL` 直写标准 `.docx`（零新增依赖、零 `http://` 外链 DNS 超时、零 Base64 膨胀）；所有图片（含 WebP、动图首帧、超大图）统一归一化为 Word/WPS 100% 兼容的 JPEG/PNG 二进制内嵌（最大 1080px + MD5 去重共用 `rId` + 精确 A4 版心 EMU + 唯一 `docPr id`），彻底告别伪 `.doc` 白框与打开卡顿；保留角色彩色加粗、隐藏时间/QQ 号、状态变更条、合并转发框、检定徽章与中文标点规范化。
+  - **双向 `.docx` 导入零乱码 & `PK` 防呆**：【染色】页「导入外部 Log」（`multipart/form-data`）与《Replay 剧场工坊》「导入团记」（`docx_base64` / 工作台只读目录）均新增原生 `.docx` / `.doc` 解析（保留 `<w:br/>` 多行换行、放宽无方括号时间戳识别、自动跳过装饰横条），纯文本 JSON 入口拦截 `PK\x03\x04` 二进制防呆报错，彻底告别满屏 `Content_Types.xml` 乱码。
+  - **重提取后【染色】页即时刷新**：修复 `applyFetchedSession()` 漏调 `markRoomCacheDirty("block2")` 及 `_getBlock2SessionKey()` 字段不匹配导致切去【染色】页仍显示上一个旧对话的问题。
+- **主界面静态资源永久防旧缓存 (`backend/app_server.py`、`static/index.html`、`static/app.js`)**：
+  - 对 `/static/` 下的 `.js`、`.css`、`.html`（含 `200` 与 `304 Not Modified`）统一强制返回 `Cache-Control: no-cache, max-age=0`，并自动注入 `1.0.5-<mtime>` 复合动态版本戳透传至按需懒加载模块 `modules/*.js`。
+- **内置《Replay 剧场工坊》安全隔离后端 (`backend/replay_studio/`) & 配合独立扩展包 `v1.2.0`**：
+  - **大体积无损流式支持 & 沙盒零拷贝桥接**：媒体上传上限提升至图片 30MB / 音频（含 FLAC/M4A/AAC）100MB / 视频 200MB；沙盒 `iframe` 与宿主之间全面升级为 **Transferable `ArrayBuffer` 零拷贝传输**（`uploadMedia`、`uploadVoicePack` 与 `readMediaBlob`），彻底解决 Chromium 不透明沙盒跨源 `File` 句柄读流报「素材上传通信失败」问题，并提供脱敏错误码提示。
+  - **导出 MP4 默认带配音 & 一键便携 FFmpeg**：打包内置 `edge_tts`（含 GPL-3.0 兼容依赖），无网自动回退 Windows SAPI5 离线配音；导出弹窗默认勾选角色配音并在缺失 FFmpeg 时提供「一键自动下载免安装 FFmpeg」（官方 HTTPS 白名单、Zip-Slip 防护、原子校验安装至相对目录 `tools/ffmpeg/`）。
+  - **BGM「截尾巴」与「从头清」双端精准收尾 + 防重播保护**：不再写死静态字速估算秒数，统一设 `clip_duration_sec=null`、`auto_stop=true`、`loop_bgm=false`，无论开不开 TTS 均随真实结束句自动淡出收尾；`audio_player.js` 增加区间唯一签名与 `_bgmFinishedSig`，封死同区间播完后切句从头重播漏洞。
+  - **BGM 可视化卡点、8 大类本地素材融合、右侧 3 页签精简、四轨拖拽换句、工程级撤销/重做与复制粘贴**：完整保留 `history_manager.js`（45 步 / 大工程 12 步 / 28MB 上限 + 滑块防抖）与 `clipboard_ops.js`（9 类轨项与台词深拷贝粘贴）。
+- **跨模块安全与界面细节打磨**：
+  - 同步优化主工作台扩展仓管理 (`backend/extension_manager.py`、`static/modules/room_extensions.js`)、多板块路由并发稳定性、图标管理与云文档/AI 模块异常处理，统一清理内部技术黑话表述。
+
 ## v1.0.4 (2026-12-16) — 「分房通电」模块化架构升级 · 机械硬盘大群极速提取 · 按人导出与隐藏 QQ 号 · AI 省流与手动停止 · 139 项安全与稳定性集中加固
 - **「分房通电」模块化架构改造（按需房间懒加载 + 独立后台小工兵车间 + 本地安全沙盒扩展仓）**：
   - **前端按板块分房与按需懒加载 (`STUDIO_BUS`)**：将原 6400+ 行单文件 `static/app.js` 拆分为轻量核心管家底座（`STUDIO_BUS` 传话总线与透明延迟加载代理）与 5 个独立房间模块（`static/modules/room_block1.js` / `room_block2.js` / `room_block3.js` / `room_block4.js` / `room_about.js`）；启动首屏仅加载可见房间，未打开的板块占 **0 解析开销与 0 隐藏渲染内存**，点击或快捷键触发时毫秒级按需点亮，并彻底消除跨房间首次唤醒跳转与单飞并发加载的各类竞态。

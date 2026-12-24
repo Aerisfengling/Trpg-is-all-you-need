@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 from typing import Any
 import urllib.request
@@ -36,10 +37,12 @@ from backend.state import (
     ACTIVE_SESSION,
     EXTRACTED_SESSIONS_HISTORY,
     QQ_CHAT_PREFS_FILE,
+    QQ_META_STORE,
     QQ_STORE,
     WORKSPACE_DIR,
     load_json_file,
     run_qq_affine,
+    run_qq_meta_affine,
     save_json_file,
 )
 from backend.window_guard import (
@@ -197,8 +200,29 @@ def _extract_inline_st_deltas(
     return target_char, deltas
 
 
+_GROUPS_CACHE_TTL_SEC = 30.0
+_GROUPS_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
+_GROUPS_INFLIGHT: dict[tuple[str, str, int], asyncio.Future[dict[str, Any]]] = {}
+_GROUPS_CACHE_GEN = 0
+
+_STATUS_CACHE_TTL_SEC = 15.0
+_STATUS_CACHE: tuple[float, dict[str, Any]] | None = None
+_STATUS_INFLIGHT: asyncio.Future[dict[str, Any]] | None = None
+_STATUS_CACHE_GEN = 0
+
+
+def _invalidate_qq_groups_cache(*, include_status: bool = False) -> None:
+    global _GROUPS_CACHE_GEN, _STATUS_CACHE, _STATUS_CACHE_GEN
+    _GROUPS_CACHE_GEN += 1
+    _GROUPS_CACHE.clear()
+    if include_status:
+        _STATUS_CACHE_GEN += 1
+        _STATUS_CACHE = None
+
+
 def _save_qq_prefs(prefs: dict[str, Any]) -> None:
     save_json_file(QQ_CHAT_PREFS_FILE, prefs)
+    _invalidate_qq_groups_cache(include_status=False)
 
 
 def analyze_messages_into_session(
@@ -221,20 +245,45 @@ def analyze_messages_into_session(
 
     sliced_info = None
     if auto_slice_log and all_msgs:
-        start_idx = None
-        end_idx = None
-        log_start_re = re.compile(r"^[.。]\s*log\s+(?:on|new)(?![A-Za-z])", re.IGNORECASE)
-        log_end_re = re.compile(r"^[.。]\s*log\s+(?:off|end|halt)(?![A-Za-z])", re.IGNORECASE)
-        for idx_m in range(len(all_msgs) - 1, -1, -1):
-            txt = (all_msgs[idx_m].get("text") or "").strip()
-            if end_idx is None and log_end_re.search(txt):
-                end_idx = idx_m
-            elif log_start_re.search(txt):
-                start_idx = idx_m
-                break
-        if start_idx is not None:
-            hi = (end_idx + 1) if (end_idx is not None and end_idx >= start_idx) else len(all_msgs)
-            all_msgs = all_msgs[start_idx:hi]
+        log_cmd_re = re.compile(r"^[.。/]\s*log\s+(new|on|off|end|halt)(?![A-Za-z])", re.IGNORECASE)
+        sessions: list[list[dict[str, Any]]] = []
+        cur_session: list[dict[str, Any]] | None = None
+        recording = False
+        seen_any_cmd = False
+        for m in all_msgs:
+            txt = (m.get("text") or "").strip()
+            cmd_match = log_cmd_re.search(txt)
+            if cmd_match:
+                cmd = cmd_match.group(1).lower()
+                seen_any_cmd = True
+                if cmd == "new":
+                    if cur_session:
+                        sessions.append(cur_session)
+                    cur_session = [m]
+                    recording = True
+                elif cmd == "on":
+                    if cur_session is None:
+                        cur_session = [m]
+                    else:
+                        cur_session.append(m)
+                    recording = True
+                elif cmd in ("off", "halt"):
+                    if cur_session is not None and recording:
+                        cur_session.append(m)
+                    recording = False
+                elif cmd == "end":
+                    if cur_session is not None:
+                        cur_session.append(m)
+                        sessions.append(cur_session)
+                        cur_session = None
+                    recording = False
+            elif recording and cur_session is not None:
+                cur_session.append(m)
+        if cur_session:
+            sessions.append(cur_session)
+        non_empty_sessions = [s for s in sessions if s]
+        if seen_any_cmd and non_empty_sessions:
+            all_msgs = non_empty_sessions[-1]
             sliced_info = {
                 "start_time": all_msgs[0]["time"] if all_msgs else "",
                 "end_time": all_msgs[-1]["time"] if all_msgs else "",
@@ -252,7 +301,10 @@ def analyze_messages_into_session(
     status_changes: list[dict[str, Any]] = []
     status_events_by_msgid: dict[str, dict[str, Any]] = {}
 
-    for m in all_msgs:
+    for _msg_idx, m in enumerate(all_msgs):
+        m_time = str(m.get("time") or "")
+        m_id = m.get("msg_id") if m.get("msg_id") is not None else f"idx_{_msg_idx}"
+        mid_str = str(m_id)
         s_key = m.get("sender_uin") or m.get("sender_uid") or m.get("sender_name") or "unknown"
         snap = str(m.get("sender_card_snapshot") or "").strip()
         if snap:
@@ -270,8 +322,8 @@ def analyze_messages_into_session(
                 else:
                     deltas = QQ_STORE._compute_stat_deltas(old_st, new_st)
                     ev = {
-                        "time": m["time"],
-                        "msg_id": m["msg_id"],
+                        "time": m_time,
+                        "msg_id": m_id,
                         "sender_uin": m.get("sender_uin", ""),
                         "character": char_name_by_sender.get(s_key) or base_n or s_key,
                         "old_card": prev_card,
@@ -281,22 +333,21 @@ def analyze_messages_into_session(
                         "message_preview": (m.get("text") or "")[:100],
                     }
                     status_changes.append(ev)
-                    status_events_by_msgid[str(m["msg_id"])] = ev
+                    status_events_by_msgid[mid_str] = ev
                     active_card_by_sender[s_key] = snap
         else:
             if s_key in active_card_by_sender:
                 m["sender_name"] = active_card_by_sender[s_key]
 
         # #19: Also capture inline `.st` triggers & dice-bot attribute settlement receipts from message text!
-        mid_str = str(m["msg_id"])
         if mid_str not in status_events_by_msgid:
             fallback_char = char_name_by_sender.get(s_key) or str(m.get("sender_name") or s_key)
             base_fb, _ = _parse_card_with_custom_keywords(fallback_char, stat_tokens)
             st_char, st_deltas = _extract_inline_st_deltas(m.get("text") or "", base_fb or fallback_char, stat_tokens)
             if st_deltas:
                 ev_st = {
-                    "time": m["time"],
-                    "msg_id": m["msg_id"],
+                    "time": m_time,
+                    "msg_id": m_id,
                     "sender_uin": m.get("sender_uin", ""),
                     "character": st_char,
                     "old_card": "",
@@ -349,8 +400,36 @@ def analyze_messages_into_session(
     dice_count = 0
     dice_re = custom_dice_re
 
-    for m in all_msgs:
-        mid_s = str(m["msg_id"])
+    def _flatten_forward_recursive(
+        f_obj: dict[str, Any],
+        depth: int = 1,
+        max_depth: int = 4,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        indent = "    " * depth
+        if depth > max_depth:
+            return [f"{indent}├─ (嵌套转发层级过深，已省略)"], []
+        f_lines: list[str] = []
+        f_imgs: list[dict[str, Any]] = []
+        f_msgs = f_obj.get("messages") or []
+        if f_msgs:
+            for sm in f_msgs:
+                if not isinstance(sm, dict):
+                    continue
+                f_lines.append(f"{indent}├─ [{sm.get('time','')}] <{sm.get('sender_name','')}>: {sm.get('text','')}")
+                f_imgs.extend(sm.get("images") or [])
+                nested = sm.get("forward")
+                if isinstance(nested, dict):
+                    n_lines, n_imgs = _flatten_forward_recursive(nested, depth + 1, max_depth)
+                    f_lines.extend(n_lines)
+                    f_imgs.extend(n_imgs)
+        elif f_obj.get("preview_lines"):
+            f_lines.extend(f"{indent}├─ {pl}" for pl in f_obj["preview_lines"])
+        return f_lines, f_imgs
+
+    for _msg_idx, m in enumerate(all_msgs):
+        m_time = str(m.get("time") or "")
+        m_id = m.get("msg_id") if m.get("msg_id") is not None else f"idx_{_msg_idx}"
+        mid_s = str(m_id)
         ev = status_events_by_msgid.get(mid_s)
         txt = m.get("text") or ""
         imgs = m.get("images") or []
@@ -367,28 +446,19 @@ def analyze_messages_into_session(
             raw_lines.append(ev_line)
             clean_lines.append(ev_line)
 
-        line_s = f"[{m['time']}] <{full_sname}>: {txt}"
+        line_s = f"[{m_time}] <{full_sname}>: {txt}"
         fwd = m.get("forward")
         has_fwd = isinstance(fwd, dict)
+        all_msg_imgs = list(imgs)
         if has_fwd:
-            f_msgs = fwd.get("messages") or []
-            if f_msgs:
-                sub_txt = "\n".join(
-                    f"    ├─ [{sm.get('time','')}] <{sm.get('sender_name','')}>: {sm.get('text','')}"
-                    for sm in f_msgs
-                )
-                line_s += f"\n{sub_txt}"
-            elif fwd.get("preview_lines"):
-                sub_txt = "\n".join(f"    ├─ {pl}" for pl in fwd["preview_lines"])
-                line_s += f"\n{sub_txt}"
+            f_lines, f_imgs = _flatten_forward_recursive(fwd, depth=1, max_depth=4)
+            if f_lines:
+                line_s += "\n" + "\n".join(f_lines)
+            if f_imgs:
+                all_msg_imgs.extend(f_imgs)
         raw_lines.append(line_s)
         if imgs or has_fwd or not QQ_STORE._is_ooc_line(txt) or bool(m.get("is_self")):
             clean_lines.append(line_s)
-
-        all_msg_imgs = list(imgs)
-        if has_fwd and fwd.get("messages"):
-            for sm in fwd["messages"]:
-                all_msg_imgs.extend(sm.get("images") or [])
 
         for im in all_msg_imgs:
             key = im.get("md5") or im.get("local_path") or f"msg_{mid_s}"
@@ -411,7 +481,7 @@ def analyze_messages_into_session(
                     "is_gif": is_gif,
                     "likely_kind": likely_kind,
                     "count": 1,
-                    "first_time": m["time"],
+                    "first_time": m_time,
                     "first_sender": clean_sname,
                     "context_text": re.sub(r"\[(?:图片|表情图)#\d+[^\]]*\]", "", txt).strip()[:120],
                 }
@@ -503,33 +573,64 @@ async def api_local_image(request: Request) -> Response:
 
 
 async def api_qq_status(request: Request) -> JSONResponse:
+    global _STATUS_CACHE, _STATUS_INFLIGHT
+    want_refresh = (request.query_params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    now_m = time.monotonic()
+    if not want_refresh and _STATUS_CACHE is not None and now_m < _STATUS_CACHE[0]:
+        cached_payload = dict(_STATUS_CACHE[1])
+        cached_payload["cached"] = True
+        return JSONResponse(cached_payload)
+
+    if not want_refresh and _STATUS_INFLIGHT is not None and not _STATUS_INFLIGHT.done():
+        payload = await asyncio.shield(_STATUS_INFLIGHT)
+        return JSONResponse(payload)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] | None = None
+    if not want_refresh:
+        fut = loop.create_future()
+        _STATUS_INFLIGHT = fut
+    my_gen = _STATUS_CACHE_GEN
+
     t0 = time.perf_counter()
     st_cfg = load_studio_settings()
     custom_db = str(st_cfg.get("custom_qq_db_dir") or "").strip()
-    if custom_db and Path(custom_db).is_dir():
-        await run_qq_affine(QQ_STORE.reconfigure_db_dir, custom_db, allow_missing=True)
     try:
-        st = await run_qq_affine(QQ_STORE.status)
+        if custom_db and Path(custom_db).is_dir():
+            await run_qq_meta_affine(QQ_META_STORE.reconfigure_db_dir, custom_db, allow_missing=True)
+        st = await run_qq_meta_affine(QQ_META_STORE.status)
         st["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-        st["db_dir"] = str(getattr(QQ_STORE, "db_dir", "") or "")
+        st["db_dir"] = str(getattr(QQ_META_STORE, "db_dir", "") or "")
         st["custom_db_dir"] = custom_db
         for part in Path(st["db_dir"]).parts:
             if part.isdigit() and len(part) >= 5:
                 st["uin"] = part
                 break
+        if _STATUS_CACHE_GEN == my_gen and (st.get("ok") or st.get("uin")):
+            _STATUS_CACHE = (time.monotonic() + _STATUS_CACHE_TTL_SEC, dict(st))
         log.info("QQNT 只读库状态检测成功 (UIN=%s, 耗时=%.1fms)", st.get("uin", "?"), st["latency_ms"])
+        if fut is not None and not fut.done():
+            fut.set_result(st)
         return JSONResponse(st)
     except Exception as exc:
         log.warning("QQNT 数据库暂未就绪: %s", exc)
-        return JSONResponse(
-            {
-                "ok": False,
-                "needs_db_path": True,
-                "custom_db_dir": custom_db,
-                "friendly_hint": "若你修改过 QQ 聊天文件保存位置，可在下方手动填入 nt_db 路径；未登录 QQ 时写作世界书、规则库、云文档与 AI 也 100% 正常可用。",
-                "error": f"暂未自动探测到本机已登录的 QQNT 数据库（{exc}）。",
-            }
-        )
+        err_payload = {
+            "ok": False,
+            "needs_db_path": True,
+            "custom_db_dir": custom_db,
+            "friendly_hint": "若你修改过 QQ 聊天文件保存位置，可在下方手动填入 nt_db 路径；未登录 QQ 时写作世界书、规则库、云文档与 AI 也 100% 正常可用。",
+            "error": f"暂未自动探测到本机已登录的 QQNT 数据库（{exc}）。",
+        }
+        if fut is not None and not fut.done():
+            fut.set_result(err_payload)
+        return JSONResponse(err_payload)
+    except BaseException as exc:
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if fut is not None and _STATUS_INFLIGHT is fut:
+            _STATUS_INFLIGHT = None
 
 
 _SKIP_SCAN_DIR_NAMES = {
@@ -577,6 +678,8 @@ async def api_qq_set_db_path(request: Request) -> JSONResponse:
     raw_dir = str(body.get("db_dir") or "").strip().strip("\"'")
     if not raw_dir:
         save_studio_settings({"custom_qq_db_dir": ""})
+        _invalidate_qq_groups_cache(include_status=True)
+        await run_qq_meta_affine(QQ_META_STORE.reconfigure_db_dir, "", allow_missing=True)
         await run_qq_affine(QQ_STORE.reconfigure_db_dir, "", allow_missing=True)
         return JSONResponse({"ok": True, "cleared": True})
     p = Path(raw_dir)
@@ -591,9 +694,11 @@ async def api_qq_set_db_path(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "未在该目录（5 层以内）找到 QQNT 消息库文件 (nt_msg.db)，请选择更具体的 QQ 数据文件夹"}, status_code=400)
     resolved_str = str(cand.resolve())
     save_studio_settings({"custom_qq_db_dir": resolved_str})
+    _invalidate_qq_groups_cache(include_status=True)
+    await run_qq_meta_affine(QQ_META_STORE.reconfigure_db_dir, resolved_str, allow_missing=True)
     await run_qq_affine(QQ_STORE.reconfigure_db_dir, resolved_str, allow_missing=True)
     try:
-        st = await run_qq_affine(QQ_STORE.status)
+        st = await run_qq_meta_affine(QQ_META_STORE.status)
         for part in cand.resolve().parts:
             if part.isdigit() and len(part) >= 5:
                 st["uin"] = part
@@ -727,15 +832,36 @@ async def api_qq_avatar(request: Request) -> Response:
     return Response(content=raw, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _list_sessions_single_trip(chat_type: str, q: str, limit: int) -> list[dict[str, Any]]:
+    """Fetch group / private / balanced-all sessions on the dedicated `_QQ_META_EXEC` lightweight lane."""
+    if chat_type == "group":
+        return list((QQ_META_STORE.list_sessions(groups_only=True, dms_only=False, query=q, limit=limit) or {}).get("sessions") or [])
+    if chat_type == "private":
+        return list((QQ_META_STORE.list_sessions(groups_only=False, dms_only=True, query=q, limit=limit) or {}).get("sessions") or [])
+    half = max(80, limit // 2)
+    grp_res = QQ_META_STORE.list_sessions(groups_only=True, dms_only=False, query=q, limit=half)
+    dm_res = QQ_META_STORE.list_sessions(groups_only=False, dms_only=True, query=q, limit=half)
+    merged_by_key: dict[str, dict[str, Any]] = {}
+    for s in (grp_res.get("sessions") or []) + (dm_res.get("sessions") or []):
+        k = f"{'g' if s.get('is_group', True) else 'p'}:{s.get('chat_id')}"
+        merged_by_key[k] = s
+    return sorted(merged_by_key.values(), key=lambda x: int(x.get("last_timestamp") or 0), reverse=True)
+
+
 async def api_qq_groups(request: Request) -> JSONResponse:
     q = (request.query_params.get("q") or "").strip()
     chat_type = (request.query_params.get("type") or "all").strip().lower()
+    if chat_type not in ("all", "group", "private"):
+        chat_type = "all"
     try:
         limit = max(1, min(2000, int(request.query_params.get("limit") or 180)))
     except (TypeError, ValueError):
         limit = 180
     want_refresh = (request.query_params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    cache_key = (chat_type, q, limit)
+
     if want_refresh:
+        _invalidate_qq_groups_cache(include_status=False)
         clear_avatar_negative_cache()
         try:
             from server.media_resolver import clear_media_resolver_cache
@@ -743,101 +869,126 @@ async def api_qq_groups(request: Request) -> JSONResponse:
             clear_media_resolver_cache()
         except Exception:
             pass
+    else:
+        hit = _GROUPS_CACHE.get(cache_key)
+        if hit is not None and time.monotonic() < hit[0]:
+            cached_payload = dict(hit[1])
+            cached_payload["cached"] = True
+            return JSONResponse(cached_payload)
+        inflight = _GROUPS_INFLIGHT.get(cache_key)
+        if inflight is not None and not inflight.done():
+            payload = await asyncio.shield(inflight)
+            return JSONResponse(payload)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[dict[str, Any]] | None = None
+    if not want_refresh:
+        fut = loop.create_future()
+        _GROUPS_INFLIGHT[cache_key] = fut
+    my_gen = _GROUPS_CACHE_GEN
 
     try:
-        if chat_type == "group":
-            res = await run_qq_affine(QQ_STORE.list_sessions, groups_only=True, dms_only=False, query=q, limit=limit)
-            sessions = list(res.get("sessions") or [])
-        elif chat_type == "private":
-            res = await run_qq_affine(QQ_STORE.list_sessions, groups_only=False, dms_only=True, query=q, limit=limit)
-            sessions = list(res.get("sessions") or [])
-        else:
-            half = max(80, limit // 2)
-            grp_res = await run_qq_affine(QQ_STORE.list_sessions, groups_only=True, dms_only=False, query=q, limit=half)
-            dm_res = await run_qq_affine(QQ_STORE.list_sessions, groups_only=False, dms_only=True, query=q, limit=half)
-            merged_by_key: dict[str, dict[str, Any]] = {}
-            for s in (grp_res.get("sessions") or []) + (dm_res.get("sessions") or []):
-                k = f"{'g' if s.get('is_group', True) else 'p'}:{s.get('chat_id')}"
-                merged_by_key[k] = s
-            sessions = sorted(merged_by_key.values(), key=lambda x: int(x.get("last_timestamp") or 0), reverse=True)
+        sessions = await run_qq_meta_affine(_list_sessions_single_trip, chat_type, q, limit)
     except Exception as exc:
         prefs = _load_qq_prefs()
-        return JSONResponse(
-            {
-                "ok": True,
-                "sessions": [],
-                "needs_db_path": True,
-                "hint": str(exc),
-                "pinned_chats": prefs["pinned_chats"],
-                "auto_sync_count": 0,
-                "last_global_sync_ts": prefs["last_global_sync_ts"],
-            }
-        )
+        err_payload = {
+            "ok": True,
+            "sessions": [],
+            "needs_db_path": True,
+            "hint": str(exc),
+            "pinned_chats": prefs["pinned_chats"],
+            "auto_sync_count": 0,
+            "last_global_sync_ts": prefs["last_global_sync_ts"],
+        }
+        if fut is not None and not fut.done():
+            fut.set_result(err_payload)
+        if fut is not None and _GROUPS_INFLIGHT.get(cache_key) is fut:
+            _GROUPS_INFLIGHT.pop(cache_key, None)
+        return JSONResponse(err_payload)
+    except BaseException as exc:
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+        if fut is not None and _GROUPS_INFLIGHT.get(cache_key) is fut:
+            _GROUPS_INFLIGHT.pop(cache_key, None)
+        raise
 
-    prefs = _load_qq_prefs()
-    pinned_list = prefs["pinned_chats"]
-    pinned_set = set(pinned_list)
-    pinned_order = {cid: idx for idx, cid in enumerate(pinned_list)}
-    schedules = prefs["auto_sync_schedules"]
+    try:
+        prefs = _load_qq_prefs()
+        pinned_list = prefs["pinned_chats"]
+        pinned_set = set(pinned_list)
+        pinned_order = {cid: idx for idx, cid in enumerate(pinned_list)}
+        schedules = prefs["auto_sync_schedules"]
 
-    # Ensure pinned chats matching the current type filter & query appear even if older than `limit`
-    present_ids = {str(s.get("chat_id")) for s in sessions}
-    for cid in pinned_list:
-        if cid in present_ids:
-            continue
-        pmeta = (prefs.get("pinned_meta") or {}).get(cid)
-        if not isinstance(pmeta, dict):
-            continue
-        is_grp = bool(pmeta.get("is_group", True))
-        if chat_type == "group" and not is_grp:
-            continue
-        if chat_type == "private" and is_grp:
-            continue
-        cname = str(pmeta.get("name") or cid)
-        if q and q.lower() not in cname.lower() and q.lower() not in cid.lower():
-            continue
-        sessions.append(
-            {
-                "chat_id": cid,
-                "name": cname,
-                "is_group": is_grp,
-                "last_timestamp": int(pmeta.get("last_timestamp") or 0),
-                "last_time": str(pmeta.get("last_time") or ""),
-            }
-        )
+        # Ensure pinned chats matching the current type filter & query appear even if older than `limit`
+        present_ids = {str(s.get("chat_id")) for s in sessions}
+        for cid in pinned_list:
+            if cid in present_ids:
+                continue
+            pmeta = (prefs.get("pinned_meta") or {}).get(cid)
+            if not isinstance(pmeta, dict):
+                continue
+            is_grp = bool(pmeta.get("is_group", True))
+            if chat_type == "group" and not is_grp:
+                continue
+            if chat_type == "private" and is_grp:
+                continue
+            cname = str(pmeta.get("name") or cid)
+            if q and q.lower() not in cname.lower() and q.lower() not in cid.lower():
+                continue
+            sessions.append(
+                {
+                    "chat_id": cid,
+                    "name": cname,
+                    "is_group": is_grp,
+                    "last_timestamp": int(pmeta.get("last_timestamp") or 0),
+                    "last_time": str(pmeta.get("last_time") or ""),
+                }
+            )
 
-    enriched: list[dict[str, Any]] = []
-    for s in sessions:
-        cid = str(s.get("chat_id") or "")
-        is_grp = bool(s.get("is_group", True))
-        sched = schedules.get(cid)
-        enriched.append(
-            {
-                **s,
-                "chat_id": cid,
-                "is_group": is_grp,
-                "pinned": cid in pinned_set,
-                "avatar_url": f"/api/qq/avatar?type={'group' if is_grp else 'private'}&id={cid}",
-                "auto_sync": sched if (isinstance(sched, dict) and sched.get("enabled")) else None,
-            }
-        )
+        enriched: list[dict[str, Any]] = []
+        for s in sessions:
+            cid = str(s.get("chat_id") or "")
+            is_grp = bool(s.get("is_group", True))
+            sched = schedules.get(cid)
+            enriched.append(
+                {
+                    **s,
+                    "chat_id": cid,
+                    "is_group": is_grp,
+                    "pinned": cid in pinned_set,
+                    "avatar_url": f"/api/qq/avatar?type={'group' if is_grp else 'private'}&id={cid}",
+                    "auto_sync": sched if (isinstance(sched, dict) and sched.get("enabled")) else None,
+                }
+            )
 
-    enriched.sort(
-        key=lambda x: (
-            0 if x["pinned"] else 1,
-            pinned_order.get(x["chat_id"], 9999) if x["pinned"] else 0,
-            -int(x.get("last_timestamp") or 0),
+        enriched.sort(
+            key=lambda x: (
+                0 if x["pinned"] else 1,
+                pinned_order.get(x["chat_id"], 9999) if x["pinned"] else 0,
+                -int(x.get("last_timestamp") or 0),
+            )
         )
-    )
-    return JSONResponse(
-        {
+        payload = {
             "ok": True,
             "sessions": enriched,
             "pinned_chats": pinned_list,
             "auto_sync_count": sum(1 for v in schedules.values() if isinstance(v, dict) and v.get("enabled")),
             "last_global_sync_ts": prefs["last_global_sync_ts"],
         }
-    )
+        if _GROUPS_CACHE_GEN == my_gen:
+            if len(_GROUPS_CACHE) > 64:
+                _GROUPS_CACHE.clear()
+            _GROUPS_CACHE[cache_key] = (time.monotonic() + _GROUPS_CACHE_TTL_SEC, payload)
+        if fut is not None and not fut.done():
+            fut.set_result(payload)
+        return JSONResponse(payload)
+    except BaseException as exc:
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        if fut is not None and _GROUPS_INFLIGHT.get(cache_key) is fut:
+            _GROUPS_INFLIGHT.pop(cache_key, None)
 
 
 async def api_qq_pin_toggle(request: Request) -> JSONResponse:
@@ -1074,32 +1225,67 @@ async def qq_auto_sync_daemon_loop() -> None:
             log.warning("后台定时同步轮询异常: %s", exc)
 
 
+def _parse_loose_time_str(raw: str) -> datetime | None:
+    s = str(raw or "").strip().replace("/", "-").replace("T", " ")
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[: len(fmt) + 2].strip(), fmt)
+        except ValueError:
+            continue
+    return None
+
+
 async def api_qq_fetch_log(request: Request) -> JSONResponse:
     body = await request.json()
     chats_raw = body.get("chats") or body.get("chat") or ""
-    chat_list = [str(x).strip() for x in (chats_raw if isinstance(chats_raw, list) else str(chats_raw).split(",")) if str(x).strip()]
+    chat_list = list(
+        dict.fromkeys(
+            str(x).strip()
+            for x in (chats_raw if isinstance(chats_raw, list) else str(chats_raw).split(","))
+            if str(x).strip()
+        )
+    )
     if not chat_list:
         return JSONResponse({"ok": False, "error": "请至少选择一个 QQ 群或会话"}, status_code=400)
+    if len(chat_list) > 20:
+        return JSONResponse({"ok": False, "error": "单次最多同时提取 20 个 QQ 群或会话"}, status_code=400)
 
     period = str(body.get("period") or "").strip()
     start_time = str(body.get("start_time") or "").strip()
     end_time = str(body.get("end_time") or "").strip()
+    if start_time and end_time:
+        dt_start = _parse_loose_time_str(start_time)
+        dt_end = _parse_loose_time_str(end_time)
+        if dt_start is not None and dt_end is not None and dt_start > dt_end:
+            return JSONResponse({"ok": False, "error": "起始时间不能晚于结束时间，请检查时间范围"}, status_code=400)
     max_fetch_cap = 50000
     raw_lim_in = body.get("limit")
+    period_low = period.lower()
+    has_explicit_dates = bool(start_time or end_time)
+    query_period = "" if (has_explicit_dates or period_low in ("recent", "all")) else period
+
     if raw_lim_in is None or str(raw_lim_in).strip() == "" or str(raw_lim_in).strip() == "0":
-        raw_lim = max_fetch_cap
-        is_unlimited_req = True
+        if period_low == "recent" and not has_explicit_dates:
+            raw_lim = 500
+            is_unlimited_req = False
+        else:
+            raw_lim = max_fetch_cap
+            is_unlimited_req = True
     else:
         try:
             raw_lim = int(raw_lim_in)
         except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "提取条数上限需填写有效的正整数（留空则默认不限）"}, status_code=400)
+            return JSONResponse({"ok": False, "error": "提取条数上限需填写有效的正整数（留空则按周期默认）"}, status_code=400)
         is_unlimited_req = raw_lim <= 0
         if is_unlimited_req:
-            raw_lim = max_fetch_cap
+            raw_lim = 500 if (period_low == "recent" and not has_explicit_dates) else max_fetch_cap
     limit = max(10, min(max_fetch_cap, raw_lim))
     was_capped = (raw_lim > max_fetch_cap) or is_unlimited_req
     auto_slice = bool(body.get("auto_slice_log", False))
+
+    cancel_ev = threading.Event()
 
     def _work() -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -1110,13 +1296,16 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
         per_chat_cap = max(50, limit // len(chat_list))
 
         for ch in chat_list:
+            if cancel_ev.is_set():
+                raise InterruptedError("提取已随页面刷新中止")
             res = QQ_STORE.get_messages(
                 ch,
                 limit=per_chat_cap,
                 offset=0,
-                period=period,
+                period=query_period,
                 start_time=start_time,
                 end_time=end_time,
+                cancel_event=cancel_ev,
             )
             c_name = res.get("name") or ch
             c_id = res.get("chat_id") or ch
@@ -1134,10 +1323,14 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
                     m["sender_name"] = f"[{c_name}] {m.get('sender_name','')}"
             combined_msgs.extend(batch)
 
-        if period:
-            p_label = period
-        elif start_time or end_time:
+        if has_explicit_dates:
             p_label = f"{start_time} ~ {end_time}"
+        elif period_low == "recent":
+            p_label = f"最近{limit}条" if any_has_more else f"最近 {len(combined_msgs)} 条"
+        elif period_low == "all":
+            p_label = "全部历史"
+        elif period:
+            p_label = period
         elif any_has_more:
             p_label = f"最近 {len(combined_msgs)} 条（仍有更早记录）"
         else:
@@ -1148,6 +1341,9 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
             capped_notice = f"已按单次安全上限提取最近 {max_fetch_cap:,} 条消息（如需更早历史，可配合截止日期分段提取）"
         elif raw_lim > max_fetch_cap:
             capped_notice = f"已提取当前会话全部可用记录（共 {len(combined_msgs):,} 条，单次安全上限 {max_fetch_cap:,} 条）"
+
+        if cancel_ev.is_set():
+            raise InterruptedError("提取已随页面刷新中止")
 
         sess = analyze_messages_into_session(
             combined_msgs,
@@ -1182,6 +1378,17 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
             "raw_transcript_total_chars": len(sess["raw_transcript"]),
         }
 
+    async def _watch_disconnect() -> None:
+        try:
+            while not cancel_ev.is_set():
+                if await request.is_disconnected():
+                    cancel_ev.set()
+                    return
+                await asyncio.sleep(0.15)
+        except asyncio.CancelledError:
+            pass
+
+    watch_task = asyncio.create_task(_watch_disconnect())
     try:
         out = await run_qq_affine(_work)
         log.info(
@@ -1195,6 +1402,9 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
             out["elapsed_ms"],
         )
         return JSONResponse(out)
+    except InterruptedError:
+        log.info("提取群聊已随客户端断连/刷新中止 (chats=%s)", chat_list)
+        return JSONResponse({"ok": False, "cancelled": True, "error": "提取已随页面刷新中止"}, status_code=499)
     except ValueError as exc:
         msg_s = str(exc)
         if "Invalid time format" in msg_s:
@@ -1205,6 +1415,9 @@ async def api_qq_fetch_log(request: Request) -> JSONResponse:
     except Exception as exc:
         log.exception("提取群聊失败 (chats=%s): %s", chat_list, exc)
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        cancel_ev.set()
+        watch_task.cancel()
 
 
 async def api_qq_export_base(request: Request) -> JSONResponse:
@@ -1315,16 +1528,31 @@ async def api_qq_gallery_action(request: Request) -> JSONResponse:
         ok = await asyncio.to_thread(copy_file_to_windows_clipboard, valid_files[0])
         return JSONResponse({"ok": ok, "copied": valid_files[0].name})
 
+    def _sha256_file_chunked(p: Path, chunk_size: int = 65536) -> str:
+        h = hashlib.sha256()
+        with p.open("rb") as fp:
+            while True:
+                buf = fp.read(chunk_size)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()
+
     if action == "batch_export":
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_dir = WORKSPACE_DIR / "assets" / f"群图批量导出_{ts}"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        exported_cnt = 0
-        for idx, src_p in enumerate(valid_files, 1):
-            _mime, true_ext, _gif = detect_image_mime_and_ext(src_p)
-            dst = out_dir / f"{idx:03d}_{src_p.stem[:20]}{true_ext}"
-            shutil.copy2(src_p, dst)
-            exported_cnt += 1
+
+        def _do_batch_export() -> int:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cnt = 0
+            for idx, src_p in enumerate(valid_files, 1):
+                _mime, true_ext, _gif = detect_image_mime_and_ext(src_p)
+                dst = out_dir / f"{idx:03d}_{src_p.stem[:20]}{true_ext}"
+                shutil.copy2(src_p, dst)
+                cnt += 1
+            return cnt
+
+        exported_cnt = await asyncio.to_thread(_do_batch_export)
         if bool(body.get("open_folder", False)) and os.name == "nt":
             try:
                 os.startfile(str(out_dir.resolve()))
@@ -1344,7 +1572,6 @@ async def api_qq_gallery_action(request: Request) -> JSONResponse:
 
     # Default `to_assets`: save with magic-byte-corrected extension into `workspace/assets/` & return Markdown syntax
     assets_dir = WORKSPACE_DIR / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
     doc_parent: Path | None = None
     if doc_rel_path:
         try:
@@ -1354,27 +1581,32 @@ async def api_qq_gallery_action(request: Request) -> JSONResponse:
         except OSError:
             doc_parent = None
 
-    snippets: list[str] = []
-    saved_rels: list[str] = []
-    saved_items: list[dict[str, str]] = []
-    for src_p in valid_files:
-        _mime, true_ext, _gif = detect_image_mime_and_ext(src_p)
-        h10 = hashlib.sha256(src_p.read_bytes()).hexdigest()[:10]
-        fname = f"qqimg_{h10}{true_ext}"
-        dst = assets_dir / fname
-        if not dst.is_file():
-            shutil.copy2(src_p, dst)
-        asset_rel = f"assets/{fname}"
-        if doc_parent is not None:
-            try:
-                md_href = os.path.relpath(str(dst), str(doc_parent)).replace("\\", "/")
-            except ValueError:
+    def _do_to_assets() -> tuple[list[str], list[str], list[dict[str, str]]]:
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        snips: list[str] = []
+        rels: list[str] = []
+        items: list[dict[str, str]] = []
+        for src_p in valid_files:
+            _mime, true_ext, _gif = detect_image_mime_and_ext(src_p)
+            h10 = _sha256_file_chunked(src_p)[:10]
+            fname = f"qqimg_{h10}{true_ext}"
+            dst = assets_dir / fname
+            if not dst.is_file():
+                shutil.copy2(src_p, dst)
+            asset_rel = f"assets/{fname}"
+            if doc_parent is not None:
+                try:
+                    md_href = os.path.relpath(str(dst), str(doc_parent)).replace("\\", "/")
+                except ValueError:
+                    md_href = f"../assets/{fname}"
+            else:
                 md_href = f"../assets/{fname}"
-        else:
-            md_href = f"../assets/{fname}"
-        saved_rels.append(asset_rel)
-        saved_items.append({"asset_rel": asset_rel, "md_href": md_href})
-        snippets.append(f"![群聊配图]({md_href})")
+            rels.append(asset_rel)
+            items.append({"asset_rel": asset_rel, "md_href": md_href})
+            snips.append(f"![群聊配图]({md_href})")
+        return snips, rels, items
+
+    snippets, saved_rels, saved_items = await asyncio.to_thread(_do_to_assets)
     return JSONResponse(
         {
             "ok": True,

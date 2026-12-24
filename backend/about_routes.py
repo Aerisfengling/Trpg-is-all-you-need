@@ -692,12 +692,11 @@ async def api_app_backup_restore(request: Request) -> JSONResponse:
         except Exception as exc_s:
             log.warning("恢复备份后刷新窗口设置略过: %s", exc_s)
         try:
-            from backend.icon_manager import ICON_PNG_PATH, rebuild_ico_from_existing_png, sync_shortcuts_and_taskbar
+            from backend.icon_manager import ICON_PNG_PATH, rebuild_ico_from_existing_png
 
             if ICON_PNG_PATH.is_file():
                 rebuilt = await asyncio.to_thread(rebuild_ico_from_existing_png)
                 if rebuilt and rebuilt.get("ico_path"):
-                    await asyncio.to_thread(sync_shortcuts_and_taskbar, Path(rebuilt["ico_path"]))
                     out["icon_restored"] = True
         except Exception as exc_i:
             log.warning("恢复备份后重建自定义图标略过: %s", exc_i)

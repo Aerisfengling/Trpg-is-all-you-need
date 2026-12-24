@@ -198,6 +198,14 @@ async def api_logs_mount_options(request: Request) -> JSONResponse:
         if u.get("doc_kind") not in _NON_LOG_DOC_KINDS
     ]
 
+    from backend.extension_manager import collect_active_extension_ai_knowledge_sync
+
+    ext_k_docs = await asyncio.to_thread(collect_active_extension_ai_knowledge_sync)
+    ext_k_summary = [
+        {"ext_id": d["ext_id"], "ext_name": d["ext_name"], "chars": d["chars"]}
+        for d in ext_k_docs
+    ]
+
     return JSONResponse(
         {
             "ok": True,
@@ -205,6 +213,7 @@ async def api_logs_mount_options(request: Request) -> JSONResponse:
             "history": hist_list,
             "workspace_logs": ws_logs,
             "uploaded_logs": up_logs,
+            "active_extension_knowledge": ext_k_summary,
         }
     )
 
@@ -504,9 +513,9 @@ async def api_cloud_docs_import(request: Request) -> JSONResponse:
         parsed_md_path = WORKSPACE_DIR / "uploads_parsed" / f"{doc_id}.md"
         tree_json_path = WORKSPACE_DIR / "uploads_parsed" / f"{doc_id}_tree.json"
 
-        parsed_md_path.write_text(item["markdown"], encoding="utf-8")
+        _atomic_write_text_retry(parsed_md_path, item["markdown"])
         pages_tree = item.get("pages_tree") or []
-        tree_json_path.write_text(json.dumps(pages_tree, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text_retry(tree_json_path, json.dumps(pages_tree, ensure_ascii=False, indent=2))
 
         wb_info = None
         if sync_to_worldbook and pages_tree:
@@ -651,9 +660,9 @@ async def api_cloud_docs_refresh(request: Request) -> JSONResponse:
     tree_json_path = _resolve_safe_upload_parsed_file(str(target.get("tree_file") or ""), f"{doc_id}_tree.json")
     if parsed_md_path is None or tree_json_path is None:
         return JSONResponse({"ok": False, "error": "云文档本地缓存路径校验失败"}, status_code=400)
-    parsed_md_path.write_text(fresh["markdown"], encoding="utf-8")
+    _atomic_write_text_retry(parsed_md_path, fresh["markdown"])
     pages_tree = fresh.get("pages_tree") or []
-    tree_json_path.write_text(json.dumps(pages_tree, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text_retry(tree_json_path, json.dumps(pages_tree, ensure_ascii=False, indent=2))
 
     old_chars = int(target.get("char_count") or 0)
     updated_fields = {
@@ -857,7 +866,20 @@ def _format_session_log_block(
     user_msg: str,
     mount_qq_images: bool,
 ) -> tuple[dict[str, str], list[str]]:
-    tr_text = sess["clean_transcript"] if qq_log_version == "clean" else sess["raw_transcript"]
+    tr_text = str((sess.get("clean_transcript") if qq_log_version == "clean" else sess.get("raw_transcript")) or "")
+    if not tr_text.strip() and sess.get("messages"):
+        dyn_lines: list[str] = []
+        for m in sess.get("messages") or []:
+            txt_v = str(m.get("text") or "").strip()
+            if not txt_v:
+                continue
+            if qq_log_version == "clean" and not m.get("images") and not m.get("files") and not isinstance(m.get("forward"), dict):
+                if QQ_STORE._is_ooc_line(txt_v):
+                    continue
+            t_lbl = str(m.get("time") or m.get("time_str") or "").strip()
+            s_lbl = str(m.get("sender_name") or m.get("clean_name") or "未知").strip()
+            dyn_lines.append(f"[{t_lbl}] {s_lbl}: {txt_v}" if t_lbl else f"{s_lbl}: {txt_v}")
+        tr_text = "\n".join(dyn_lines)
     st_lines = [
         f"- {cs['character']}: {cs['initial_card']} -> {cs['final_card']} ({', '.join(cs['net_deltas']) or '无变化'})"
         for cs in (sess.get("character_states") or [])
@@ -1145,36 +1167,88 @@ def _score_and_slice_mounted_candidates_sync(
     return out_blocks
 
 
+def _atomic_write_text_retry(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                last_exc = None
+                break
+            except (PermissionError, OSError) as exc:
+                last_exc = exc
+                if attempt < 4:
+                    time.sleep(0.015 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _clean_str_list(raw: Any, max_items: int = 200) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                out.append(s)
+                if len(out) >= max_items:
+                    break
+    return out
+
+
 async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tuple[list[dict[str, str]], list[str]]:
     mount_qq_log = bool(body.get("mount_qq_log", True))
     qq_log_version = str(body.get("qq_log_version") or "clean")
     mount_qq_images = bool(body.get("mount_qq_images", False))
-    selected_log_refs: list[str] = list(body.get("selected_log_refs") or [])
+    selected_log_refs: list[str] = _clean_str_list(body.get("selected_log_refs"))
     active_md_title = str(body.get("active_md_title") or "").strip()
     active_md_content = str(body.get("active_md_content") or "")
     mount_active_md = bool(body.get("mount_active_md", False))
-    checked_upload_ids: list[str] = list(body.get("upload_ids") or [])
-    checked_workspace_paths: list[str] = list(body.get("workspace_paths") or [])
+    checked_upload_ids: list[str] = _clean_str_list(body.get("upload_ids"))
+    checked_workspace_paths: list[str] = _clean_str_list(body.get("workspace_paths"))
 
     context_blocks: list[dict[str, str]] = []
     image_paths: list[str] = []
     used_chars = 0
+    seen_ws: set[str] = set()
+    seen_uploads: set[str] = set()
+    skipped_log_refs: list[str] = []
 
     if mount_qq_log:
         refs_to_load = selected_log_refs if selected_log_refs else ["active"]
+        # Pre-compute which refs overlap with ws:/up: and whether other non-log docs are mounted
+        log_ws_norm = {r[3:].strip().replace("\\", "/").lstrip("/") for r in refs_to_load if r.startswith("ws:")}
+        log_up_ids = {r[3:].strip() for r in refs_to_load if r.startswith("up:")}
+        has_extra_ws = any(p.strip().replace("\\", "/").lstrip("/") not in log_ws_norm for p in checked_workspace_paths)
+        has_extra_up = any(u.strip() not in log_up_ids for u in checked_upload_ids)
+        has_other_docs = (mount_active_md and bool(active_md_content.strip())) or has_extra_ws or has_extra_up
+        log_stage_cap = int(MAX_TOTAL_MOUNTED_CHARS * 0.60) if has_other_docs else MAX_TOTAL_MOUNTED_CHARS
+
         seen_refs: set[str] = set()
         for ref in refs_to_load:
             if ref in seen_refs:
                 continue
             seen_refs.add(ref)
+            if ref.startswith("ws:"):
+                seen_ws.add(ref[3:].strip().replace("\\", "/").lstrip("/"))
+            elif ref.startswith("up:"):
+                seen_uploads.add(ref[3:].strip())
             try:
                 blk, imgs_found = await _resolve_log_ref_to_block(ref, qq_log_version, user_msg, mount_qq_images)
                 if blk:
-                    rem_log = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
+                    rem_log = max(0, log_stage_cap - used_chars)
                     if len(blk["content"]) > rem_log:
                         if rem_log >= 200:
                             blk = {**blk, "content": blk["content"][: max(0, rem_log - 2)] + "\n…"}
                         else:
+                            skipped_log_refs.append(str(blk.get("title") or ref))
                             continue
                     context_blocks.append(blk)
                     used_chars += len(blk["content"])
@@ -1183,6 +1257,16 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
                         image_paths.append(ip)
             except Exception as exc:
                 log.warning("解析挂载 Log 引用失败 (%s): %s", ref, exc)
+        if skipped_log_refs:
+            idx_rem = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
+            if idx_rem >= 120:
+                shown_logs = skipped_log_refs[:40]
+                extra_l = f"\n…等共 {len(skipped_log_refs)} 份" if len(skipped_log_refs) > 40 else ""
+                idx_txt = "以下已选 Log 因预算上限未展开全文（如需细查请在提问中点名）：\n- " + "\n- ".join(shown_logs) + extra_l
+                if len(idx_txt) > idx_rem:
+                    idx_txt = idx_txt[: max(0, idx_rem - 2)] + "\n…"
+                context_blocks.append({"title": f"其余已选 Log 目录索引（共 {len(skipped_log_refs)} 份）", "content": idx_txt})
+                used_chars += len(idx_txt)
 
     if mount_active_md and active_md_content.strip():
         rem_act = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
@@ -1204,14 +1288,18 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
     heavy_ws_paths: list[tuple[str, Path]] = []
     plain_ws_paths: list[tuple[str, Path]] = []
     for rel_wp in checked_workspace_paths:
+        norm_wp = rel_wp.strip().replace("\\", "/").lstrip("/")
+        if not norm_wp or norm_wp in seen_ws:
+            continue
+        seen_ws.add(norm_wp)
         try:
-            wp = safe_workspace_path(rel_wp)
+            wp = safe_workspace_path(norm_wp)
             if not wp.is_file():
                 continue
             if wp.suffix.lower() in {".pdf", ".docx", ".xlsx", ".doc", ".mht", ".mhtml", ".html", ".htm"}:
-                heavy_ws_paths.append((rel_wp, wp))
+                heavy_ws_paths.append((norm_wp, wp))
             else:
-                plain_ws_paths.append((rel_wp, wp))
+                plain_ws_paths.append((norm_wp, wp))
         except Exception:
             pass
 
@@ -1250,9 +1338,22 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
 
         ref_candidates.extend(await asyncio.to_thread(_read_plain_ws_batch, plain_ws_paths))
 
-    if checked_upload_ids:
+    dedup_upload_ids: list[str] = []
+    for uid in checked_upload_ids:
+        uid_s = uid.strip()
+        if not uid_s or uid_s in seen_uploads:
+            continue
+        seen_uploads.add(uid_s)
+        dedup_upload_ids.append(uid_s)
+
+    if dedup_upload_ids:
         def _read_uploads_batch(uids: list[str]) -> list[dict[str, Any]]:
-            uploads_idx = {u["id"]: u for u in load_json_file(UPLOADS_INDEX_FILE, [])}
+            raw_uploads = load_json_file(UPLOADS_INDEX_FILE, [])
+            uploads_idx = {
+                u["id"]: u
+                for u in (raw_uploads if isinstance(raw_uploads, list) else [])
+                if isinstance(u, dict) and isinstance(u.get("id"), str)
+            }
             out_u: list[dict[str, Any]] = []
             for uid in uids:
                 u_meta = uploads_idx.get(uid)
@@ -1283,13 +1384,28 @@ async def _assemble_mounted_context(body: dict[str, Any], user_msg: str) -> tupl
                     )
             return out_u
 
-        ref_candidates.extend(await asyncio.to_thread(_read_uploads_batch, checked_upload_ids))
+        ref_candidates.extend(await asyncio.to_thread(_read_uploads_batch, dedup_upload_ids))
 
     if ref_candidates:
         rem_budget = max(0, MAX_TOTAL_MOUNTED_CHARS - used_chars)
         if rem_budget >= 200:
             packed = await asyncio.to_thread(_score_and_slice_mounted_candidates_sync, ref_candidates, user_msg, rem_budget)
             context_blocks.extend(packed)
+
+    # Hot-plug auto-injection: built-in AI knowledge docs from enabled & compatible extensions (separate 12K budget)
+    try:
+        from backend.extension_manager import collect_active_extension_ai_knowledge_sync
+
+        ext_docs = await asyncio.to_thread(collect_active_extension_ai_knowledge_sync)
+        for ek in ext_docs:
+            context_blocks.append(
+                {
+                    "title": ek["title"],
+                    "content": ek["content"],
+                }
+            )
+    except Exception as exc:
+        log.warning("自动注入扩展插件内置知识失败: %s", exc)
 
     return context_blocks, image_paths
 

@@ -120,20 +120,87 @@ def _resolve_guarded_subfolder(rel_raw: str, action_label: str = "操作") -> tu
     return target, canon_rel
 
 
-def read_workspace_text_auto(path: Path) -> str:
-    """Decode workspace `.txt`/`.md` with automatic UTF-8-SIG / UTF-16 / GB18030 detection (no GBK mojibake)."""
-    raw = path.read_bytes()
+def _decode_text_bytes_smart(raw: bytes, byte_truncated: bool = False) -> str:
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
+            if byte_truncated and len(raw) % 2 == 1:
+                raw = raw[:-1]
             return raw.decode("utf-16")
         except UnicodeDecodeError:
             pass
+    cand = raw
+    if byte_truncated and len(cand) > 4:
+        # Precisely strip 1-3 trailing bytes ONLY if they form an incomplete multi-byte UTF-8 sequence
+        n_b = len(cand)
+        cont = 0
+        while cont < 3 and cont < n_b and (cand[n_b - 1 - cont] & 0xC0) == 0x80:
+            cont += 1
+        if cont < n_b:
+            lead_idx = n_b - 1 - cont
+            b0 = cand[lead_idx]
+            need = 2 if (b0 & 0xE0) == 0xC0 else (3 if (b0 & 0xF0) == 0xE0 else (4 if (b0 & 0xF8) == 0xF0 else 0))
+            if need and (cont + 1) < need:
+                cand = cand[:lead_idx]
     for enc in ("utf-8-sig", "gb18030"):
         try:
-            return raw.decode(enc)
+            return cand.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+    return cand.decode("utf-8", errors="replace")
+
+
+def read_workspace_text_auto(path: Path) -> str:
+    """Decode workspace `.txt`/`.md` with automatic UTF-8-SIG / UTF-16 / GB18030 detection (no GBK mojibake)."""
+    raw = path.read_bytes()
+    return _decode_text_bytes_smart(raw, byte_truncated=False)
+
+
+def read_workspace_text_limited(path: Path, max_bytes: int = 2 * 1024 * 1024) -> tuple[str, bool, bool]:
+    """Stream-read at most `max_bytes` from a text file and detect binary payloads.
+    Returns `(text, byte_truncated, is_binary)`.
+    """
+    with path.open("rb") as fp:
+        raw = fp.read(max_bytes + 1)
+    byte_truncated = len(raw) > max_bytes
+    if byte_truncated:
+        raw = raw[:max_bytes]
+    if not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        sample = raw[:8192]
+        if sample:
+            if b"\x00" in sample:
+                return "", False, True
+            ctrl_cnt = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
+            if ctrl_cnt / len(sample) > 0.15:
+                return "", False, True
+    return _decode_text_bytes_smart(raw, byte_truncated=byte_truncated), byte_truncated, False
+
+
+def _cleanup_history_for_rel(norm_rel: str) -> None:
+    if not norm_rel:
+        return
+    try:
+        shutil.rmtree(_history_bucket_dir(norm_rel), ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _cleanup_history_for_dir(dir_path: Path) -> None:
+    if not dir_path.is_dir():
+        return
+    ws_root = normalize_resolved_path(WORKSPACE_DIR)
+    try:
+        for fp in dir_path.rglob("*"):
+            if fp.is_file():
+                try:
+                    rel_f = normalize_resolved_path(fp).relative_to(ws_root).as_posix()
+                    _cleanup_history_for_rel(rel_f)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+
+_WIN_RESERVED_PDF_STEMS = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 
 def _migrate_history_bucket(old_doc_rel: str, new_doc_rel: str) -> None:
@@ -331,6 +398,7 @@ async def api_workspace_category_delete(request: Request) -> JSONResponse:
                 {"ok": False, "non_empty": True, "error": "该栏目下含有文档，确定连同栏目内文档一并删除吗？"},
                 status_code=409,
             )
+        _cleanup_history_for_dir(cat_dir)
         shutil.rmtree(cat_dir, ignore_errors=True)
 
     wmeta["categories"] = [c for c in wmeta["categories"] if c["id"] != cat_id]
@@ -587,6 +655,7 @@ async def api_workspace_folder_delete(request: Request) -> JSONResponse:
         has_docs = any(fp.is_file() and not fp.name.startswith(".") for fp in target.rglob("*"))
         if has_docs and not force:
             return JSONResponse({"ok": False, "non_empty": True, "error": "文件夹内含有文档，确认连同内部文档一并删除？"}, status_code=409)
+        _cleanup_history_for_dir(target)
         shutil.rmtree(target)
         wmeta = load_writing_meta()
         old_prefix = rel_p + "/"
@@ -655,11 +724,15 @@ async def api_workspace_file_get(request: Request) -> JSONResponse:
                     "size": fsize,
                 }
             )
-        raw_text = await asyncio.to_thread(read_workspace_text_auto, target)
-        truncated = False
+        raw_text, byte_trunc, is_binary = await asyncio.to_thread(read_workspace_text_limited, target)
+        if is_binary:
+            return JSONResponse({"ok": False, "error": "该文件疑似非文本二进制文件，无法作为纯文本打开"}, status_code=400)
+        truncated = byte_trunc
         if len(raw_text) > 300_000:
             raw_text = raw_text[:300_000] + f"\n\n... [文件较大（共 {len(raw_text)} 字），编辑器仅展示前 30 万字以保障流畅度] ..."
             truncated = True
+        elif byte_trunc:
+            raw_text = raw_text + "\n\n... [文件超过 2MB，编辑器仅展示前 2MB 内容以保障流畅度] ..."
         return JSONResponse({"ok": True, "rel_path": rel_p, "name": target.name, "content": raw_text, "truncated": truncated})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -809,6 +882,7 @@ async def api_workspace_file_delete(request: Request) -> JSONResponse:
         target = _resolve_deletable_workspace_file(rel_p)
         if target.is_file():
             target.unlink()
+            _cleanup_history_for_rel(str(rel_p or "").strip().replace("\\", "/").strip("/"))
             log.info("删除创作文档: %s", rel_p)
         return JSONResponse({"ok": True})
     except Exception as exc:
@@ -843,6 +917,7 @@ async def api_workspace_batch_delete(request: Request) -> JSONResponse:
             if any(canon_f == done or canon_f.startswith(done + "/") for done in deleted_folders):
                 continue
             if target_dir.is_dir():
+                _cleanup_history_for_dir(target_dir)
                 shutil.rmtree(target_dir)
                 deleted_folders.append(canon_f)
         except Exception as exc:
@@ -871,6 +946,7 @@ async def api_workspace_batch_delete(request: Request) -> JSONResponse:
             target_fp = _resolve_deletable_workspace_file(rel_p)
             if target_fp.is_file():
                 target_fp.unlink()
+                _cleanup_history_for_rel(rel_p)
                 deleted_files.append(rel_p)
         except Exception as exc:
             skipped.append({"path": rel_p, "reason": str(exc)})
@@ -934,23 +1010,27 @@ async def api_workspace_history_list(request: Request) -> JSONResponse:
     rel_p = (request.query_params.get("path") or "").strip().replace("\\", "/").lstrip("/")
     if not rel_p:
         return JSONResponse({"ok": False, "error": "缺少文档路径"}, status_code=400)
-    bucket = _history_bucket_dir(rel_p)
-    if not bucket.is_dir():
-        return JSONResponse({"ok": True, "rel_path": rel_p, "snapshots": []})
 
-    out: list[dict[str, Any]] = []
-    for fp in sorted(bucket.glob("*.md"), reverse=True)[:20]:
-        st = fp.stat()
-        txt = fp.read_text(encoding="utf-8", errors="replace")
-        out.append(
-            {
-                "id": fp.name,
-                "time": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-                "char_count": len(txt),
-                "line_count": txt.count("\n") + 1,
-                "preview": re.sub(r"\s+", " ", txt).strip()[:120],
-            }
-        )
+    def _scan_hist() -> list[dict[str, Any]]:
+        bucket = _history_bucket_dir(rel_p)
+        if not bucket.is_dir():
+            return []
+        out_items: list[dict[str, Any]] = []
+        for fp in sorted(bucket.glob("*.md"), reverse=True)[:20]:
+            st = fp.stat()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            out_items.append(
+                {
+                    "id": fp.name,
+                    "time": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "char_count": len(txt),
+                    "line_count": txt.count("\n") + 1,
+                    "preview": re.sub(r"\s+", " ", txt).strip()[:120],
+                }
+            )
+        return out_items
+
+    out = await asyncio.to_thread(_scan_hist)
     return JSONResponse({"ok": True, "rel_path": rel_p, "snapshots": out})
 
 
@@ -960,10 +1040,16 @@ async def api_workspace_history_content(request: Request) -> JSONResponse:
     snap_id = Path(request.query_params.get("id") or "").name
     if not rel_p or not snap_id:
         return JSONResponse({"ok": False, "error": "缺少路径或快照 ID"}, status_code=400)
-    snap_file = _history_bucket_dir(rel_p) / snap_id
-    if not snap_file.is_file():
+
+    def _read_snap() -> str | None:
+        snap_file = _history_bucket_dir(rel_p) / snap_id
+        if not snap_file.is_file():
+            return None
+        return snap_file.read_text(encoding="utf-8", errors="replace")
+
+    txt = await asyncio.to_thread(_read_snap)
+    if txt is None:
         return JSONResponse({"ok": False, "error": "该历史快照不存在"}, status_code=404)
-    txt = snap_file.read_text(encoding="utf-8", errors="replace")
     return JSONResponse({"ok": True, "rel_path": rel_p, "id": snap_id, "content": txt})
 
 
@@ -1560,7 +1646,7 @@ async def api_workspace_export_pdf(request: Request) -> JSONResponse:
             doc_dir = src_path.parent
             doc_title = src_path.stem
             if use_disk_full or raw_content is None:
-                md_text = read_workspace_text_auto(src_path) if src_path.is_file() else ""
+                md_text = await asyncio.to_thread(read_workspace_text_auto, src_path) if src_path.is_file() else ""
             else:
                 md_text = str(raw_content)
         else:
@@ -1572,7 +1658,9 @@ async def api_workspace_export_pdf(request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "error": "文档内容为空，无法导出 PDF"}, status_code=400)
 
         html_doc = await asyncio.to_thread(_markdown_to_print_html, md_text, doc_title, doc_dir)
-        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", doc_title).strip() or "导出设定"
+        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", doc_title).strip(" .") or "导出设定"
+        if safe_stem.split(".", 1)[0].upper() in _WIN_RESERVED_PDF_STEMS:
+            safe_stem = f"_{safe_stem}"
         out_rel = f"logs/导出PDF/{safe_stem}.pdf"
         out_abs = safe_workspace_path(out_rel)
         out_abs.parent.mkdir(parents=True, exist_ok=True)

@@ -78,15 +78,22 @@ UPLOADS_INDEX_FILE = CONFIG_DIR / "uploads_index.json"
 WRITING_META_FILE = CONFIG_DIR / "writing_meta.json"
 QQ_CHAT_PREFS_FILE = CONFIG_DIR / "qq_chat_prefs.json"
 
-# Singleton QQ Readonly Engine (allow_missing=True so non-QQ PCs or custom-drive QQ setups boot cleanly!)
+# Dual-lane QQ Readonly Engines (physical isolation prevents heavy fetch-log from head-of-line blocking status/groups!)
 _BOOT_CUSTOM_QQ_DIR = str(load_studio_settings().get("custom_qq_db_dir") or "").strip()
 QQ_STORE = QQReadonlyStore(db_dir=_BOOT_CUSTOM_QQ_DIR, allow_missing=True)
 _QQ_EXEC = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qq_store_worker")
+QQ_META_STORE = QQReadonlyStore(db_dir=_BOOT_CUSTOM_QQ_DIR, allow_missing=True)
+_QQ_META_EXEC = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qq_meta_worker")
 
 
 async def run_qq_affine(fn: Any, *args: Any, **kwargs: Any) -> Any:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_QQ_EXEC, partial(fn, *args, **kwargs))
+
+
+async def run_qq_meta_affine(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_QQ_META_EXEC, partial(fn, *args, **kwargs))
 
 
 # Active in-memory fetched session shared across Block 1, Block 2, Block 3, and Block 4

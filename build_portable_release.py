@@ -60,6 +60,8 @@ PRIVACY_FORBIDDEN_PATTERNS = (
     "trpg_studio.log",
     "error.log",
     "__editable__",
+    "tts_config.json",
+    "extension_data",
 )
 
 # Pure open-source runtime package whitelist (`GPL-3.0` compatible: MIT / BSD / Apache-2.0 / PSF-2.0 ONLY;
@@ -89,6 +91,19 @@ PORTABLE_ALLOWED_PKG_PREFIXES = (
     "deepseek_harness_sdk",
     "pydantic",
     "pydantic_core",
+    "edge_tts",
+    "aiohappyeyeballs",
+    "aiohttp",
+    "aiosignal",
+    "attr",
+    "attrs",
+    "frozenlist",
+    "multidict",
+    "propcache",
+    "yarl",
+    "certifi",
+    "tabulate",
+    "srt",
 )
 
 PORTABLE_EXCLUDED_PKG_PREFIXES = (
@@ -237,6 +252,20 @@ def copy_embedded_python_runtime(dst_runtime: Path) -> int:
 
 
 def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False, keep_custom_icon: bool = False) -> dict[str, object]:
+    # Pre-build Gate: Dual-repo core `.py` SHA256 sync check (fail-fast if Studio vs qq-trpg-mcp drifted)
+    from scripts.check_dual_repo_sync import check_dual_repo_sync
+
+    sync_res = check_dual_repo_sync()
+    if not sync_res.get("ok"):
+        diff_desc = "; ".join(
+            f"{d['file']}({d.get('reason')}: studio={d.get('studio_sha256','-')} vs mcp={d.get('standalone_sha256','-')})"
+            for d in (sync_res.get("diffs") or [])
+        )
+        raise RuntimeError(
+            f"双仓库版本一致性校验红灯拦停！发现核心文件漂移: {diff_desc}。"
+            "请先运行 `python scripts/check_dual_repo_sync.py` 核对差异，确认后可加 `--sync-from-studio` 同步再打包。"
+        )
+
     base_home = resolve_base_python_home()
     mcp_server_dir = resolve_mcp_server_dir()
     cs_file = STUDIO_ROOT / "config" / "launcher_win32.cs"
@@ -248,6 +277,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     plan = {
         "app_name": APP_NAME,
         "version": APP_VERSION,
+        "dual_repo_sync": sync_res.get("status", "ok"),
         "base_python_home": str(base_home),
         "mcp_server_dir": str(mcp_server_dir),
         "csc_compiler": str(csc) if csc else "",
@@ -347,6 +377,9 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     smoke_code = (
         "import sys; sys.path.insert(0, '.'); "
         "import backend.app_server; "
+        "import backend.replay_studio; "
+        "assert len(backend.replay_studio.REPLAY_STUDIO_ROUTES) > 0, 'REPLAY_STUDIO_ROUTES empty'; "
+        "import edge_tts; "
         "import qq_mcp.server.qq_store; "
         "import qq_mcp.server.sender_index; "
         "import qq_mcp.server.crypto_vfs; "
@@ -357,7 +390,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     smoke_env["PYTHONNOUSERSITE"] = "1"
     smoke_env["PYTHONDONTWRITEBYTECODE"] = "1"
     smoke_res = subprocess.run(
-        [str(portable_py), "-I", "-c", smoke_code],
+        [str(portable_py), "-I", "-B", "-c", smoke_code],
         cwd=str(pkg_dir),
         env=smoke_env,
         capture_output=True,
@@ -374,8 +407,17 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
     smoke_logs_dir = pkg_dir / "system_logs"
     if smoke_logs_dir.exists():
         shutil.rmtree(smoke_logs_dir, ignore_errors=True)
+    smoke_ext_data_dir = pkg_dir / "config" / "extension_data"
+    if smoke_ext_data_dir.exists():
+        shutil.rmtree(smoke_ext_data_dir, ignore_errors=True)
+    for cache_dir in list(pkg_dir.rglob("__pycache__")):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
     for p in list(pkg_dir.rglob("*")):
-        if p.is_file() and any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS):
+        if p.is_file() and (
+            p.suffix.lower() in {".pyc", ".pyo"}
+            or any(pat in p.name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS)
+        ):
             p.unlink()
 
     zip_path_str = ""
@@ -392,6 +434,7 @@ def build_release(out_root: Path, make_zip: bool = False, dry_run: bool = False,
                 for name in zf.namelist()
                 if any(pat in Path(name).name.lower() for pat in PRIVACY_FORBIDDEN_PATTERNS)
                 or "/system_logs/" in f"/{name.lower()}"
+                or "/extension_data/" in f"/{name.lower()}"
             ]
         if leaked:
             zip_p.unlink(missing_ok=True)

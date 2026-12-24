@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -106,6 +108,8 @@ def _assert_safe_public_http_url(raw_url: str) -> str:
 
     def _check_ip(ip_str: str) -> None:
         ip_obj = ipaddress.ip_address(ip_str.split("%")[0])
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
         if (
             ip_obj.is_loopback
             or ip_obj.is_private
@@ -113,6 +117,7 @@ def _assert_safe_public_http_url(raw_url: str) -> str:
             or ip_obj.is_multicast
             or ip_obj.is_reserved
             or ip_obj.is_unspecified
+            or not ip_obj.is_global
         ):
             raise ValueError(f"安全拦截：禁止访问本机回环、局域网或云元数据内网地址 ({host})")
 
@@ -579,7 +584,7 @@ class _HeadlessCDPSession:
         self.ws: Any = None
         self._msg_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self.events: list[dict[str, Any]] = []
+        self.events: deque[dict[str, Any]] = deque(maxlen=2000)
         self._reader_task: asyncio.Task[None] | None = None
         self._host_safety_cache: dict[tuple[str, str, int], bool] = {}
         self._fetch_tasks: set[asyncio.Task[None]] = set()
@@ -797,6 +802,15 @@ class _HeadlessCDPSession:
 # ---------------------------------------------------------------------------
 
 
+def _safe_int(val: Any, default: int = -1) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 async def _import_tencent_smartdoc(
     url: str,
     title_hint: str,
@@ -830,7 +844,7 @@ async def _import_tencent_smartdoc(
         page_title_dom = str(await cdp.eval_js("document.title || ''") or "").strip()
         page_body_dom = str(await cdp.eval_js("document.body ? document.body.innerText : ''") or "").strip()
 
-        if not initial_doc_json or int(initial_doc_json.get("retcode", -1)) != 0:
+        if not initial_doc_json or _safe_int(initial_doc_json.get("retcode"), -1) != 0:
             wall = _detect_access_wall(page_title_dom, page_body_dom)
             if wall:
                 raise PermissionError(wall)
@@ -1185,9 +1199,11 @@ def _extract_strings_from_opendoc_payload(payload: Any) -> str:
     data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     for key in ("items", "logs", "messages"):
         arr = payload.get(key) or data_obj.get(key)
-        if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+        if isinstance(arr, list) and arr:
             log_lines: list[str] = []
             for it in arr:
+                if not isinstance(it, dict):
+                    continue
                 nick = it.get("nickname") or it.get("name") or it.get("sender") or "角色"
                 tm = it.get("time") or ""
                 msg = it.get("message") or it.get("content") or it.get("text") or ""
@@ -1346,6 +1362,10 @@ _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
 _DOMESTIC_IMG_DOMAINS = ("qq.com", "qpic.cn", "gtimg.com", "myqcloud.com", "feishu.cn", "larksuite.com", "wps.cn", "kdocs.cn", "aliyuncs.com", "yuque.com", "shimo.im")
 
 
+_MAX_CLOUD_IMG_BYTES = 12 * 1024 * 1024
+MAX_CLOUD_IMPORT_LINKS = 8
+
+
 def _download_single_cloud_image(img_url: str, dst_dir: Path, referer_url: str = "") -> str | None:
     """Download remote raster image into `dst_dir` (`workspace/assets/cloud_imgs/`) and return workspace-relative path."""
     _assert_safe_public_http_url(img_url)
@@ -1368,8 +1388,9 @@ def _download_single_cloud_image(img_url: str, dst_dir: Path, referer_url: str =
     if referer_url:
         headers["Referer"] = referer_url
     req = urllib.request.Request(img_url, headers=headers)
-    raw = opener.open(req, timeout=8).read(12 * 1024 * 1024)
-    if not raw or len(raw) < 16:
+    with opener.open(req, timeout=8) as resp:
+        raw = resp.read(_MAX_CLOUD_IMG_BYTES + 1)
+    if not raw or len(raw) < 16 or len(raw) > _MAX_CLOUD_IMG_BYTES:
         return None
 
     # Strict raster magic-byte allowlist ONLY (never save .svg / HTML / script payloads!)
@@ -1386,8 +1407,30 @@ def _download_single_cloud_image(img_url: str, dst_dir: Path, referer_url: str =
     else:
         return None
 
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as _im:
+            _im.verify()
+    except Exception:
+        return None
+
     fname = f"cloud_{digest}{ext}"
-    (dst_dir / fname).write_bytes(raw)
+    dst_fp = dst_dir / fname
+    tmp_fp = dst_dir / f".{fname}.{os.getpid()}.{hashlib.sha1(os.urandom(8)).hexdigest()[:6]}.tmp"
+    try:
+        tmp_fp.write_bytes(raw)
+        for _att in range(5):
+            try:
+                os.replace(tmp_fp, dst_fp)
+                break
+            except (PermissionError, OSError):
+                if _att == 4:
+                    raise
+                time.sleep(0.015 * (_att + 1))
+    except Exception:
+        tmp_fp.unlink(missing_ok=True)
+        raise
     return f"assets/cloud_imgs/{fname}"
 
 
@@ -1451,6 +1494,9 @@ async def import_cloud_share_items(
     parsed_items = parse_share_input(share_text)
     if not parsed_items:
         raise ValueError("未在输入内容中识别到有效的 http/https 云文档分享链接，请直接粘贴完整的分享消息或网址。")
+    if len(parsed_items) > MAX_CLOUD_IMPORT_LINKS:
+        log.warning("云文档单次分享链接超过上限 (%d > %d)，仅处理前 %d 条", len(parsed_items), MAX_CLOUD_IMPORT_LINKS, MAX_CLOUD_IMPORT_LINKS)
+        parsed_items = parsed_items[:MAX_CLOUD_IMPORT_LINKS]
 
     imported_results: list[dict[str, Any]] = []
     errors: list[str] = []

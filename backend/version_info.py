@@ -18,8 +18,8 @@ from typing import Any
 
 APP_NAME = "Trpg is all you need"
 APP_SUBTITLE = "Gm 全能跑团提取 · 染色印刷导出 · 多级世界书 · 零门槛全平台 AI 创作工作台"
-APP_VERSION = "1.0.4"
-APP_RELEASE_DATE = "2026-12-16"
+APP_VERSION = "1.0.5"
+APP_RELEASE_DATE = "2026-12-24"
 
 # Permanently locked official GitHub repository endpoints (Immutable — cannot be modified via UI or API)
 OFFICIAL_GITHUB_REPO_URL = "https://github.com/Aerisfengling/Trpg-is-all-you-need"
@@ -87,6 +87,16 @@ OPEN_SOURCE_CREDITS: dict[str, Any] = {
 
 # Structured Changelog (newest first — automatically displayed in the `ⓘ 关于` panel)
 CHANGELOG_HISTORY: list[dict[str, Any]] = [
+    {
+        "version": "1.0.5",
+        "date": "2026-12-24",
+        "tag": "启动器低完整性环境自动兜底 · Replay 剧场工坊后端桥接就绪 · 扩展与主题交互多项体验打磨",
+        "highlights": [
+            "独立窗口启动器稳定修复：自动检测 Windows 低完整性工作区环境并安全降级回退默认浏览器，彻底规避沙盒受限目录导致白屏或打不开的问题。",
+            "主工作台全面就绪支持《Replay 剧场工坊》扩展包：内置安全隔离的剧场后端接口，配合独立扩展包即可使用 BGM 可视化卡点与双向一键清溢出、8 大类本地素材智能融合、角色管理/配音设置精简整合、四轨拖拽换句，以及工程级撤销/重做与悬停 Ctrl+V 复制粘贴。",
+            "综合稳定性与体验修复：集中优化了扩展管理安全校验、日志导出、染色与 AI 跨模块协同等多类细节问题（具体改动详见 CHANGELOG.md）。",
+        ],
+    },
     {
         "version": "1.0.4",
         "date": "2026-12-16",

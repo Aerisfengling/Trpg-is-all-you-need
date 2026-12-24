@@ -82,16 +82,17 @@ def prepare_optimized_embed_image(
     compress_oversized: bool = True,
     max_dim: int = 1440,
     jpeg_quality: int = 84,
+    force_word_compat: bool = False,
 ) -> tuple[Path, str, str, bool]:
     """Return `(effective_path, mime_type, ext, is_gif)` for embedding into `.html` / `.doc` / `.pdf`.
 
-    - Animated GIFs (`GIF87a`/`GIF89a`) are ALWAYS preserved 100% untouched so animations never break.
-    - Small static images (`<= 260 KB`) are returned untouched at zero CPU cost.
+    - Animated GIFs (`GIF87a`/`GIF89a`) are ALWAYS preserved 100% untouched unless `force_word_compat=True`.
+    - Small static images (`<= 260 KB`) are returned untouched at zero CPU cost (except `.webp` when `force_word_compat=True`).
     - Oversized static screenshots/maps (e.g. 5-12 MB 4K uncompressed QQNT PNGs) are downscaled once
       into `workspace/assets/.embed_thumbs/` (max 1440px, quality 84), cutting file & RAM footprint by 90-98%.
     """
     mime, true_ext, is_gif = detect_image_mime_and_ext(src_path)
-    if is_gif or not compress_oversized:
+    if not force_word_compat and (is_gif or not compress_oversized):
         return src_path, mime, true_ext, is_gif
 
     try:
@@ -99,19 +100,24 @@ def prepare_optimized_embed_image(
     except OSError:
         return src_path, mime, true_ext, is_gif
 
-    if st.st_size <= 260 * 1024:
+    need_word_convert = force_word_compat and (true_ext not in (".jpg", ".png") or is_gif)
+    if not need_word_convert and (not compress_oversized or st.st_size <= 260 * 1024):
         return src_path, mime, true_ext, is_gif
 
+    cache_tag = "wc" if force_word_compat else "std"
     cache_sig = hashlib.sha1(
-        f"{src_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{max_dim}|{jpeg_quality}".encode("utf-8", errors="ignore")
+        f"{src_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{max_dim}|{jpeg_quality}|{cache_tag}".encode("utf-8", errors="ignore")
     ).hexdigest()[:22]
 
     _EMBED_THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached_jpg = _EMBED_THUMB_CACHE_DIR / f"{cache_sig}.jpg"
+    cached_png = _EMBED_THUMB_CACHE_DIR / f"{cache_sig}.png"
     cached_webp = _EMBED_THUMB_CACHE_DIR / f"{cache_sig}.webp"
     if cached_jpg.is_file():
         return cached_jpg, "image/jpeg", ".jpg", False
-    if cached_webp.is_file():
+    if force_word_compat and cached_png.is_file():
+        return cached_png, "image/png", ".png", False
+    if not force_word_compat and cached_webp.is_file():
         return cached_webp, "image/webp", ".webp", False
 
     try:
@@ -121,9 +127,11 @@ def prepare_optimized_embed_image(
             sw, sh = im_raw.size
             if sw <= 0 or sh <= 0 or sw * sh > 36_000_000:
                 return src_path, mime, true_ext, is_gif
-            # Skip multi-frame animated WebP/APNG so animations stay intact
-            if getattr(im_raw, "is_animated", False) and getattr(im_raw, "n_frames", 1) > 1:
+            # Skip multi-frame animated WebP/APNG so animations stay intact (HTML mode only)
+            if not force_word_compat and getattr(im_raw, "is_animated", False) and getattr(im_raw, "n_frames", 1) > 1:
                 return src_path, mime, true_ext, True
+            if force_word_compat and getattr(im_raw, "is_animated", False):
+                im_raw.seek(0)
 
             im = ImageOps.exif_transpose(im_raw)
             im = _normalize_pil_16bit(im)
@@ -142,16 +150,25 @@ def prepare_optimized_embed_image(
 
             buf = io.BytesIO()
             if has_transparency:
-                out_mime, out_ext, dst_cache = "image/webp", ".webp", cached_webp
-                im.save(buf, format="WEBP", quality=jpeg_quality, method=4)
+                if force_word_compat:
+                    out_mime, out_ext, dst_cache = "image/png", ".png", cached_png
+                    im.save(buf, format="PNG", optimize=True)
+                else:
+                    out_mime, out_ext, dst_cache = "image/webp", ".webp", cached_webp
+                    im.save(buf, format="WEBP", quality=jpeg_quality, method=4)
             else:
                 out_mime, out_ext, dst_cache = "image/jpeg", ".jpg", cached_jpg
                 if im.mode != "RGB":
-                    im = im.convert("RGB")
+                    if im.mode in ("RGBA", "LA"):
+                        bg_im = Image.new("RGB", im.size, (255, 255, 255))
+                        bg_im.paste(im.convert("RGBA"), mask=im.convert("RGBA").getchannel("A"))
+                        im = bg_im
+                    else:
+                        im = im.convert("RGB")
                 im.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
 
             comp_bytes = buf.getvalue()
-            if 0 < len(comp_bytes) < int(st.st_size * 0.88):
+            if comp_bytes and (need_word_convert or len(comp_bytes) < int(st.st_size * 0.88)):
                 dst_cache.write_bytes(comp_bytes)
                 return dst_cache, out_mime, out_ext, False
     except Exception:
@@ -218,6 +235,19 @@ _RAW_CMD_TRIGGER_RE = re.compile(
     r"^[.。]\s*(?:init|jrrp|help|bot|log|ra|rc|rd|rh|rb|rp|sc|st|nn|en|ri|li|ti|r)(?![A-Za-z_])",
     re.IGNORECASE,
 )
+_DICE_BOT_NAME_RE = re.compile(
+    r"(?i)(?:^|[\s\[\(【（])(?:骰娘|海豹骰?|赵骰|塔骰|DiceBot|SealDice)(?:$|[\s\]\)】）\d_-])"
+)
+
+
+def is_dice_bot_message(msg: dict[str, Any], clean_name: str = "") -> bool:
+    """Detect whether a message came from a dice bot (`is_dice` flag or common bot sender names)."""
+    if msg.get("is_dice") or msg.get("isDice"):
+        return True
+    cand = str(clean_name or msg.get("clean_name") or msg.get("sender_name") or "").strip()
+    if not cand:
+        return False
+    return bool(_DICE_BOT_NAME_RE.search(cand))
 
 
 def is_raw_dice_command_line(txt: str) -> bool:
@@ -380,6 +410,7 @@ def _iter_rich_html_log_chunks(
     dark_theme: bool = False,
     warm_theme: bool = False,
     hide_raw_commands: bool = False,
+    hide_dice_bot: bool = False,
     hide_timestamps: bool = False,
     hide_qq_uin: bool = True,
     highlight_dice_badges: bool = True,
@@ -452,11 +483,19 @@ def _iter_rich_html_log_chunks(
         if p.is_file():
             if is_mhtml:
                 if dedup_k not in seen_mhtml_map:
-                    opt_p, mime, true_ext, is_gif = prepare_optimized_embed_image(p, compress_oversized=compress_images)
+                    opt_p, mime, true_ext, is_gif = prepare_optimized_embed_image(
+                        p,
+                        compress_oversized=compress_images,
+                        max_dim=1080,
+                        jpeg_quality=82,
+                        force_word_compat=True,
+                    )
                     idx_part = len(mhtml_file_collector) + 1  # type: ignore[arg-type]
-                    loc_url = f"http://trpg.local/assets/img_{idx_part}{true_ext}"
+                    cid_name = f"img_{idx_part}{true_ext}"
+                    loc_url = f"cid:{cid_name}"
                     mhtml_file_collector.append(  # type: ignore[union-attr]
                         {
+                            "cid": cid_name,
                             "location": loc_url,
                             "mime": mime,
                             "path": opt_p,
@@ -517,6 +556,8 @@ def _iter_rich_html_log_chunks(
                 s_imgs_list = sm.get("images") or []
                 s_has_fwd = isinstance(sm.get("forward"), dict)
                 s_raw_txt = sm.get("text") or ""
+                if hide_dice_bot and is_dice_bot_message(sm, s_clean):
+                    continue
                 if hide_raw_commands and not s_imgs_list and not s_has_fwd and is_raw_dice_command_line(s_raw_txt):
                     continue
                 if filter_mode == "ic_only" and not s_imgs_list and not s_has_fwd and not is_exempt_fn(sm, s_clean, exempt_list) and is_ooc_fn(s_raw_txt):
@@ -685,7 +726,7 @@ def _iter_rich_html_log_chunks(
     for m in messages:
         if m.get("is_private_chat") and not include_private_whispers:
             continue
-        mid_s = str(m["msg_id"])
+        mid_s = str(m.get("msg_id") or "")
         ev = status_events_by_msgid.get(mid_s)
         txt = m.get("text") or ""
         imgs = m.get("images") or []
@@ -705,6 +746,8 @@ def _iter_rich_html_log_chunks(
                 f'{ev_ts_html}</div>\n'
             )
 
+        if hide_dice_bot and is_dice_bot_message(m, clean_sname):
+            continue
         if hide_raw_commands and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
             continue
 
@@ -751,7 +794,7 @@ def _iter_rich_html_log_chunks(
             else ""
         )
 
-        hms = m["time"].split(" ")[-1]
+        hms = str(m.get("time") or "").split(" ")[-1]
         ts_html = "" if hide_timestamps else f'<span class="ts">{html.escape(hms)}</span> '
         yield (
             f'<div class="{row_cls}">'
@@ -880,7 +923,8 @@ def write_word_mhtml_doc_to_file(out_path: Path, **kwargs: Any) -> int:
                 f'Content-Type: multipart/related; boundary="{boundary}"; type="text/html"\r\n'
                 "\r\n"
                 f"--{boundary}\r\n"
-                "Content-Location: http://trpg.local/index.html\r\n"
+                "Content-ID: <index.html>\r\n"
+                "Content-Location: index.html\r\n"
                 "Content-Transfer-Encoding: base64\r\n"
                 'Content-Type: text/html; charset="utf-8"\r\n'
                 "\r\n"
@@ -892,9 +936,11 @@ def write_word_mhtml_doc_to_file(out_path: Path, **kwargs: Any) -> int:
                 part_path = Path(pt["path"])
                 if not part_path.is_file():
                     continue
+                cid_val = str(pt.get("cid") or Path(pt["location"]).name)
                 part_head = (
                     f"\r\n--{boundary}\r\n"
-                    f"Content-Location: {pt['location']}\r\n"
+                    f"Content-ID: <{cid_val}>\r\n"
+                    f"Content-Location: {cid_val}\r\n"
                     "Content-Transfer-Encoding: base64\r\n"
                     f"Content-Type: {pt['mime']}\r\n"
                     "\r\n"
@@ -919,6 +965,608 @@ def render_word_mhtml_doc(**kwargs: Any) -> str:
         return tmp_doc.read_text(encoding="ascii", errors="replace")
     finally:
         tmp_doc.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Native Standard OOXML Word (.docx) Exporter — Zero External URLs, Instant Open
+# ---------------------------------------------------------------------------
+def _docx_normalize_image(
+    src_path: Path,
+    *,
+    max_dim: int = 1080,
+    jpeg_quality: int = 82,
+    compress_oversized: bool = True,
+) -> tuple[bytes, str, int, int] | None:
+    """Normalize any local image (WebP/GIF/APNG/BMP/PNG/JPG) into Word/WPS 100%-compatible JPEG or PNG bytes.
+
+    Returns `(img_bytes, ext_no_dot, width_px, height_px)` where `ext_no_dot` is `"jpg"` or `"png"`.
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(src_path) as im_raw:
+            sw, sh = im_raw.size
+            if sw <= 0 or sh <= 0 or sw * sh > 36_000_000:
+                return None
+
+            _mime, true_ext, is_gif = detect_image_mime_and_ext(src_path)
+            is_animated = bool(getattr(im_raw, "is_animated", False) and getattr(im_raw, "n_frames", 1) > 1)
+            exif_orient = 1
+            try:
+                exif_orient = int(im_raw.getexif().get(274, 1) or 1)
+            except Exception:
+                exif_orient = 1
+
+            # Fast pass-through for small, already Word-native JPEG/PNG with normal orientation
+            if (
+                not is_gif
+                and not is_animated
+                and true_ext in (".jpg", ".png")
+                and exif_orient == 1
+                and max(sw, sh) <= max_dim
+                and (not compress_oversized or src_path.stat().st_size <= 260 * 1024)
+            ):
+                raw_b = src_path.read_bytes()
+                if raw_b:
+                    return raw_b, true_ext.lstrip("."), sw, sh
+
+            if is_animated or is_gif:
+                try:
+                    im_raw.seek(0)
+                except Exception:
+                    pass
+
+            im = ImageOps.exif_transpose(im_raw)
+            im = _normalize_pil_16bit(im)
+            eff_max = max_dim if compress_oversized else max(max_dim, 1600)
+            if max(im.size) > eff_max:
+                im.thumbnail((eff_max, eff_max), Image.Resampling.LANCZOS)
+
+            has_transparency = False
+            if im.mode in ("RGBA", "LA"):
+                alpha_min, _ = im.getchannel("A").getextrema()
+                has_transparency = alpha_min < 250
+            elif im.mode == "P":
+                if "transparency" in im.info:
+                    im = im.convert("RGBA")
+                    alpha_min, _ = im.getchannel("A").getextrema()
+                    has_transparency = alpha_min < 250
+                else:
+                    im = im.convert("RGB")
+
+            buf = io.BytesIO()
+            if has_transparency:
+                if im.mode not in ("RGBA", "LA"):
+                    im = im.convert("RGBA")
+                im.save(buf, format="PNG", optimize=True)
+                return buf.getvalue(), "png", im.size[0], im.size[1]
+
+            if im.mode in ("RGBA", "LA"):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            im.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            return buf.getvalue(), "jpg", im.size[0], im.size[1]
+    except Exception:
+        return None
+
+
+def _docx_hex6(raw_color: Any, fallback: str = "1e293b") -> str:
+    return _ensure_readable_on_theme(str(raw_color or f"#{fallback}"), False).lstrip("#").upper()
+
+
+def _docx_run(
+    text: str,
+    *,
+    color: str = "1E293B",
+    bold: bool = False,
+    italic: bool = False,
+    size_half_pt: int = 20,
+    font_name: str = "Microsoft YaHei",
+    shading_fill: str = "",
+) -> str:
+    safe_t = _xml_safe_cell(text)
+    if not safe_t:
+        return ""
+    rpr_parts = [f'<w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}" w:eastAsia="{font_name}" w:cs="{font_name}"/>']
+    if bold:
+        rpr_parts.append("<w:b/>")
+    if italic:
+        rpr_parts.append("<w:i/>")
+    rpr_parts.append(f'<w:color w:val="{color}"/>')
+    rpr_parts.append(f'<w:sz w:val="{size_half_pt}"/><w:szCs w:val="{size_half_pt}"/>')
+    if shading_fill:
+        rpr_parts.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{shading_fill}"/>')
+    return f'<w:r><w:rPr>{"".join(rpr_parts)}</w:rPr><w:t xml:space="preserve">{safe_t}</w:t></w:r>'
+
+
+def _docx_para(
+    inner_xml: str,
+    *,
+    space_before: int = 40,
+    space_after: int = 60,
+    line_spacing: int = 280,
+    left_indent: int = 0,
+    bg_fill: str = "",
+    left_border_color: str = "",
+    left_border_sz: int = 18,
+    bottom_border_color: str = "",
+) -> str:
+    ppr_parts: list[str] = []
+    bdr_parts: list[str] = []
+    if left_border_color:
+        bdr_parts.append(f'<w:left w:val="single" w:sz="{left_border_sz}" w:space="8" w:color="{left_border_color}"/>')
+    if bottom_border_color:
+        bdr_parts.append(f'<w:bottom w:val="single" w:sz="6" w:space="6" w:color="{bottom_border_color}"/>')
+    if bdr_parts:
+        ppr_parts.append(f'<w:pBdr>{"".join(bdr_parts)}</w:pBdr>')
+    if bg_fill:
+        ppr_parts.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{bg_fill}"/>')
+    ppr_parts.append(f'<w:spacing w:before="{space_before}" w:after="{space_after}" w:line="{line_spacing}" w:lineRule="auto"/>')
+    if left_indent > 0:
+        ppr_parts.append(f'<w:ind w:left="{left_indent}"/>')
+    return f'<w:p><w:pPr>{"".join(ppr_parts)}</w:pPr>{inner_xml}</w:p>'
+
+
+def _docx_drawing_run(rid: str, doc_pr_id: int, img_name: str, cx_emu: int, cy_emu: int) -> str:
+    safe_name = html.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]", "", str(img_name)), quote=True)
+    return (
+        "<w:r><w:drawing>"
+        '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+        f'<wp:extent cx="{cx_emu}" cy="{cy_emu}"/>'
+        '<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+        f'<wp:docPr id="{doc_pr_id}" name="{safe_name}"/>'
+        "<wp:cNvGraphicFramePr>"
+        '<a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/>'
+        "</wp:cNvGraphicFramePr>"
+        '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        "<pic:nvPicPr>"
+        f'<pic:cNvPr id="{doc_pr_id}" name="{safe_name}"/>'
+        "<pic:cNvPicPr/>"
+        "</pic:nvPicPr>"
+        "<pic:blipFill>"
+        f'<a:blip r:embed="{rid}"/>'
+        "<a:stretch><a:fillRect/></a:stretch>"
+        "</pic:blipFill>"
+        "<pic:spPr>"
+        f'<a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        "</pic:spPr>"
+        "</pic:pic>"
+        "</a:graphicData>"
+        "</a:graphic>"
+        "</wp:inline>"
+        "</w:drawing></w:r>"
+    )
+
+
+def write_word_docx_to_file(
+    out_path: Path,
+    *,
+    title: str,
+    messages: list[dict[str, Any]],
+    status_events_by_msgid: dict[str, dict[str, Any]],
+    speaker_colors: dict[str, str],
+    parse_card_fn: Any,
+    is_ooc_fn: Any,
+    is_exempt_fn: Any,
+    filter_mode: str = "all",
+    exempt_tokens: list[str] | None = None,
+    speaker_style: str = "clean_name",
+    inject_status_events: bool = True,
+    hide_raw_commands: bool = False,
+    hide_dice_bot: bool = False,
+    hide_timestamps: bool = False,
+    hide_qq_uin: bool = True,
+    highlight_dice_badges: bool = True,
+    normalize_cn_punct: bool = False,
+    include_private_whispers: bool = True,
+    custom_dice_re: re.Pattern[str] | None = None,
+    compress_images: bool = True,
+    **_unused: Any,
+) -> int:
+    """Write a native standard OOXML `.docx` archive with binary-embedded JPEG/PNG media (zero Base64, zero external URLs)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    exempt_list = exempt_tokens or []
+    active_dice_re = custom_dice_re or _DICE_ROLL_RE
+
+    # Image deduplication & relationship registries
+    # md5_key -> (rid, media_filename, width_px, height_px) | None
+    dedup_media: dict[str, tuple[str, str, int, int] | None] = {}
+    media_entries: list[tuple[str, str, bytes]] = []  # (rid, media_filename, raw_bytes)
+    next_rid_num = 2  # rId1 is reserved for styles.xml
+    next_doc_pr_id = 1
+    body_paras: list[str] = []
+
+    def _fmt_spk_uin(name_s: str, msg_obj: dict[str, Any]) -> str:
+        if hide_qq_uin:
+            return name_s
+        u_s = str(msg_obj.get("sender_uin") or "").strip()
+        return f"{name_s}(QQ:{u_s})" if u_s else name_s
+
+    def _md5_of_file(p: Path) -> str:
+        h = hashlib.md5()
+        with p.open("rb") as fp:
+            for chunk in iter(lambda: fp.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _append_image_para(im: dict[str, Any], *, left_indent: int = 360, max_w_emu: int = 5220000) -> None:
+        nonlocal next_rid_num, next_doc_pr_id
+        lp = str(im.get("local_path") or "").strip()
+        if not lp:
+            body_paras.append(_docx_para(_docx_run("[未缓存原图]", color="94A3B8", italic=True, size_half_pt=18), space_before=20, space_after=40, left_indent=left_indent))
+            return
+        src_p = Path(lp)
+        if not src_p.is_file():
+            body_paras.append(_docx_para(_docx_run("[图片文件缺失]", color="94A3B8", italic=True, size_half_pt=18), space_before=20, space_after=40, left_indent=left_indent))
+            return
+        try:
+            dedup_k = _md5_of_file(src_p)
+        except OSError:
+            dedup_k = lp
+
+        if dedup_k not in dedup_media:
+            norm_res = _docx_normalize_image(src_p, max_dim=1080, jpeg_quality=82, compress_oversized=compress_images)
+            if norm_res is None:
+                dedup_media[dedup_k] = None
+            else:
+                img_bytes, ext_nodot, w_px, h_px = norm_res
+                idx_m = len(media_entries) + 1
+                media_name = f"img_{idx_m}.{ext_nodot}"
+                rid = f"rId{next_rid_num}"
+                next_rid_num += 1
+                media_entries.append((rid, media_name, img_bytes))
+                dedup_media[dedup_k] = (rid, media_name, w_px, h_px)
+
+        entry = dedup_media.get(dedup_k)
+        if entry is None:
+            body_paras.append(_docx_para(_docx_run("[图片无法读取]", color="94A3B8", italic=True, size_half_pt=18), space_before=20, space_after=40, left_indent=left_indent))
+            return
+
+        rid, media_name, w_px, h_px = entry
+        hint_w = int(im.get("width") or 0)
+        eff_max_w = min(max_w_emu, 2095500) if (0 < hint_w <= 320 and w_px <= 360) else max_w_emu
+        max_h_emu = 6840000  # ~19cm so tall phone screenshots stay cleanly on one A4 page
+
+        cx_emu = max(9525, int(w_px) * 9525)
+        cy_emu = max(9525, int(h_px) * 9525)
+        if cx_emu > eff_max_w:
+            scale = eff_max_w / cx_emu
+            cx_emu = int(round(cx_emu * scale))
+            cy_emu = max(9525, int(round(cy_emu * scale)))
+        if cy_emu > max_h_emu:
+            scale = max_h_emu / cy_emu
+            cx_emu = max(9525, int(round(cx_emu * scale)))
+            cy_emu = int(round(cy_emu * scale))
+
+        doc_pr_id = next_doc_pr_id
+        next_doc_pr_id += 1
+        body_paras.append(
+            _docx_para(
+                _docx_drawing_run(rid, doc_pr_id, media_name, cx_emu, cy_emu),
+                space_before=40,
+                space_after=80,
+                line_spacing=240,
+                left_indent=left_indent,
+            )
+        )
+
+    def _append_multiline_text_runs(
+        runs: list[str],
+        text: str,
+        *,
+        color: str,
+        italic: bool = False,
+        size_half_pt: int = 20,
+    ) -> None:
+        lines = text.split("\n")
+        for idx_l, ln in enumerate(lines):
+            if idx_l > 0:
+                runs.append("<w:r><w:br/></w:r>")
+            if ln:
+                runs.append(_docx_run(ln, color=color, italic=italic, size_half_pt=size_half_pt))
+
+    def _append_forward_box(fwd: dict[str, Any], *, depth: int = 0) -> None:
+        if not isinstance(fwd, dict) or depth > 3:
+            return
+        f_title = str(fwd.get("title") or "合并转发的聊天记录")
+        f_msgs = fwd.get("messages") or []
+        f_prev = fwd.get("preview_lines") or []
+        f_cnt = int(fwd.get("count") or len(f_msgs) or len(f_prev))
+        indent_base = 360 + depth * 240
+
+        body_paras.append(
+            _docx_para(
+                _docx_run(f"💬 {f_title}（共 {f_cnt} 条内置对话）", color="0369A1", bold=True, size_half_pt=19),
+                space_before=80,
+                space_after=30,
+                left_indent=indent_base,
+                bg_fill="F1F5F9",
+                left_border_color="0099FF",
+                left_border_sz=18,
+            )
+        )
+        if f_msgs:
+            for sm in f_msgs:
+                s_full = sm.get("sender_name") or sm.get("sender_uin") or "群成员"
+                s_base, _ = parse_card_fn(s_full)
+                s_clean = s_base or s_full
+                s_imgs = sm.get("images") or []
+                s_has_fwd = isinstance(sm.get("forward"), dict)
+                s_raw_txt = sm.get("text") or ""
+                if hide_dice_bot and is_dice_bot_message(sm, s_clean):
+                    continue
+                if hide_raw_commands and not s_imgs and not s_has_fwd and is_raw_dice_command_line(s_raw_txt):
+                    continue
+                if filter_mode == "ic_only" and not s_imgs and not s_has_fwd and not is_exempt_fn(sm, s_clean, exempt_list) and is_ooc_fn(s_raw_txt):
+                    continue
+                if filter_mode == "media_only" and not s_imgs and not s_has_fwd:
+                    continue
+                s_col = _docx_hex6(speaker_colors.get(s_clean, "#0284c7"))
+                s_disp = _fmt_spk_uin(s_clean if speaker_style == "clean_name" else s_full, sm)
+                s_hms = str(sm.get("time") or "").split(" ")[-1]
+                s_txt = _strip_media_markers(s_raw_txt, has_forward=s_has_fwd)
+                if normalize_cn_punct:
+                    s_txt = normalize_chinese_punctuation(s_txt)
+
+                runs: list[str] = []
+                if not hide_timestamps and s_hms:
+                    runs.append(_docx_run(f"{s_hms} ", color="94A3B8", size_half_pt=17))
+                runs.append(_docx_run(f"<{s_disp}> ", color=s_col, bold=True, size_half_pt=19))
+                q_sub = sm.get("quoted")
+                if isinstance(q_sub, dict) and (q_sub.get("sender") or q_sub.get("text")):
+                    runs.append(_docx_run(f"「回复 {q_sub.get('sender','')}：{str(q_sub.get('text',''))[:48]}」 ", color="64748B", size_half_pt=17))
+                if s_txt:
+                    _append_multiline_text_runs(runs, s_txt, color=s_col, size_half_pt=19)
+                body_paras.append(
+                    _docx_para(
+                        "".join(runs),
+                        space_before=20,
+                        space_after=25,
+                        line_spacing=260,
+                        left_indent=indent_base + 120,
+                        bg_fill="F8FAFC",
+                        left_border_color="CBD5E1",
+                        left_border_sz=12,
+                    )
+                )
+                for sim in s_imgs:
+                    _append_image_para(sim, left_indent=indent_base + 220, max_w_emu=4320000)
+                if s_has_fwd:
+                    _append_forward_box(sm["forward"], depth=depth + 1)
+        else:
+            for line in f_prev:
+                pl_s = normalize_chinese_punctuation(str(line)) if normalize_cn_punct else str(line)
+                body_paras.append(
+                    _docx_para(
+                        _docx_run(pl_s, color="475569", size_half_pt=18),
+                        space_before=15,
+                        space_after=20,
+                        left_indent=indent_base + 120,
+                        bg_fill="F8FAFC",
+                        left_border_color="CBD5E1",
+                        left_border_sz=12,
+                    )
+                )
+
+    # Title paragraph
+    body_paras.append(
+        _docx_para(
+            _docx_run(title, color="0F172A", bold=True, size_half_pt=32),
+            space_before=0,
+            space_after=200,
+            line_spacing=320,
+            bottom_border_color="CBD5E1",
+        )
+    )
+
+    emitted_ev: set[str] = set()
+    has_any_group = any(not m.get("is_private_chat") for m in messages)
+    has_any_private = any(bool(m.get("is_private_chat")) for m in messages)
+    show_whisper_box = has_any_group and has_any_private
+
+    for m in messages:
+        if m.get("is_private_chat") and not include_private_whispers:
+            continue
+        mid_s = str(m.get("msg_id") or "")
+        ev = status_events_by_msgid.get(mid_s)
+        txt = m.get("text") or ""
+        imgs = m.get("images") or []
+        fls = m.get("files") or []
+        fwd = m.get("forward")
+        has_fwd = isinstance(fwd, dict)
+        full_sname = m.get("sender_name") or m.get("sender_uin") or "未知"
+        base_sname, _ = parse_card_fn(full_sname)
+        clean_sname = base_sname or full_sname
+
+        if inject_status_events and ev is not None and mid_s not in emitted_ev:
+            emitted_ev.add(mid_s)
+            d_txt = "，".join(ev["deltas"]) if ev["deltas"] else f"名片变更为 {ev['new_card']}"
+            ev_runs = [_docx_run(f"⚡ 【状态变更】{ev['character']}：{d_txt}", color="0369A1", bold=True, size_half_pt=19)]
+            if not hide_timestamps:
+                ev_runs.append(_docx_run(f"  {str(ev['time']).split(' ')[-1]}", color="64748B", size_half_pt=17))
+            body_paras.append(
+                _docx_para(
+                    "".join(ev_runs),
+                    space_before=90,
+                    space_after=90,
+                    bg_fill="F0F9FF",
+                    left_border_color="0099FF",
+                    left_border_sz=18,
+                )
+            )
+
+        if hide_dice_bot and is_dice_bot_message(m, clean_sname):
+            continue
+        if hide_raw_commands and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
+            continue
+
+        is_ooc = is_ooc_fn(txt) if not has_fwd else False
+        is_ex = is_exempt_fn(m, clean_sname, exempt_list)
+        if filter_mode == "ic_only" and not is_ex and not imgs and not fls and not has_fwd and is_ooc:
+            continue
+        if filter_mode == "media_only" and not imgs and not fls and not has_fwd:
+            continue
+
+        color_hex = _docx_hex6(speaker_colors.get(clean_sname, "#2563eb"))
+        disp_name = _fmt_spk_uin(clean_sname if speaker_style == "clean_name" else full_sname, m)
+        clean_display_txt = _strip_media_markers(txt, has_forward=has_fwd)
+        if normalize_cn_punct:
+            clean_display_txt = normalize_chinese_punctuation(clean_display_txt)
+
+        is_whisper = bool(m.get("is_private_chat") and show_whisper_box)
+        if is_whisper:
+            body_paras.append(
+                _docx_para(
+                    _docx_run(f"✉ 私聊暗线 · {m.get('source_chat_name') or '秘密通讯'}", color="6B21A8", bold=True, size_half_pt=17),
+                    space_before=80,
+                    space_after=10,
+                    left_indent=240,
+                    bg_fill="FAF5FF",
+                    left_border_color="A855F7",
+                    left_border_sz=16,
+                )
+            )
+
+        runs: list[str] = []
+        hms = str(m.get("time") or "").split(" ")[-1]
+        if not hide_timestamps and hms:
+            runs.append(_docx_run(f"{hms}  ", color="94A3B8", size_half_pt=17))
+        runs.append(_docx_run(f"<{disp_name}> ", color=color_hex, bold=True, size_half_pt=20))
+
+        if highlight_dice_badges:
+            if _DICE_CRIT_RE.search(clean_display_txt):
+                runs.append(_docx_run(" ★ 大成功 ", color="B45309", bold=True, size_half_pt=17, shading_fill="FEF3C7"))
+                runs.append(_docx_run(" ", color="1E293B", size_half_pt=20))
+            elif _DICE_FUMBLE_RE.search(clean_display_txt):
+                runs.append(_docx_run(" ✖ 大失败 ", color="B91C1C", bold=True, size_half_pt=17, shading_fill="FEE2E2"))
+                runs.append(_docx_run(" ", color="1E293B", size_half_pt=20))
+            elif active_dice_re.search(clean_display_txt):
+                runs.append(_docx_run(" 🎲 检定 ", color="0369A1", bold=True, size_half_pt=17, shading_fill="E0F2FE"))
+                runs.append(_docx_run(" ", color="1E293B", size_half_pt=20))
+
+        q_info = m.get("quoted")
+        if isinstance(q_info, dict) and (q_info.get("sender") or q_info.get("text")):
+            runs.append(
+                _docx_run(
+                    f"「回复 {q_info.get('sender','')}：{str(q_info.get('text',''))[:48]}」 ",
+                    color="64748B",
+                    size_half_pt=18,
+                    shading_fill="F1F5F9",
+                )
+            )
+
+        if clean_display_txt:
+            _append_multiline_text_runs(
+                runs,
+                clean_display_txt,
+                color="64748B" if is_ooc else color_hex,
+                italic=is_ooc,
+                size_half_pt=20,
+            )
+
+        body_paras.append(
+            _docx_para(
+                "".join(runs),
+                space_before=25,
+                space_after=45,
+                line_spacing=280,
+                left_indent=240 if is_whisper else 0,
+                bg_fill="FAF5FF" if is_whisper else "",
+                left_border_color="A855F7" if is_whisper else "",
+                left_border_sz=16,
+            )
+        )
+
+        for im in imgs:
+            _append_image_para(im, left_indent=420 if is_whisper else 360)
+        if has_fwd:
+            _append_forward_box(fwd, depth=0)
+
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Default Extension="jpg" ContentType="image/jpeg"/>'
+        '<Default Extension="png" ContentType="image/png"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        "</Types>"
+    )
+    root_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    rel_items = [
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    ]
+    for rid, media_name, _raw in media_entries:
+        rel_items.append(
+            f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{media_name}"/>'
+        )
+    doc_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'{"".join(rel_items)}'
+        "</Relationships>"
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+        '<w:name w:val="Normal"/>'
+        '<w:rPr>'
+        '<w:rFonts w:ascii="Microsoft YaHei" w:hAnsi="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:cs="Microsoft YaHei"/>'
+        '<w:color w:val="1E293B"/>'
+        '<w:sz w:val="20"/><w:szCs w:val="20"/>'
+        "</w:rPr>"
+        "</w:style>"
+        "</w:styles>"
+    )
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        "<w:body>"
+        f'{"".join(body_paras)}'
+        "<w:sectPr>"
+        '<w:pgSz w:w="11906" w:h="16838"/>'
+        '<w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="567" w:footer="567" w:gutter="0"/>'
+        "</w:sectPr>"
+        "</w:body>"
+        "</w:document>"
+    )
+
+    tmp_docx = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types_xml)
+            zf.writestr("_rels/.rels", root_rels_xml)
+            zf.writestr("word/styles.xml", styles_xml)
+            zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
+            zf.writestr("word/document.xml", document_xml)
+            for _rid, media_name, raw_bytes in media_entries:
+                # Store JPEG/PNG uncompressed inside ZIP (already compressed, faster open & write!)
+                zf.writestr(f"word/media/{media_name}", raw_bytes, compress_type=zipfile.ZIP_STORED)
+        os.replace(tmp_docx, out_path)
+    finally:
+        if tmp_docx.exists():
+            tmp_docx.unlink(missing_ok=True)
+        gc.collect()
+
+    return out_path.stat().st_size
 
 
 def mhtml_or_html_to_browser_html(raw_bytes: bytes) -> str:
@@ -984,6 +1632,7 @@ def render_replay_xlsx_bytes(
     filter_mode: str = "ic_only",
     exempt_tokens: list[str] | None = None,
     hide_raw_commands: bool = True,
+    hide_dice_bot: bool = False,
     hide_timestamps: bool = False,
     normalize_cn_punct: bool = False,
     include_private_whispers: bool = True,
@@ -1013,6 +1662,8 @@ def render_replay_xlsx_bytes(
         base_s, _ = parse_card_fn(full_s)
         clean_s = re.sub(r"^\[[^\]]+\]\s*", "", base_s or full_s).strip() or full_s
 
+        if hide_dice_bot and is_dice_bot_message(m, clean_s):
+            return
         if hide_raw_commands and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
             return
         is_ooc = is_ooc_fn(txt) if not has_fwd else False

@@ -42,13 +42,33 @@ async function loadQQGroups(queryOverride, forceRefresh) {
   const q = queryOverride !== undefined
     ? queryOverride
     : (document.getElementById("groupSearchInput")?.value || "").trim();
+  const reqSeq = (STATE._qqGroupsReqSeq = (STATE._qqGroupsReqSeq || 0) + 1);
+  if (STATE._qqGroupsAbort) {
+    try { STATE._qqGroupsAbort.abort(); } catch (_e) {}
+  }
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  STATE._qqGroupsAbort = ac;
+  let timedOut = false;
+  const timeoutId = ac ? setTimeout(() => {
+    if (reqSeq === STATE._qqGroupsReqSeq) {
+      timedOut = true;
+      try { ac.abort(); } catch (_e) {}
+    }
+  }, 20000) : null;
   if (forceRefresh) {
     if (STATE._failedAvatarIds) STATE._failedAvatarIds.clear();
   }
+  if (box && (!STATE.allGroups.length || forceRefresh)) {
+    box.innerHTML = `<div style="padding:16px;color:var(--text-muted);text-align:center;">正在读取会话列表…</div>`;
+  }
   try {
     const refParam = forceRefresh ? "&refresh=1" : "";
-    const r = await fetch(`/api/qq/groups?type=${encodeURIComponent(STATE.b1ChatType)}&limit=200&q=${encodeURIComponent(q)}${refParam}`);
+    const r = await fetch(
+      `/api/qq/groups?type=${encodeURIComponent(STATE.b1ChatType)}&limit=200&q=${encodeURIComponent(q)}${refParam}`,
+      ac ? { signal: ac.signal } : undefined
+    );
     const d = await r.json();
+    if (reqSeq !== STATE._qqGroupsReqSeq) return;
     STATE.allGroups = d.sessions || [];
     STATE.allGroups.forEach(g => {
       STATE.selectedChatMetaMap.set(String(g.chat_id), {
@@ -59,14 +79,19 @@ async function loadQQGroups(queryOverride, forceRefresh) {
     });
     if (d.last_global_sync_ts) STATE.lastGlobalSyncTs = d.last_global_sync_ts;
     updateAutoSyncButtonBadge(d.auto_sync_count || 0);
-    if (STATE.selectedChats.size === 0 && STATE.allGroups.length > 0) {
-      const defaultChat = STATE.allGroups.find(g => g.pinned) || STATE.allGroups[0];
-      if (defaultChat) STATE.selectedChats.add(String(defaultChat.chat_id));
-    }
     renderGroupList();
     renderSelectedChatsCapsuleBar();
   } catch (e) {
-    box.innerHTML = `<div style="padding:16px;color:var(--red);">读取会话列表失败</div>`;
+    if (reqSeq !== STATE._qqGroupsReqSeq) return;
+    if (timedOut) {
+      if (box) box.innerHTML = `<div style="padding:16px;color:var(--amber);text-align:center;line-height:1.7;">读取会话列表超时（后台可能正忙）<br/><button type="button" class="btn-mini" style="margin-top:8px;" onclick="loadQQGroups(undefined, true)">🔄 点此重试</button></div>`;
+      return;
+    }
+    if (e && e.name === "AbortError") return;
+    if (box) box.innerHTML = `<div style="padding:16px;color:var(--red);text-align:center;line-height:1.7;">读取会话列表失败<br/><button type="button" class="btn-mini" style="margin-top:8px;" onclick="loadQQGroups(undefined, true)">🔄 点此重试</button></div>`;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (ac && STATE._qqGroupsAbort === ac) STATE._qqGroupsAbort = null;
   }
 }
 
@@ -83,13 +108,6 @@ function onGroupSearchInput() {
   STATE._searchTimer = setTimeout(() => {
     loadQQGroups(q);
   }, 240);
-}
-
-function formatSyncIntervalShort(mins) {
-  const m = Number(mins) || 0;
-  if (m <= 0) return "";
-  if (m % 60 === 0) return `${m / 60}h`;
-  return `${m}m`;
 }
 
 function updateAutoSyncButtonBadge(cnt) {
@@ -355,7 +373,20 @@ function toggleSelectGroup(cid) {
 function selectPeriod(el, period) {
   STATE.selectedPeriod = period;
   document.querySelectorAll("#periodChips .t-pill").forEach(c => c.classList.remove("active"));
-  el.classList.add("active");
+  if (el) el.classList.add("active");
+  const sEl = document.getElementById("b1StartTime");
+  const eEl = document.getElementById("b1EndTime");
+  if (sEl) sEl.value = "";
+  if (eEl) eEl.value = "";
+}
+
+function onManualDateInput() {
+  const sVal = (document.getElementById("b1StartTime")?.value || "").trim();
+  const eVal = (document.getElementById("b1EndTime")?.value || "").trim();
+  if (sVal || eVal) {
+    STATE.selectedPeriod = "";
+    document.querySelectorAll("#periodChips .t-pill").forEach(c => c.classList.remove("active"));
+  }
 }
 
 function switchB1Tab(tab) {
@@ -377,9 +408,14 @@ async function fetchQQLog() {
   const btn = document.getElementById("b1FetchBtn");
   const rawLimStr = String(document.getElementById("b1Limit").value || "").trim();
   const parsedLim = rawLimStr ? parseInt(rawLimStr, 10) : 0;
-  const safeLim = (rawLimStr && Number.isFinite(parsedLim) && parsedLim > 0) ? parsedLim : 50000;
+  const startTime = (document.getElementById("b1StartTime")?.value || "").trim();
+  const endTime = (document.getElementById("b1EndTime")?.value || "").trim();
+  const effectivePeriod = (startTime || endTime) ? "" : (STATE.selectedPeriod || "");
+  const defaultLimit = effectivePeriod === "recent" ? 500 : 50000;
+  const safeLim = (rawLimStr && Number.isFinite(parsedLim) && parsedLim > 0) ? parsedLim : defaultLimit;
+  const isLargeBatch = (effectivePeriod === "all" || (!effectivePeriod && !startTime && !endTime)) && safeLim > 5000;
   btn.disabled = true;
-  btn.textContent = safeLim > 5000 ? "大批量提取中..." : "提取中...";
+  btn.textContent = isLargeBatch ? "大批量提取中..." : "提取中...";
 
   const ctrl = new AbortController();
   const timeoutId = setTimeout(() => ctrl.abort(), 240000);
@@ -391,8 +427,8 @@ async function fetchQQLog() {
       body: JSON.stringify({
         chats: Array.from(STATE.selectedChats),
         period: STATE.selectedPeriod,
-        start_time: document.getElementById("b1StartTime").value.trim(),
-        end_time: document.getElementById("b1EndTime").value.trim(),
+        start_time: startTime,
+        end_time: endTime,
         limit: safeLim,
         auto_slice_log: document.getElementById("b1AutoSlice").checked,
       }),
@@ -593,8 +629,18 @@ async function clearChatBookmark(chatId) {
 function applyFetchedSession(d, toastIt) {
   flushPendingChatBubblesSync();
   if (!STATE._failedAvatarIds) STATE._failedAvatarIds = new Set();
+  if (d && typeof d === "object") {
+    d._clientFetchSeq = (STATE._clientFetchSeq = (STATE._clientFetchSeq || 0) + 1);
+  }
   STATE.activeSession = d;
   STATE.selectedGalleryPaths.clear();
+  if (typeof window.markRoomCacheDirty === "function") {
+    window.markRoomCacheDirty("block2");
+  }
+  const b2Frame = document.getElementById("b2PreviewFrame");
+  if (b2Frame) {
+    b2Frame.srcdoc = "";
+  }
   document.getElementById("b1HeaderTitle").textContent = d.chat_name;
   document.getElementById("b1HeaderSub").textContent =
     `${d.period_label} · 共 ${d.total_messages} 条消息 · ${(d.character_states || []).length} 名角色血条 · ${(d.status_changes || []).length} 次状态变更`;
@@ -894,19 +940,32 @@ function copyLastExportFileToClipboard() {
 }
 
 async function exportBaseLog(fmt) {
+  if (STATE._b1ExportingLock) return;
   if (!STATE.activeSession) { showToast("请先提取群聊记录"); return; }
-  const r = await fetch("/api/qq/export-base", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ format: fmt }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.lastExportedRelPath = d.rel_path;
-    const copyBtn = document.getElementById("b1CopyExportBtn");
-    if (copyBtn) copyBtn.style.display = "inline-flex";
-    showToast(`已导出至 ${d.rel_path}（可点右上角「📋 复制发群」直发 QQ）`);
-    await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
+  STATE._b1ExportingLock = true;
+  const exportBtns = Array.from(document.querySelectorAll('#block1 button[onclick*="exportBaseLog"]'));
+  exportBtns.forEach(b => { b.disabled = true; });
+  try {
+    const r = await fetch("/api/qq/export-base", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ format: fmt }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      STATE.lastExportedRelPath = d.rel_path;
+      const copyBtn = document.getElementById("b1CopyExportBtn");
+      if (copyBtn) copyBtn.style.display = "inline-flex";
+      showToast(`已导出至 ${d.rel_path}（可点右上角「📋 复制发群」直发 QQ）`);
+      await Promise.all([loadWorkspaceTree(), loadLogMountOptions()]);
+    } else {
+      showToast("导出失败：" + (d.error || "未知原因"), 3800);
+    }
+  } catch (err) {
+    showToast("导出失败：" + (err?.message || "网络异常"), 3800);
+  } finally {
+    STATE._b1ExportingLock = false;
+    exportBtns.forEach(b => { b.disabled = false; });
   }
 }
 

@@ -100,11 +100,13 @@ def _validate_ai_base_url(raw_url: str, provider: str = "") -> str:
 
     prov = (provider or "").strip().lower()
     for ip_obj in ips:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
         if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
             raise ValueError(f"禁止将 AI 接口地址指向受保护或保留地址段 ({ip_obj})")
         if ip_obj.is_loopback and eff_port in studio_ports:
             raise ValueError(f"禁止将 AI 接口地址回环指向本工作台自身监听端口 ({eff_port})")
-        if prov in _PUBLIC_CLOUD_ONLY_PROVIDERS and (ip_obj.is_private or ip_obj.is_loopback):
+        if prov in _PUBLIC_CLOUD_ONLY_PROVIDERS and (ip_obj.is_private or ip_obj.is_loopback or not ip_obj.is_global):
             raise ValueError(f"公网云端厂商 [{prov}] 不允许配置为内网或本机回环地址；如需连接本地模型请选用 Ollama / LM Studio / 自定义兼容接口")
     return u
 
@@ -388,10 +390,39 @@ def _should_bypass_proxy(url: str, force_bypass: bool = False) -> bool:
     return any(host == h or host.endswith("." + h) for h in _DOMESTIC_OR_LOCAL_HOSTS)
 
 
-def _build_url_opener(url: str, bypass_domestic: bool = True) -> urllib.request.OpenerDirector:
+class _SafeAIBaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP 30x redirect target against SSRF rules and strip Authorization on cross-origin hops."""
+
+    def __init__(self, provider: str = "") -> None:
+        super().__init__()
+        self.provider = provider
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_ai_base_url(resolved, self.provider)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            orig_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(resolved)
+            orig_scheme = (orig_p.scheme or "").lower()
+            new_scheme = (new_p.scheme or "").lower()
+            orig_port = orig_p.port or (443 if orig_scheme == "https" else 80)
+            new_port = new_p.port or (443 if new_scheme == "https" else 80)
+            orig_origin = (orig_scheme, (orig_p.hostname or "").lower().rstrip("."), orig_port)
+            new_origin = (new_scheme, (new_p.hostname or "").lower().rstrip("."), new_port)
+            if orig_origin != new_origin:
+                new_req.remove_header("Authorization")
+                for hk in list(new_req.unredirected_hdrs.keys()):
+                    if hk.lower() == "authorization":
+                        new_req.unredirected_hdrs.pop(hk, None)
+        return new_req
+
+
+def _build_url_opener(url: str, bypass_domestic: bool = True, provider: str = "") -> urllib.request.OpenerDirector:
+    handlers: list[Any] = [_SafeAIBaseRedirectHandler(provider)]
     if bypass_domestic and _should_bypass_proxy(url):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener()
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
 
 
 def _translate_ai_error_plain_cn(exc_or_msg: Any, provider: str = "") -> str:
@@ -576,6 +607,10 @@ class EmbeddedAntigravityBridge:
         self._active_cancel_events: set[asyncio.Event] = set()
         self._active_conv_ids: set[str] = set()
         self._active_http_closers: set[Any] = set()
+        # Bug #141: Short-TTL cache for local Antigravity liveness probe to avoid repeated UI stalls
+        self._ls_ping_cache_ts: float = 0.0
+        self._ls_ping_cache_ok: bool = False
+        self._ls_ping_cache_ttl: float = 8.0
 
         self._lock = asyncio.Lock()
         self.history: list[dict[str, Any]] = []
@@ -609,7 +644,20 @@ class EmbeddedAntigravityBridge:
             payload = json.dumps({"addr": addr, "csrf": csrf, "proj": proj}).encode("utf-8")
             enc_b64 = base64.b64encode(dpapi_protect(payload)).decode("ascii")
             self.config_dir.mkdir(parents=True, exist_ok=True)
-            self.ls_cache_file.write_text(json.dumps({"dpapi": enc_b64}), encoding="utf-8")
+            tmp_ls = self.ls_cache_file.with_name(f".{self.ls_cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                tmp_ls.write_text(json.dumps({"dpapi": enc_b64}), encoding="utf-8")
+                for _att in range(5):
+                    try:
+                        os.replace(tmp_ls, self.ls_cache_file)
+                        break
+                    except (PermissionError, OSError):
+                        if _att == 4:
+                            raise
+                        time.sleep(0.015 * (_att + 1))
+            except Exception:
+                tmp_ls.unlink(missing_ok=True)
+                raise
 
     def _get_ls_credentials(self) -> tuple[str, str, str]:
         addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
@@ -627,13 +675,36 @@ class EmbeddedAntigravityBridge:
                 pass
         return "", "", ""
 
-    def _ping_local_antigravity(self) -> bool:
+    @staticmethod
+    def _normalize_loopback_addr(addr: str) -> str:
+        """Bug #141: Normalize `localhost[:port]` -> `127.0.0.1[:port]` to prevent Windows IPv6+IPv4 double timeout."""
+        s = (addr or "").strip()
+        if not s:
+            return ""
+        low = s.lower()
+        if low == "localhost":
+            return "127.0.0.1"
+        if low.startswith("localhost:"):
+            return "127.0.0.1:" + s.split(":", 1)[1]
+        return s
+
+    def invalidate_ls_ping_cache(self) -> None:
+        self._ls_ping_cache_ts = 0.0
+
+    def _ping_local_antigravity(self, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and self._ls_ping_cache_ts > 0.0 and (now - self._ls_ping_cache_ts) < self._ls_ping_cache_ttl:
+            return self._ls_ping_cache_ok
         addr, csrf, _ = self._get_ls_credentials()
         if not (addr and csrf):
+            self._ls_ping_cache_ok = False
+            self._ls_ping_cache_ts = now
             return False
+        norm_addr = self._normalize_loopback_addr(addr)
+        ok = False
         try:
             req = urllib.request.Request(
-                f"http://{addr}/product.v1.ConversationService/ListConversations",
+                f"http://{norm_addr}/product.v1.ConversationService/ListConversations",
                 data=b'{"pageSize":1}',
                 headers={
                     "Content-Type": "application/json",
@@ -642,17 +713,21 @@ class EmbeddedAntigravityBridge:
                 },
                 method="POST",
             )
-            with _no_proxy_opener().open(req, timeout=1.5) as resp:
-                return resp.status == 200
+            with _no_proxy_opener().open(req, timeout=0.3) as resp:
+                ok = resp.status == 200
         except Exception:
-            return False
+            ok = False
+        self._ls_ping_cache_ok = ok
+        self._ls_ping_cache_ts = time.monotonic()
+        return ok
 
     def _ls_post(self, method: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
         addr, csrf, _ = self._get_ls_credentials()
         if not (addr and csrf):
             raise RuntimeError("未检测到本地反重力客户端连接会话")
+        norm_addr = self._normalize_loopback_addr(addr)
         req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/{method}",
+            f"http://{norm_addr}/product.v1.ConversationService/{method}",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
@@ -1004,6 +1079,7 @@ class EmbeddedAntigravityBridge:
             tmp_f.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp_f, self.config_file)
         await self._close_all_runtimes_unlocked()
+        self.invalidate_ls_ping_cache()
         return self.get_public_status()
 
     def test_connection_sync(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1015,7 +1091,7 @@ class EmbeddedAntigravityBridge:
         t0 = time.perf_counter()
 
         if prov == "antigravity_desktop":
-            ok = self._ping_local_antigravity()
+            ok = self._ping_local_antigravity(force=True)
             ms = round((time.perf_counter() - t0) * 1000)
             if ok:
                 return {"ok": True, "latency_ms": ms, "message": f"✓ 本地反重力客户端直连正常（延迟 {ms}ms，免 API Key）！"}
@@ -1056,8 +1132,8 @@ class EmbeddedAntigravityBridge:
             payload = {"contents": [{"parts": [{"text": "回复OK"}]}], "generationConfig": {"maxOutputTokens": 8}}
             try:
                 req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                with _build_url_opener(url, bypass).open(req, timeout=8.0) as resp:
-                    _ = resp.read()
+                with _build_url_opener(url, bypass, provider=prov).open(req, timeout=8.0) as resp:
+                    _ = resp.read(2 * 1024 * 1024)
                 ms = round((time.perf_counter() - t0) * 1000)
                 return {"ok": True, "latency_ms": ms, "message": f"✓ Gemini ({model}) 连接成功！响应耗时 {ms}ms。"}
             except urllib.error.HTTPError as he:
@@ -1086,13 +1162,17 @@ class EmbeddedAntigravityBridge:
         }
         try:
             req = urllib.request.Request(chat_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-            with _build_url_opener(chat_url, bypass).open(req, timeout=9.0) as resp:
-                raw_j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            with _build_url_opener(chat_url, bypass, provider=prov).open(req, timeout=9.0) as resp:
+                raw_j = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
+            if not isinstance(raw_j, dict):
+                return {"ok": False, "message": "接口返回数据格式异常（非 JSON 对象）"}
             ms = round((time.perf_counter() - t0) * 1000)
             reply_preview = ""
-            choices = raw_j.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                reply_preview = str((choices[0].get("message") or {}).get("content") or "").strip()[:24]
+            choices = raw_j.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                msg_obj = choices[0].get("message")
+                if isinstance(msg_obj, dict):
+                    reply_preview = str(msg_obj.get("content") or "").strip()[:24]
             return {"ok": True, "latency_ms": ms, "message": f"✓ 连接成功！（{preset['label']} · {model}，耗时 {ms}ms{f'，返回: {reply_preview}' if reply_preview else ''}）"}
         except urllib.error.HTTPError as he:
             err_b = he.read().decode("utf-8", errors="replace")
@@ -1206,7 +1286,7 @@ class EmbeddedAntigravityBridge:
                 }
                 try:
                     req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                    with _build_url_opener(url, bypass).open(req, timeout=90.0) as resp:
+                    with _build_url_opener(url, bypass, provider=prov).open(req, timeout=90.0) as resp:
                         active_resp_holder[0] = resp
                         for raw_line in resp:
                             if cancel_event is not None and cancel_event.is_set():
@@ -1221,8 +1301,23 @@ class EmbeddedAntigravityBridge:
                                 chunk = json.loads(data_s)
                             except Exception:
                                 continue
-                            for cand in chunk.get("candidates") or []:
-                                for pt in ((cand.get("content") or {}).get("parts") or []):
+                            if not isinstance(chunk, dict):
+                                continue
+                            cands = chunk.get("candidates")
+                            if not isinstance(cands, list):
+                                continue
+                            for cand in cands:
+                                if not isinstance(cand, dict):
+                                    continue
+                                content = cand.get("content")
+                                if not isinstance(content, dict):
+                                    continue
+                                parts = content.get("parts")
+                                if not isinstance(parts, list):
+                                    continue
+                                for pt in parts:
+                                    if not isinstance(pt, dict):
+                                        continue
                                     tx = str(pt.get("text") or "")
                                     if tx:
                                         if pt.get("thought"):
@@ -1302,7 +1397,7 @@ class EmbeddedAntigravityBridge:
                     "stream": True,
                 }
                 req = urllib.request.Request(chat_url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
-                with _build_url_opener(chat_url, bypass).open(req, timeout=120.0) as resp:
+                with _build_url_opener(chat_url, bypass, provider=prov).open(req, timeout=120.0) as resp:
                     active_resp_holder[0] = resp
                     for raw_line in resp:
                         if cancel_event is not None and cancel_event.is_set():
@@ -1317,10 +1412,14 @@ class EmbeddedAntigravityBridge:
                             chunk = json.loads(data_s)
                         except Exception:
                             continue
-                        choices = chunk.get("choices") or []
-                        if not choices:
+                        if not isinstance(chunk, dict):
                             continue
-                        delta = choices[0].get("delta") or {}
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta")
+                        if not isinstance(delta, dict):
+                            continue
                         r_txt = str(delta.get("reasoning_content") or "")
                         if r_txt:
                             loop.call_soon_threadsafe(q.put_nowait, {"type": "thought", "text": r_txt})

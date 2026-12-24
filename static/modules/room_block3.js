@@ -31,22 +31,9 @@ async function loadWorkspaceTree(opts) {
   }
 }
 
-function getEffectiveTargetFolder() {
-  if (STATE.b3SelectedFolderRel && STATE.b3SelectedFolderRel.startsWith(STATE.currentModule + "/")) {
-    return STATE.b3SelectedFolderRel;
-  }
-  return STATE.currentModule;
-}
-
 function resetB3TargetSubdir() {
   STATE.b3SelectedFolderRel = "";
   renderB3Sidebar();
-}
-
-function getCategoryDisplayName(modId) {
-  const m = STATE.workspaceModules.find(x => x.id === modId);
-  if (m && m.label) return m.label;
-  return MODULE_CLEAN_NAMES[modId] || modId;
 }
 
 function pruneB3MultiSelection() {
@@ -64,10 +51,6 @@ function pruneB3MultiSelection() {
       STATE.b3MultiSelectedFolders.delete(dp);
     }
   }
-}
-
-function getB3MultiTotalCount() {
-  return STATE.b3MultiSelectedFiles.size + STATE.b3MultiSelectedFolders.size;
 }
 
 function updateB3BatchBarUI() {
@@ -1204,6 +1187,11 @@ async function saveCurrentDoc(opts) {
     }
     return;
   }
+  if (STATE._b3SavingLock) {
+    // Coalesce concurrent save triggers so the latest edit is persisted right after current write finishes
+    STATE._b3SavePendingOpts = { silent: Boolean(STATE._b3SavePendingOpts ? (STATE._b3SavePendingOpts.silent && silent) : silent) };
+    return;
+  }
   if (STATE.b3WysiwygActive && STATE.b3ViewMode !== "preview") {
     syncWysiwygToEditor();
   }
@@ -1223,27 +1211,42 @@ async function saveCurrentDoc(opts) {
       return;
     }
   }
-  const r = await fetch("/api/workspace/file", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      rel_path: relPath,
-      content: document.getElementById("b3Editor").value,
-      force_snapshot: !silent,
-    }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    STATE.editorDirty = false;
-    STATE.currentDocPath = d.rel_path;
-    document.getElementById("b3DocPathInput").value = d.rel_path;
-    const nowStr = new Date().toTimeString().slice(0, 8);
-    document.getElementById("b3SaveHint").textContent = silent ? `✓ 已自动保存 ${nowStr}` : "已保存";
-    await Promise.all([loadWorkspaceTree(), STUDIO_BUS.isRoomLoaded("block4") ? loadLogMountOptions() : Promise.resolve()]);
-    loadDocBacklinks(d.rel_path);
-    if (!silent) showToast("已保存文档（已记入时光机历史版本）");
-  } else if (!silent) {
-    showToast("保存失败：" + (d.error || "未知错误"), 4000);
+  STATE._b3SavingLock = true;
+  try {
+    const r = await fetch("/api/workspace/file", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rel_path: relPath,
+        content: document.getElementById("b3Editor").value,
+        force_snapshot: !silent,
+      }),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      STATE.editorDirty = false;
+      STATE.currentDocPath = d.rel_path;
+      document.getElementById("b3DocPathInput").value = d.rel_path;
+      const nowStr = new Date().toTimeString().slice(0, 8);
+      document.getElementById("b3SaveHint").textContent = silent ? `✓ 已自动保存 ${nowStr}` : "已保存";
+      await Promise.all([loadWorkspaceTree(), STUDIO_BUS.isRoomLoaded("block4") ? loadLogMountOptions() : Promise.resolve()]);
+      loadDocBacklinks(d.rel_path);
+      if (!silent) showToast("已保存文档（已记入时光机历史版本）");
+    } else {
+      const errMsg = (d && d.error) || `HTTP ${r.status}`;
+      document.getElementById("b3SaveHint").textContent = "保存失败";
+      if (!silent) showToast("保存失败：" + errMsg, 4000);
+    }
+  } catch (err) {
+    document.getElementById("b3SaveHint").textContent = "保存失败";
+    if (!silent) showToast("保存失败：" + (err?.message || "网络异常"), 4000);
+  } finally {
+    STATE._b3SavingLock = false;
+    if (STATE._b3SavePendingOpts) {
+      const pending = STATE._b3SavePendingOpts;
+      STATE._b3SavePendingOpts = null;
+      await saveCurrentDoc(pending);
+    }
   }
 }
 
@@ -1346,12 +1349,17 @@ function closeWsCreateModal() {
 }
 
 async function confirmWsCreateModal() {
+  if (STATE._wsModalSubmitting) return;
   const ctx = STATE._wsModalCtx;
   if (!ctx) return;
   const val = document.getElementById("wsCreateInput").value.trim();
   if (!val) { showToast("请输入名称"); return; }
 
-  if (ctx.kind === "create_folder") {
+  const confirmBtn = document.getElementById("wsCreateConfirmBtn");
+  STATE._wsModalSubmitting = true;
+  if (confirmBtn) confirmBtn.disabled = true;
+  try {
+    if (ctx.kind === "create_folder") {
     const r = await fetch("/api/workspace/folder", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1409,6 +1417,18 @@ async function confirmWsCreateModal() {
     updateComposerMountHint();
     showToast(`已重命名为：${d.name}`);
   } else if (ctx.kind === "create_doc") {
+    if (/[<>:"/\\|?*]/.test(val) || /^\.+$/.test(val)) {
+      showToast("文件名不能包含 <>:\"/\\|?* 等非法字符", 3600);
+      return;
+    }
+    const clean = /\.(md|txt)$/i.test(val) ? val : val + ".md";
+    const rel = `${ctx.targetDir}/${clean}`;
+    const existsInTree = (STATE.workspaceModules || []).some(m =>
+      (m.files || []).some(f => f.rel_path === rel)
+    );
+    if (existsInTree && !confirm(`目标路径「${rel}」已存在，确定覆盖该文档吗？`)) {
+      return;
+    }
     if (
       STATE.editorDirty &&
       STATE.currentDocPath &&
@@ -1417,18 +1437,39 @@ async function confirmWsCreateModal() {
     ) {
       await saveCurrentDoc({ silent: true });
     }
-    const clean = /\.(md|txt)$/i.test(val) ? val : val + ".md";
-    const rel = `${ctx.targetDir}/${clean}`;
-    closeWsCreateModal();
-    resetB3EditorAfterDelete();
-    STATE.currentDocPath = rel;
-    STATE.b3SelectedFolderRel = ctx.targetDir.includes("/") ? ctx.targetDir : "";
-    document.getElementById("b3DocPathInput").value = rel;
-    const edEl = document.getElementById("b3Editor");
-    edEl.value = `# ${clean.replace(/\.(md|txt)$/i, "")}\n\n`;
-    setB3ViewMode("edit", true);
-    document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(edEl.value);
-    await saveCurrentDoc();
+    const initialContent = `# ${clean.replace(/\.(md|txt)$/i, "")}\n\n`;
+    try {
+      const r = await fetch("/api/workspace/file", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rel_path: rel,
+          content: initialContent,
+          force_snapshot: true,
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d || !d.ok) {
+        showToast("新建文档失败：" + ((d && d.error) || `HTTP ${r.status}`), 4000);
+        return;
+      }
+      closeWsCreateModal();
+      resetB3EditorAfterDelete();
+      STATE.editorDirty = false;
+      STATE.currentDocPath = d.rel_path || rel;
+      STATE.b3SelectedFolderRel = ctx.targetDir.includes("/") ? ctx.targetDir : "";
+      document.getElementById("b3DocPathInput").value = STATE.currentDocPath;
+      const edEl = document.getElementById("b3Editor");
+      edEl.value = initialContent;
+      setB3ViewMode("edit", true);
+      document.getElementById("b3PreviewInner").innerHTML = renderMarkdown(initialContent);
+      document.getElementById("b3SaveHint").textContent = "已保存";
+      await Promise.all([loadWorkspaceTree(), STUDIO_BUS.isRoomLoaded("block4") ? loadLogMountOptions() : Promise.resolve()]);
+      loadDocBacklinks(STATE.currentDocPath);
+      showToast("已新建并保存文档");
+    } catch (err) {
+      showToast("新建文档失败：" + (err?.message || "网络异常"), 4000);
+    }
   } else if (ctx.kind === "edit_category") {
     const r = await fetch("/api/workspace/category", {
       method: "PUT",
@@ -1452,7 +1493,11 @@ async function confirmWsCreateModal() {
     STATE.currentModule = d.category.id;
     STATE.b3SelectedFolderRel = "";
     await loadWorkspaceTree();
-    showToast(`已新增栏目「${d.category.label}」`);
+      showToast(`已新增栏目「${d.category.label}」`);
+    }
+  } finally {
+    STATE._wsModalSubmitting = false;
+    if (confirmBtn) confirmBtn.disabled = false;
   }
 }
 
@@ -1698,24 +1743,38 @@ async function openDocHistoryModal() {
   STATE.selectedHistoryContent = "";
   document.getElementById("docHistoryModal").classList.add("open");
 
-  const r = await fetch(`/api/workspace/history?path=${encodeURIComponent(rel)}`);
-  const d = await r.json();
-  const snaps = (d.ok && d.snapshots) ? d.snapshots : [];
-  STATE.historySnapshots = snaps;
   const listEl = document.getElementById("docHistoryList");
-  if (!snaps.length) {
-    listEl.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--text-muted);font-size:12px;">暂无历史快照（每次按保存或自动保存产生有效改动后将自动归档最近 20 版）</div>`;
-    document.getElementById("docHistoryPreview").textContent = "暂无可回溯的历史快照。";
-    return;
+  try {
+    const r = await fetch(`/api/workspace/history?path=${encodeURIComponent(rel)}`);
+    const d = await r.json();
+    if (!r.ok || !d || !d.ok) {
+      const errMsg = (d && d.error) || `HTTP ${r.status}`;
+      listEl.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--red);font-size:12px;">加载失败：${escHtml(errMsg)}</div>`;
+      document.getElementById("docHistoryPreview").textContent = "加载历史版本失败：" + errMsg;
+      showToast("加载历史版本失败：" + errMsg, 4000);
+      return;
+    }
+    const snaps = d.snapshots || [];
+    STATE.historySnapshots = snaps;
+    if (!snaps.length) {
+      listEl.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--text-muted);font-size:12px;">暂无历史快照（每次按保存或自动保存产生有效改动后将自动归档最近 20 版）</div>`;
+      document.getElementById("docHistoryPreview").textContent = "暂无可回溯的历史快照。";
+      return;
+    }
+    listEl.innerHTML = snaps.map((s, idx) => {
+      return `
+        <div class="hist-snap-item ${idx === 0 ? "active" : ""}" data-hid="${escHtml(s.id)}" onclick="previewHistorySnapshot(this.dataset.hid)">
+          <div style="font-weight:700;color:var(--text-primary);">${escHtml(s.time)}</div>
+          <div style="color:var(--text-muted);font-size:11px;">${s.char_count} 字 · ${s.line_count} 行</div>
+        </div>`;
+    }).join("");
+    await previewHistorySnapshot(snaps[0].id);
+  } catch (err) {
+    const errMsg = err?.message || "网络异常";
+    listEl.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--red);font-size:12px;">加载失败：${escHtml(errMsg)}</div>`;
+    document.getElementById("docHistoryPreview").textContent = "加载历史版本失败：" + errMsg;
+    showToast("加载历史版本失败：" + errMsg, 4000);
   }
-  listEl.innerHTML = snaps.map((s, idx) => {
-    return `
-      <div class="hist-snap-item ${idx === 0 ? "active" : ""}" data-hid="${escHtml(s.id)}" onclick="previewHistorySnapshot(this.dataset.hid)">
-        <div style="font-weight:700;color:var(--text-primary);">${escHtml(s.time)}</div>
-        <div style="color:var(--text-muted);font-size:11px;">${s.char_count} 字 · ${s.line_count} 行</div>
-      </div>`;
-  }).join("");
-  await previewHistorySnapshot(snaps[0].id);
 }
 
 function closeDocHistoryModal() {
@@ -1727,13 +1786,24 @@ async function previewHistorySnapshot(snapId) {
   document.querySelectorAll("#docHistoryList .hist-snap-item").forEach(el => {
     el.classList.toggle("active", el.dataset.hid === snapId);
   });
-  const r = await fetch(`/api/workspace/history-content?path=${encodeURIComponent(rel)}&id=${encodeURIComponent(snapId)}`);
-  const d = await r.json();
-  if (d.ok) {
-    STATE.selectedHistoryId = snapId;
-    STATE.selectedHistoryContent = d.content || "";
-    document.getElementById("docHistoryPreview").textContent = STATE.selectedHistoryContent;
-    document.getElementById("docHistoryRestoreBtn").disabled = false;
+  document.getElementById("docHistoryRestoreBtn").disabled = true;
+  try {
+    const r = await fetch(`/api/workspace/history-content?path=${encodeURIComponent(rel)}&id=${encodeURIComponent(snapId)}`);
+    const d = await r.json();
+    if (r.ok && d && d.ok) {
+      STATE.selectedHistoryId = snapId;
+      STATE.selectedHistoryContent = d.content || "";
+      document.getElementById("docHistoryPreview").textContent = STATE.selectedHistoryContent;
+      document.getElementById("docHistoryRestoreBtn").disabled = false;
+    } else {
+      const errMsg = (d && d.error) || `HTTP ${r.status}`;
+      document.getElementById("docHistoryPreview").textContent = "读取快照失败：" + errMsg;
+      showToast("读取历史快照失败：" + errMsg, 4000);
+    }
+  } catch (err) {
+    const errMsg = err?.message || "网络异常";
+    document.getElementById("docHistoryPreview").textContent = "读取快照失败：" + errMsg;
+    showToast("读取历史快照失败：" + errMsg, 4000);
   }
 }
 
@@ -1861,12 +1931,22 @@ function onGlobalSearchInput() {
       const r = await fetch(`/api/workspace/search?q=${encodeURIComponent(q)}`);
       const d = await r.json();
       if (mySeq !== STATE._gSearchSeq) return;
-      if (!d.ok) return;
+      if (!r.ok || !d || !d.ok) {
+        STATE.gSearchHits = [];
+        document.getElementById("globalSearchElapsed").textContent = "";
+        box.innerHTML = `<div style="padding:24px;text-align:center;color:var(--red);font-size:13px;">搜索失败：${escHtml((d && d.error) || `HTTP ${r.status}`)}</div>`;
+        return;
+      }
       STATE.gSearchHits = d.results || [];
       STATE.gSearchIdx = 0;
       document.getElementById("globalSearchElapsed").textContent = `${STATE.gSearchHits.length} 条结果 (${d.elapsed_ms}ms)`;
       renderGlobalSearchResults();
-    } catch (_e) {}
+    } catch (err) {
+      if (mySeq !== STATE._gSearchSeq) return;
+      STATE.gSearchHits = [];
+      document.getElementById("globalSearchElapsed").textContent = "";
+      box.innerHTML = `<div style="padding:24px;text-align:center;color:var(--red);font-size:13px;">搜索失败：${escHtml(err?.message || "网络或服务异常")}</div>`;
+    }
   }, 110);
 }
 

@@ -25,16 +25,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from backend.log_importer import parse_universal_trpg_log
 from backend.log_renderer import (
     archive_session_images,
     assign_speaker_colors,
+    is_dice_bot_message,
     is_raw_dice_command_line,
     normalize_chinese_punctuation,
     render_html_file_to_pdf_file_async,
     render_replay_xlsx_bytes,
     render_rich_html_log,
     write_rich_html_log_to_file,
-    write_word_mhtml_doc_to_file,
+    write_word_docx_to_file,
 )
 from backend.logger_setup import get_block_logger
 from backend.worker_supervisor import WORKER_SUPERVISOR
@@ -61,6 +63,7 @@ def format_markdown_dual_lines(
     inject_status_events: bool,
     img_path_map: dict[str, str],
     hide_raw_commands: bool = False,
+    hide_dice_bot: bool = False,
     hide_timestamps: bool = False,
     hide_qq_uin: bool = True,
     normalize_cn_punct: bool = False,
@@ -102,6 +105,8 @@ def format_markdown_dual_lines(
                 s_nested_fwd = sm.get("forward")
                 s_has_nested = isinstance(s_nested_fwd, dict) and bool(s_nested_fwd.get("messages") or s_nested_fwd.get("preview_lines"))
                 s_raw_txt = sm.get("text") or ""
+                if hide_dice_bot and is_dice_bot_message(sm, sb_name or sf_name):
+                    continue
                 if hide_raw_commands and not s_imgs and not s_has_nested and is_raw_dice_command_line(s_raw_txt):
                     continue
                 if target_mode == "ic_only" and not s_imgs and not s_has_nested and QQ_STORE._is_ooc_line(s_raw_txt):
@@ -135,7 +140,7 @@ def format_markdown_dual_lines(
     for m in messages:
         if m.get("is_private_chat") and not include_private_whispers:
             continue
-        mid_s = str(m["msg_id"])
+        mid_s = str(m.get("msg_id") or "")
         ev = status_events_by_msgid.get(mid_s)
         txt = m.get("text") or ""
         imgs = m.get("images") or []
@@ -152,6 +157,8 @@ def format_markdown_dual_lines(
             ev_ts_md = "" if hide_timestamps else f" `{ev['time']}`"
             out_lines.append(f"> ⚡ **【状态变更】{ev['character']}**{ev_ts_md}：{d_str}")
 
+        if hide_dice_bot and is_dice_bot_message(m, clean_sname):
+            continue
         if hide_raw_commands and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
             continue
 
@@ -170,15 +177,23 @@ def format_markdown_dual_lines(
         clean_txt = clean_txt.strip()
         if normalize_cn_punct:
             clean_txt = normalize_chinese_punctuation(clean_txt)
+        if clean_txt.count("```") % 2 == 1:
+            clean_txt = clean_txt + "\n```"
         q_info = m.get("quoted")
         q_prefix = f"*(回复 {q_info.get('sender','')}: {str(q_info.get('text',''))[:36]})* " if isinstance(q_info, dict) else ""
 
-        hms = m["time"].split(" ")[-1]
+        hms = str(m.get("time") or "").split(" ")[-1]
         ts_prefix = "" if hide_timestamps else f"`{hms}` "
         if m.get("is_private_chat") and has_mixed_whisper:
-            out_lines.append(f"> ✉️ **【私聊暗线 · {m.get('source_chat_name','秘密通讯')}】** {ts_prefix}**{disp_spk}**: {q_prefix}{clean_txt}")
+            whisper_body = clean_txt.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n> ")
+            out_lines.append(f"> ✉️ **【私聊暗线 · {m.get('source_chat_name','秘密通讯')}】** {ts_prefix}**{disp_spk}**: {q_prefix}{whisper_body}")
         elif is_ooc and clean_txt:
-            out_lines.append(f"{ts_prefix}**{disp_spk}**: *{q_prefix}{clean_txt}*")
+            norm_ooc = clean_txt.replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" in norm_ooc:
+                ooc_fmt = "<br>".join(f"*{seg}*" if seg.strip() else "" for seg in norm_ooc.split("\n"))
+            else:
+                ooc_fmt = f"*{norm_ooc}*"
+            out_lines.append(f"{ts_prefix}**{disp_spk}**: {q_prefix}{ooc_fmt}")
         else:
             out_lines.append(f"{ts_prefix}**{disp_spk}**: {q_prefix}{clean_txt}")
 
@@ -261,18 +276,29 @@ async def api_profile_save(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "chat_id": chat_id})
 
 
+def _parse_exempt_tokens(raw_ex: Any) -> list[str]:
+    """Safely normalize `unfiltered_senders` from str/list/tuple/set without raising on malformed payloads."""
+    if raw_ex is None:
+        return ["self"]
+    if isinstance(raw_ex, str):
+        return [x.strip().lower() for x in raw_ex.split(",") if x.strip()]
+    if isinstance(raw_ex, (list, tuple, set)):
+        return [
+            str(x).strip().lower()
+            for x in raw_ex
+            if not isinstance(x, (dict, list, tuple, set)) and str(x).strip()
+        ]
+    return ["self"]
+
+
 async def api_log_render_preview(request: Request) -> JSONResponse:
     if not ACTIVE_SESSION["loaded"]:
         return JSONResponse({"ok": False, "error": "尚未加载群聊 Log，请先在板块一拉取群记录"}, status_code=400)
     body = await request.json()
     filter_mode = str(body.get("filter_mode") or "all")
-    raw_ex = body.get("unfiltered_senders") or ["self"]
-    if isinstance(raw_ex, str):
-        exempt_tokens = [x.strip().lower() for x in raw_ex.split(",") if x.strip()]
-    else:
-        exempt_tokens = [str(x).strip().lower() for x in raw_ex if str(x).strip()]
+    exempt_tokens = _parse_exempt_tokens(body.get("unfiltered_senders"))
 
-    saved_colors = body.get("speaker_colors") or {}
+    saved_colors = body.get("speaker_colors") if isinstance(body.get("speaker_colors"), dict) else {}
     colors = assign_speaker_colors(list(ACTIVE_SESSION["speakers"].keys()), saved_colors)
     speaker_style = str(body.get("speaker_style") or "clean_name")
     inject_status = bool(body.get("inject_status_events", True))
@@ -281,6 +307,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
     warm_theme = (not dark_theme) and bool(body.get("warm_theme", studio_st.get("theme_mode") == "warm"))
     expand_forwards = bool(body.get("expand_forwards", False))
     hide_raw_cmds = bool(body.get("hide_raw_commands", False))
+    hide_dice_bot = bool(body.get("hide_dice_bot", False))
     hide_timestamps = bool(body.get("hide_timestamps", False))
     hide_qq_uin = bool(body.get("hide_qq_uin", True))
     dice_badges = bool(body.get("highlight_dice_badges", True))
@@ -303,6 +330,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
         dark_theme=dark_theme,
         warm_theme=warm_theme,
         hide_raw_commands=hide_raw_cmds,
+        hide_dice_bot=hide_dice_bot,
         hide_timestamps=hide_timestamps,
         hide_qq_uin=hide_qq_uin,
         highlight_dice_badges=dice_badges,
@@ -317,6 +345,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
     clean_cnt = 0
     filtered_ooc_cnt = 0
     filtered_cmd_cnt = 0
+    filtered_dice_cnt = 0
     filtered_whisper_cnt = 0
     for m in msgs:
         if m.get("is_private_chat") and not inc_whispers:
@@ -326,10 +355,13 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
         imgs = m.get("images") or []
         fls = m.get("files") or []
         has_fwd = isinstance(m.get("forward"), dict)
+        base_n, _ = QQ_STORE._parse_trpg_status_card(m.get("sender_name") or "")
+        if hide_dice_bot and is_dice_bot_message(m, base_n):
+            filtered_dice_cnt += 1
+            continue
         if hide_raw_cmds and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
             filtered_cmd_cnt += 1
             continue
-        base_n, _ = QQ_STORE._parse_trpg_status_card(m.get("sender_name") or "")
         is_ex = QQ_STORE._is_sender_exempt(m, base_n, exempt_tokens)
         is_ooc = QQ_STORE._is_ooc_line(txt) if not has_fwd else False
         if filter_mode == "ic_only" and not is_ex and not imgs and not fls and not has_fwd and is_ooc:
@@ -348,6 +380,7 @@ async def api_log_render_preview(request: Request) -> JSONResponse:
             "clean_count": clean_cnt,
             "filtered_ooc_count": filtered_ooc_cnt,
             "filtered_cmd_count": filtered_cmd_cnt,
+            "filtered_dice_count": filtered_dice_cnt,
             "filtered_whisper_count": filtered_whisper_cnt,
         }
     )
@@ -358,13 +391,8 @@ async def api_log_export(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "请先提取群聊记录"}, status_code=400)
     body = await request.json()
     export_kind = str(body.get("export_kind") or "dual_md")
-    raw_ex = body.get("unfiltered_senders") or ["self"]
-    exempt_tokens = [
-        x.strip().lower()
-        for x in (raw_ex.split(",") if isinstance(raw_ex, str) else raw_ex)
-        if str(x).strip()
-    ]
-    colors = assign_speaker_colors(list(ACTIVE_SESSION["speakers"].keys()), body.get("speaker_colors") or {})
+    exempt_tokens = _parse_exempt_tokens(body.get("unfiltered_senders"))
+    colors = assign_speaker_colors(list(ACTIVE_SESSION["speakers"].keys()), body.get("speaker_colors") if isinstance(body.get("speaker_colors"), dict) else {})
     speaker_style = str(body.get("speaker_style") or "clean_name")
     inject_status = bool(body.get("inject_status_events", True))
     studio_st = load_studio_settings()
@@ -377,6 +405,7 @@ async def api_log_export(request: Request) -> JSONResponse:
     except (ValueError, TypeError):
         min_img_kb = 0
     hide_raw_cmds = bool(body.get("hide_raw_commands", False))
+    hide_dice_bot = bool(body.get("hide_dice_bot", False))
     hide_timestamps = bool(body.get("hide_timestamps", False))
     hide_qq_uin = bool(body.get("hide_qq_uin", True))
     dice_badges = bool(body.get("highlight_dice_badges", True))
@@ -418,6 +447,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             inject_status_events=inject_status,
             img_path_map=img_map,
             hide_raw_commands=hide_raw_cmds,
+            hide_dice_bot=hide_dice_bot,
             hide_timestamps=hide_timestamps,
             hide_qq_uin=hide_qq_uin,
             normalize_cn_punct=norm_punct,
@@ -433,6 +463,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             inject_status_events=inject_status,
             img_path_map=img_map,
             hide_raw_commands=hide_raw_cmds,
+            hide_dice_bot=hide_dice_bot,
             hide_timestamps=hide_timestamps,
             hide_qq_uin=hide_qq_uin,
             normalize_cn_punct=norm_punct,
@@ -468,6 +499,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             dark_theme=dark_theme,
             warm_theme=warm_theme,
             hide_raw_commands=hide_raw_cmds,
+            hide_dice_bot=hide_dice_bot,
             hide_timestamps=hide_timestamps,
             hide_qq_uin=hide_qq_uin,
             highlight_dice_badges=dice_badges,
@@ -482,9 +514,9 @@ async def api_log_export(request: Request) -> JSONResponse:
 
     elif export_kind == "word_doc":
         filter_mode = str(body.get("filter_mode") or "ic_only")
-        out_p = logs_dir / f"{stem}_染色排版.doc"
+        out_p = logs_dir / f"{stem}_染色排版.docx"
         await asyncio.to_thread(
-            write_word_mhtml_doc_to_file,
+            write_word_docx_to_file,
             out_p,
             title=f"{ACTIVE_SESSION['chat_name']} ({ACTIVE_SESSION['period_label']})",
             messages=msgs,
@@ -498,6 +530,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             speaker_style=speaker_style,
             inject_status_events=inject_status,
             hide_raw_commands=hide_raw_cmds,
+            hide_dice_bot=hide_dice_bot,
             hide_timestamps=hide_timestamps,
             hide_qq_uin=hide_qq_uin,
             highlight_dice_badges=dice_badges,
@@ -506,7 +539,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             custom_dice_re=custom_dice_re,
             compress_images=compress_imgs,
         )
-        saved_files.append({"label": "Word 兼容文档 (.doc)", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": len(msgs)})
+        saved_files.append({"label": "Word 文档 (.docx)", "path": str(out_p.resolve()), "rel_path": f"logs/{out_p.name}", "lines": len(msgs)})
 
     elif export_kind == "print_pdf":
         filter_mode = str(body.get("filter_mode") or "ic_only")
@@ -532,6 +565,7 @@ async def api_log_export(request: Request) -> JSONResponse:
                 dark_theme=False,
                 warm_theme=warm_theme,
                 hide_raw_commands=hide_raw_cmds,
+                hide_dice_bot=hide_dice_bot,
                 hide_timestamps=hide_timestamps,
                 hide_qq_uin=hide_qq_uin,
                 highlight_dice_badges=dice_badges,
@@ -571,6 +605,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             filter_mode=filter_mode,
             exempt_tokens=exempt_tokens,
             hide_raw_commands=True,
+            hide_dice_bot=hide_dice_bot,
             hide_timestamps=hide_timestamps,
             normalize_cn_punct=norm_punct,
             include_private_whispers=inc_whispers,
@@ -595,6 +630,8 @@ async def api_log_export(request: Request) -> JSONResponse:
             base_s, _ = QQ_STORE._parse_trpg_status_card(full_s)
             clean_s = base_s or full_s
 
+            if hide_dice_bot and is_dice_bot_message(m, clean_s):
+                continue
             if hide_raw_cmds and not imgs and not fls and not has_fwd and is_raw_dice_command_line(txt):
                 continue
             is_ooc = QQ_STORE._is_ooc_line(txt) if not has_fwd else False
@@ -604,7 +641,7 @@ async def api_log_export(request: Request) -> JSONResponse:
             if filter_mode == "media_only" and not imgs and not fls and not has_fwd:
                 continue
 
-            dt_slash = m["time"].replace("-", "/")
+            dt_slash = str(m.get("time") or "").replace("-", "/")
             uin_tag = "" if hide_qq_uin else (f"(QQ:{m['sender_uin']})" if m.get("sender_uin") else "")
             dsp = clean_s if speaker_style == "clean_name" else full_s
             body_txt = normalize_chinese_punctuation(txt) if norm_punct else txt
@@ -618,6 +655,8 @@ async def api_log_export(request: Request) -> JSONResponse:
                         sm_txt = str(sm.get("text") or "")
                         sm_nested = sm.get("forward")
                         sm_has_nested = isinstance(sm_nested, dict) and bool(sm_nested.get("messages"))
+                        if hide_dice_bot and is_dice_bot_message(sm):
+                            continue
                         if hide_raw_cmds and not sm.get("images") and not sm_has_nested and is_raw_dice_command_line(sm_txt):
                             continue
                         if filter_mode == "ic_only" and not sm.get("images") and not sm_has_nested and QQ_STORE._is_ooc_line(sm_txt):
@@ -656,9 +695,157 @@ async def api_log_export(request: Request) -> JSONResponse:
     )
 
 
+def _is_ooxml_garbage_text(raw_text: str) -> bool:
+    head = (raw_text or "")[:4000]
+    return head.startswith("PK\x03\x04") or ("[Content_Types].xml" in head and "word/" in head)
+
+
+def _extract_uploaded_log_file_text(file_path: Path, filename: str) -> str:
+    """Safely extract clean dialogue text from uploaded `.docx`, `.doc`, `.html`, `.md`, `.txt`, or `.json` file."""
+    from backend.doc_ingestor import _extract_docx, ingest_file
+
+    suffix = Path(filename or "").suffix.lower()
+    head = b""
+    try:
+        with file_path.open("rb") as fp:
+            head = fp.read(8)
+    except OSError:
+        head = b""
+    if suffix == ".docx" or head.startswith(b"PK\x03\x04"):
+        return _extract_docx(file_path)
+    if suffix in {".doc", ".html", ".htm"}:
+        res = ingest_file(file_path)
+        if isinstance(res, dict):
+            return str(res.get("text") or res.get("markdown") or res.get("content") or "")
+        return str(res or "")
+    raw_bytes = file_path.read_bytes()
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode("gb18030")
+        except UnicodeDecodeError:
+            return raw_bytes.decode("utf-8", errors="replace")
+
+
+async def api_log_import_external(request: Request) -> JSONResponse:
+    """Import external .json/.txt/.md/.docx/.doc TRPG log into ACTIVE_SESSION for full Block 2 coloring & export."""
+    ctype = str(request.headers.get("content-type") or "").lower()
+    raw_text = ""
+    title = ""
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        title = str(form.get("title") or "").strip()
+        up_file = form.get("file")
+        if up_file is None or not hasattr(up_file, "read"):
+            return JSONResponse({"ok": False, "error": "未收到有效的上传文件"}, status_code=400)
+        orig_name = str(getattr(up_file, "filename", "") or "log.txt").strip()
+        suffix = Path(orig_name).suffix.lower()
+        if not suffix or len(suffix) > 10:
+            suffix = ".bin"
+        if not title:
+            title = re.sub(r"\.(?:json|md|txt|docx|doc|html|htm)$", "", orig_name, flags=re.IGNORECASE).strip()
+        max_bytes = 50 * 1024 * 1024
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile("wb", suffix=suffix, delete=False) as tf:
+                tmp_path = Path(tf.name)
+                total = 0
+                while True:
+                    chunk = await up_file.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return JSONResponse({"ok": False, "error": "上传的 Log 文件超过 50MB 安全上限"}, status_code=413)
+                    tf.write(chunk)
+            raw_text = await asyncio.to_thread(_extract_uploaded_log_file_text, tmp_path, orig_name)
+        except Exception as exc:
+            log.warning("解析上传外部 Log 失败 (%s): %s", orig_name, exc)
+            return JSONResponse({"ok": False, "error": f"解析文档失败：{exc}"}, status_code=400)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    else:
+        body = await request.json()
+        raw_text = str(body.get("raw_text") or "")
+        title = str(body.get("title") or "").strip()
+        if _is_ooxml_garbage_text(raw_text):
+            return JSONResponse(
+                {"ok": False, "error": "检测到 .docx 二进制原始数据，请重新选择或拖入文件进行解析"},
+                status_code=400,
+            )
+
+    if not raw_text.strip():
+        return JSONResponse({"ok": False, "error": "请上传 .json/.txt/.md/.docx 文件或粘贴跑团记录文本"}, status_code=400)
+    parsed = parse_universal_trpg_log(raw_text)
+    msgs = parsed["messages"]
+    if not msgs:
+        return JSONResponse({"ok": False, "error": "未能解析出有效台词，请检查文件格式或文本内容"}, status_code=400)
+
+    from collections import Counter
+
+    raw_lines: list[str] = []
+    clean_lines: list[str] = []
+    for m in msgs:
+        ts_lbl = str(m.get("time") or m.get("time_str") or "").strip()
+        spk_lbl = str(m.get("sender_name") or m.get("clean_name") or "未知").strip()
+        txt_val = str(m.get("text") or "").strip()
+        line_str = f"[{ts_lbl}] {spk_lbl}: {txt_val}" if ts_lbl else f"{spk_lbl}: {txt_val}"
+        raw_lines.append(line_str)
+        if m.get("images") or m.get("files") or isinstance(m.get("forward"), dict) or not QQ_STORE._is_ooc_line(txt_val):
+            clean_lines.append(line_str)
+    raw_transcript = "\n".join(raw_lines)
+    clean_transcript = "\n".join(clean_lines) or raw_transcript
+
+    speakers_counter = dict(Counter(m["sender_name"] for m in msgs))
+    chat_name = title or parsed["title"]
+    chat_id = f"ext_import_{abs(hash(chat_name)) % 1000000}"
+    ACTIVE_SESSION.clear()
+    ACTIVE_SESSION.update(
+        {
+            "loaded": True,
+            "session_id": chat_id,
+            "chat_id": chat_id,
+            "chat_name": chat_name,
+            "chat_type": "group",
+            "is_group": True,
+            "self_uin": "",
+            "period_label": "外部导入",
+            "extracted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "messages": msgs,
+            "message_count": len(msgs),
+            "speakers": speakers_counter,
+            "status_events": [],
+            "status_events_by_msgid": {},
+            "status_changes": [],
+            "character_states": [],
+            "unique_images": [],
+            "images_by_path": {},
+            "raw_transcript": raw_transcript,
+            "clean_transcript": clean_transcript,
+            "source_kind": "external_import",
+        }
+    )
+    log.info("染色页导入外部 Log 成功: title=%s, count=%d, speakers=%d", chat_name, len(msgs), len(parsed["speakers"]))
+    return JSONResponse(
+        {
+            "ok": True,
+            "session": {
+                "chat_id": chat_id,
+                "chat_name": chat_name,
+                "message_count": len(msgs),
+                "extracted_at": ACTIVE_SESSION["extracted_at"],
+                "speakers": parsed["speakers"],
+            },
+        }
+    )
+
+
 BLOCK2_ROUTES = [
     Route("/api/profiles/{chat_id}", api_profile_get, methods=["GET"]),
     Route("/api/profiles/{chat_id}", api_profile_save, methods=["POST"]),
     Route("/api/log/render-preview", api_log_render_preview, methods=["POST"]),
     Route("/api/log/export", api_log_export, methods=["POST"]),
+    Route("/api/log/import-external", api_log_import_external, methods=["POST"]),
 ]

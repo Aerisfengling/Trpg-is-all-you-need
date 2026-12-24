@@ -220,11 +220,16 @@ def _extract_docx(path: Path) -> str:
         xml_bytes = _read_zip_member_bounded(zf, "word/document.xml")
     root = ET.fromstring(xml_bytes)
     out: list[str] = []
-    for elem in root.iter():
-        if elem.tag == f"{ns}p":
-            txt = "".join(t.text for t in elem.iter(f"{ns}t") if t.text).strip()
-            if txt:
-                out.append(txt)
+    for p_el in root.iter(f"{ns}p"):
+        parts: list[str] = []
+        for child in p_el.iter():
+            if child.tag == f"{ns}t" and child.text:
+                parts.append(child.text)
+            elif child.tag in (f"{ns}br", f"{ns}cr"):
+                parts.append("\n")
+        txt = "".join(parts).strip()
+        if txt:
+            out.append(txt)
     return "\n".join(out)
 
 
@@ -406,60 +411,94 @@ def _extract_pdf(path: Path) -> tuple[str, int]:
     except ImportError:
         return f"[PDF 文件: {path.name} — 正在等待 pypdf 解析组件加载]", 0
 
-    reader = PdfReader(str(path))
-    pages_txt: list[str] = [f"# PDF 规则/设定文档：{path.name}（共 {len(reader.pages)} 页）"]
-    for idx, page in enumerate(reader.pages, 1):
+    try:
+        reader = PdfReader(str(path))
+    except Exception as exc:
+        return f"[PDF 文件解析失败: {path.name} — 文件可能已损坏或截断 ({type(exc).__name__})]", 0
+
+    try:
+        if getattr(reader, "is_encrypted", False):
+            dec = 0
+            try:
+                dec = reader.decrypt("")
+            except Exception:
+                dec = 0
+            if not dec:
+                return f"[PDF 文件已加密: {path.name} — 该 PDF 受密码保护，请先解除密码后再导入]", 0
+    except Exception:
+        return f"[PDF 文件已加密或受保护: {path.name} — 请先解除密码后再导入]", 0
+
+    try:
+        pages = list(reader.pages)
+    except Exception as exc:
+        return f"[PDF 页面结构读取失败: {path.name} — 文件可能已损坏或截断 ({type(exc).__name__})]", 0
+
+    total_pages = len(pages)
+    extracted_pages = 0
+    pages_txt: list[str] = [f"# PDF 规则/设定文档：{path.name}（共 {total_pages} 页）"]
+    for idx, page in enumerate(pages, 1):
         try:
             pt = (page.extract_text() or "").strip()
         except Exception:
             pt = ""
         if pt:
+            extracted_pages += 1
             pages_txt.append(f"\n## [第 {idx} 页]\n{pt}")
-    return "\n".join(pages_txt), len(reader.pages)
+    if total_pages > 0 and extracted_pages == 0:
+        pages_txt.append("\n> ⚠️ 提示：未能提取到任何文字层内容，疑似纯扫描图片版 PDF，请先 OCR 识别后再导入。")
+    return "\n".join(pages_txt), total_pages
 
 
 def ingest_file(path: Path) -> dict[str, Any]:
     """Parse any uploaded TRPG document (.doc/.mht/.docx/.xlsx/.pdf/.txt/.md) into clean UTF-8 Markdown/text."""
     ext = path.suffix.lower()
-    raw = path.read_bytes()
+    with path.open("rb") as fp:
+        head = fp.read(2048)
     doc_kind = "text"
     page_count = 0
 
-    if ext == ".pdf" or raw[:4] == b"%PDF":
+    if ext == ".pdf" or head[:4] == b"%PDF":
         doc_kind = "pdf_rulebook"
         text, page_count = _extract_pdf(path)
-    elif raw[:4] == b"PK\x03\x04":
-        with zipfile.ZipFile(path) as zf:
-            znames = set(zf.namelist())
-        if "xl/workbook.xml" in znames:
-            doc_kind = "xlsx_sheet"
-            text = _extract_xlsx_to_markdown(path)
-        elif "word/document.xml" in znames:
-            doc_kind = "docx"
-            text = _extract_docx(path)
-        else:
+    elif head[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(path) as zf:
+                znames = set(zf.namelist())
+        except (zipfile.BadZipFile, OSError) as exc:
             doc_kind = "zip_archive"
-            text = f"[压缩包文件 {path.name}，内含 {len(znames)} 个文件]"
-    elif raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        doc_kind = "word_ole2_doc"
-        text = _extract_ole2_doc(raw)
-    elif b"Mime-Version:" in raw[:1024] or b"MIME-Version:" in raw[:1024]:
-        doc_kind = "sealdice_mht_log"
-        msg = email.message_from_bytes(raw)
-        parts: list[str] = []
-        for part in msg.walk():
-            if part.get_content_type() == "text/html":
-                payload = part.get_payload(decode=True) or b""
-                charset = part.get_content_charset() or "utf-8"
-                parts.append(_extract_html_text(payload.decode(charset, errors="replace")))
-        text = "\n".join(parts)
-    elif _looks_like_html_document(path, raw):
-        doc_kind = "html_log"
-        h_str = _decode_text_bytes_auto(raw)
-        text = _extract_html_text(h_str)
+            text = f"[压缩/Office 文件解析失败: {path.name} — 文件可能已损坏 ({type(exc).__name__})]"
+        else:
+            if "xl/workbook.xml" in znames:
+                doc_kind = "xlsx_sheet"
+                text = _extract_xlsx_to_markdown(path)
+            elif "word/document.xml" in znames:
+                doc_kind = "docx"
+                text = _extract_docx(path)
+            else:
+                doc_kind = "zip_archive"
+                text = f"[压缩包文件 {path.name}，内含 {len(znames)} 个文件]"
     else:
-        doc_kind = "markdown_or_txt"
-        text = _decode_text_bytes_auto(raw)
+        raw = path.read_bytes()
+        if raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            doc_kind = "word_ole2_doc"
+            text = _extract_ole2_doc(raw)
+        elif b"Mime-Version:" in raw[:1024] or b"MIME-Version:" in raw[:1024]:
+            doc_kind = "sealdice_mht_log"
+            msg = email.message_from_bytes(raw)
+            parts: list[str] = []
+            for part in msg.walk():
+                if part.get_content_type() == "text/html":
+                    payload = part.get_payload(decode=True) or b""
+                    charset = part.get_content_charset() or "utf-8"
+                    parts.append(_extract_html_text(payload.decode(charset, errors="replace")))
+            text = "\n".join(parts)
+        elif _looks_like_html_document(path, raw):
+            doc_kind = "html_log"
+            h_str = _decode_text_bytes_auto(raw)
+            text = _extract_html_text(h_str)
+        else:
+            doc_kind = "markdown_or_txt"
+            text = _decode_text_bytes_auto(raw)
 
     lines = [l for l in text.splitlines() if l.strip()]
     return {
