@@ -6,3 +6,4 @@ websockets>=12.0
 pycryptodome>=3.20.0
 apsw>=3.45.0
 pypdf>=4.2.0
+edge-tts>=6.1.0

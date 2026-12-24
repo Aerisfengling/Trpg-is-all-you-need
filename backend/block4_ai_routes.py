@@ -784,7 +784,8 @@ async def api_pdf_locate(request: Request) -> JSONResponse:
 
 async def api_agy_detect_local(request: Request) -> JSONResponse:
     """Pain point #01-AI: Auto-sniff zero-key local AI environments (Antigravity, dsh, Ollama, LM Studio)."""
-    detected = await asyncio.to_thread(AGY_BRIDGE.detect_local_environments)
+    force_flag = str(request.query_params.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    detected = await asyncio.to_thread(AGY_BRIDGE.detect_local_environments, force_flag)
     return JSONResponse({"ok": True, **detected})
 
 
@@ -798,8 +799,8 @@ async def api_agy_test_connection(request: Request) -> JSONResponse:
 
 
 async def api_agy_config_get(request: Request) -> JSONResponse:
-    st = AGY_BRIDGE.get_public_status()
-    st["history"] = AGY_BRIDGE.history
+    st = await asyncio.to_thread(AGY_BRIDGE.get_public_status)
+    st["history"] = list(AGY_BRIDGE.history)
     return JSONResponse({"ok": True, **st})
 
 

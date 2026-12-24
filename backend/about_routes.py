@@ -700,6 +700,12 @@ async def api_app_backup_restore(request: Request) -> JSONResponse:
                     out["icon_restored"] = True
         except Exception as exc_i:
             log.warning("恢复备份后重建自定义图标略过: %s", exc_i)
+        try:
+            from backend.extension_manager import invalidate_extensions_cache
+
+            invalidate_extensions_cache()
+        except Exception as exc_e:
+            log.warning("恢复备份后刷新扩展列表缓存略过: %s", exc_e)
         log.info("已从备份包恢复工作台数据: 共还原 %d 个文件", out["restored_files"])
         return JSONResponse({"ok": True, **out})
     except Exception as exc:

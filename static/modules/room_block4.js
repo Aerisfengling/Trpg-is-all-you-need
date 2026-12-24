@@ -641,41 +641,59 @@ function selectAiPresetCard(pid) {
   onProviderChange(true);
 }
 
-async function sniffLocalAiEnvironments(toastIt) {
+let _lastLocalAiSniffTs = 0;
+let _lastLocalAiSniffData = null;
+const _LOCAL_AI_SNIFF_TTL_MS = 30000;
+let _agySettingsModalDirty = false;
+
+function _renderLocalAiDetectBanner(d) {
   const banner = document.getElementById("aiLocalDetectBanner");
+  const found = [];
+  if (d.antigravity_desktop && d.antigravity_desktop.available) found.push("反重力客户端(免Key)");
+  if (d.deepseek_harness && d.deepseek_harness.user_logged_in) found.push("DeepSeek Harness(~/.dsh已登录)");
+  if (d.ollama_local && d.ollama_local.available) found.push(`本地 Ollama(${(d.ollama_local.models || []).slice(0, 2).join(",") || "在线"})`);
+  if (d.lmstudio_local && d.lmstudio_local.available) found.push("本地 LM Studio");
+  if (banner) {
+    if (found.length) {
+      banner.style.display = "block";
+      banner.style.background = "";
+      banner.style.color = "";
+      banner.textContent = `✨ 已自动嗅探到本机可用免 Key 环境：${found.join(" · ")}`;
+    } else {
+      banner.style.display = "block";
+      banner.style.background = "var(--qq-blue-soft)";
+      banner.style.color = "var(--qq-blue)";
+      banner.textContent = "💡 本机未开启反重力或 Ollama：直接点选下方「智谱清言 GLM（永久免费）」或「硅基流动 / DeepSeek」粘贴 Key 即可秒连！";
+    }
+  }
+  return found;
+}
+
+async function sniffLocalAiEnvironments(toastIt, force) {
+  const isForce = Boolean(force || toastIt);
+  if (!isForce && _lastLocalAiSniffData && (Date.now() - _lastLocalAiSniffTs) < _LOCAL_AI_SNIFF_TTL_MS) {
+    _renderLocalAiDetectBanner(_lastLocalAiSniffData);
+    return;
+  }
   try {
-    const r = await fetch("/api/agy/detect-local");
+    const r = await fetch(isForce ? "/api/agy/detect-local?force=1" : "/api/agy/detect-local");
     const d = await r.json();
     if (!d.ok) return;
-    const found = [];
-    if (d.antigravity_desktop && d.antigravity_desktop.available) found.push("反重力客户端(免Key)");
-    if (d.deepseek_harness && d.deepseek_harness.user_logged_in) found.push("DeepSeek Harness(~/.dsh已登录)");
-    if (d.ollama_local && d.ollama_local.available) found.push(`本地 Ollama(${(d.ollama_local.models || []).slice(0, 2).join(",") || "在线"})`);
-    if (d.lmstudio_local && d.lmstudio_local.available) found.push("本地 LM Studio");
-    if (banner) {
-      if (found.length) {
-        banner.style.display = "block";
-        banner.textContent = `✨ 已自动嗅探到本机可用免 Key 环境：${found.join(" · ")}`;
-      } else {
-        banner.style.display = "block";
-        banner.style.background = "var(--qq-blue-soft)";
-        banner.style.color = "var(--qq-blue)";
-        banner.textContent = "💡 本机未开启反重力或 Ollama：直接点选下方「智谱清言 GLM（永久免费）」或「硅基流动 / DeepSeek」粘贴 Key 即可秒连！";
-      }
-    }
+    _lastLocalAiSniffTs = Date.now();
+    _lastLocalAiSniffData = d;
+    const found = _renderLocalAiDetectBanner(d);
     if (toastIt) showToast(found.length ? `扫描到本机服务：${found.join("、")}` : "未检测到本机离线模型，推荐使用智谱免费 GLM 或 DeepSeek API");
   } catch (_e) {}
 }
 
-async function loadAgyConfig() {
-  const r = await fetch("/api/agy/config");
-  const d = await r.json();
-  if (!d.ok) return;
-  STATE.agyConfig = d;
-  updateAgyBadge(d);
-  document.getElementById("cfgProvider").value = d.provider || "antigravity_desktop";
-  document.getElementById("cfgModel").value = d.model || "flash";
-  document.getElementById("cfgBaseUrl").value = d.base_url || "";
+function _applyAgyConfigToSettingsForm(d) {
+  if (!d) return;
+  const provEl = document.getElementById("cfgProvider");
+  const modelEl = document.getElementById("cfgModel");
+  const baseUrlEl = document.getElementById("cfgBaseUrl");
+  if (provEl) provEl.value = d.provider || "antigravity_desktop";
+  if (modelEl) modelEl.value = d.model || "flash";
+  if (baseUrlEl) baseUrlEl.value = d.base_url || "";
   if (document.getElementById("cfgDshProvider")) {
     document.getElementById("cfgDshProvider").value = d.dsh_provider || "deepseek-official";
     document.getElementById("cfgDshEffort").value = d.dsh_reasoning_effort || "medium";
@@ -684,9 +702,30 @@ async function loadAgyConfig() {
       ? `✓ 已内置官方 DeepSeek Harness Windows 原生运行时 (dsh v${d.dsh_version || "0.2.3"})${d.dsh_user_login ? " · 已检测到 ~/.dsh 登录态" : ""}`
       : "⚠ 未检测到 deepseek-harness-sdk 运行时（可改选「DeepSeek 官方 API」纯 HTTP 直连，无需运行时！）";
   }
-  document.getElementById("cfgKeyMaskHint").textContent = d.masked_key ? `已保存密钥 (${d.masked_key})` : "";
+  const maskEl = document.getElementById("cfgKeyMaskHint");
+  if (maskEl) maskEl.textContent = d.masked_key ? `已保存密钥 (${d.masked_key})` : "";
   renderAiPresetCards(d.provider);
   syncApplyKeyLinkUI(d.provider);
+}
+
+async function loadAgyConfig(opts) {
+  const preserveIfModalDirty = Boolean(opts && opts.preserveIfModalDirty);
+  const r = await fetch("/api/agy/config");
+  const d = await r.json();
+  if (!d.ok) return;
+  STATE.agyConfig = d;
+  updateAgyBadge(d);
+  const modalOpen = Boolean(document.getElementById("agySettingsModal")?.classList.contains("open"));
+  if (preserveIfModalDirty && modalOpen && _agySettingsModalDirty) {
+    const statusEl = document.getElementById("dshRuntimeStatusLine");
+    if (statusEl) {
+      statusEl.textContent = d.dsh_installed
+        ? `✓ 已内置官方 DeepSeek Harness Windows 原生运行时 (dsh v${d.dsh_version || "0.2.3"})${d.dsh_user_login ? " · 已检测到 ~/.dsh 登录态" : ""}`
+        : "⚠ 未检测到 deepseek-harness-sdk 运行时（可改选「DeepSeek 官方 API」纯 HTTP 直连，无需运行时！）";
+    }
+    return;
+  }
+  _applyAgyConfigToSettingsForm(d);
 }
 
 function syncApplyKeyLinkUI(providerId) {
@@ -775,12 +814,41 @@ async function quickSwitchEngine(targetProvider) {
 }
 
 function openAgySettingsModal() {
-  loadAgyConfig();
-  sniffLocalAiEnvironments(false);
+  _agySettingsModalDirty = false;
+  ["cfgModel", "cfgBaseUrl", "cfgApiKey"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.dataset.dirtyBound !== "1") {
+      el.dataset.dirtyBound = "1";
+      el.addEventListener("input", () => {
+        if (document.getElementById("agySettingsModal")?.classList.contains("open")) {
+          _agySettingsModalDirty = true;
+        }
+      });
+    }
+  });
+  ["cfgDshProvider", "cfgDshEffort"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.dataset.dirtyBound !== "1") {
+      el.dataset.dirtyBound = "1";
+      el.addEventListener("change", () => {
+        if (document.getElementById("agySettingsModal")?.classList.contains("open")) {
+          _agySettingsModalDirty = true;
+        }
+      });
+    }
+  });
   document.getElementById("cfgApiKey").value = "";
   const resBox = document.getElementById("agyConnTestResult");
   if (resBox) resBox.style.display = "none";
+  if (STATE.agyConfig) {
+    _applyAgyConfigToSettingsForm(STATE.agyConfig);
+  }
+  if (_lastLocalAiSniffData) {
+    _renderLocalAiDetectBanner(_lastLocalAiSniffData);
+  }
   document.getElementById("agySettingsModal").classList.add("open");
+  loadAgyConfig({ preserveIfModalDirty: true });
+  sniffLocalAiEnvironments(false, false);
 }
 
 function closeAgySettingsModal() {
@@ -788,6 +856,9 @@ function closeAgySettingsModal() {
 }
 
 function onProviderChange(fromCard) {
+  if (document.getElementById("agySettingsModal")?.classList.contains("open")) {
+    _agySettingsModalDirty = true;
+  }
   const p = document.getElementById("cfgProvider").value;
   const m = document.getElementById("cfgModel");
   const bu = document.getElementById("cfgBaseUrl");

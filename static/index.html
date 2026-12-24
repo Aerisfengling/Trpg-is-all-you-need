@@ -1272,7 +1272,7 @@
       </details>
 
       <!-- 分房通电架构：按需房间状态 + 独立后台小车间 + 功能开关与拖入式本地扩展仓 -->
-      <details id="settingsExtensionBayDetails" style="margin-top:10px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--bg-sidebar);">
+      <details id="settingsExtensionBayDetails" ontoggle="if(this.open) loadExtensionsAndOptionalFeatures({ force: false })" style="margin-top:10px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--bg-sidebar);">
         <summary style="font-size:12.5px;font-weight:700;cursor:pointer;color:var(--text-primary);display:flex;align-items:center;justify-content:space-between;">
           <span>🧩 功能模块开关与本地扩展仓（分房隔离架构）</span>
           <span class="ver-pill" style="font-size:10.5px;">按需加载 · 0 臃肿</span>

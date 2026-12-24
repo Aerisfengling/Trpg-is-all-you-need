@@ -1251,6 +1251,23 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Note: `room_block2.js` (染色), `room_block3.js` (写作与所见即所得), and `room_about.js` (关于/裁剪器/社区弹窗)
   // remain 100% sleeping on disk at startup (0 parse cost, 0 hidden DOM render) until opened!
 
+  // Quietly preload settings & extension rooms during browser idle so opening `⚙ 设置` has zero cold-load stall
+  (function scheduleIdlePreloadSettingsRooms() {
+    const _preload = () => {
+      if (!STUDIO_BUS.isRoomLoaded("settings_dice")) {
+        STUDIO_BUS.ensureRoomLoaded("settings_dice").catch(() => {});
+      }
+      if (!STUDIO_BUS.isRoomLoaded("extensions")) {
+        STUDIO_BUS.ensureRoomLoaded("extensions").catch(() => {});
+      }
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(_preload, { timeout: 2000 });
+    } else {
+      setTimeout(_preload, 800);
+    }
+  })();
+
   // Check GitHub release update automatically on every startup (~1.2s non-blocking delay) and every 24 hours!
   setTimeout(() => { runAutoGithubUpdateCheck("startup"); }, 1200);
   setInterval(() => {

@@ -142,11 +142,23 @@ function renderExtensionBaySettingsUI(data) {
   }
 }
 
-async function loadExtensionsAndOptionalFeatures() {
+let _lastExtensionsFetchTs = 0;
+let _lastExtensionsPayload = null;
+const _EXTENSIONS_CACHE_TTL_MS = 15000;
+
+async function loadExtensionsAndOptionalFeatures(opts) {
+  const force = Boolean(opts && opts.force);
+  const refreshLogs = Boolean(opts && opts.refreshLogs);
+  if (!force && _lastExtensionsPayload && (Date.now() - _lastExtensionsFetchTs) < _EXTENSIONS_CACHE_TTL_MS) {
+    renderExtensionBaySettingsUI(_lastExtensionsPayload);
+    return _lastExtensionsPayload;
+  }
   try {
-    const r = await fetch("/api/app/extensions");
+    const r = await fetch(force ? "/api/app/extensions?force=1" : "/api/app/extensions");
     const d = await r.json();
     if (!d.ok) return;
+    _lastExtensionsFetchTs = Date.now();
+    _lastExtensionsPayload = d;
     STATE.installedExtensions = d.extensions || [];
     applyOptionalFeatureSwitchesToRail(d.optional_features);
     renderRailExtensionsSlot();
@@ -154,9 +166,10 @@ async function loadExtensionsAndOptionalFeatures() {
     if (typeof syncB2ReplayStudioBtnVisibility === "function") {
       syncB2ReplayStudioBtnVisibility();
     }
-    if (typeof STUDIO_BUS !== "undefined" && STUDIO_BUS.isRoomLoaded("block4") && typeof loadLogMountOptions === "function") {
+    if (refreshLogs && typeof STUDIO_BUS !== "undefined" && STUDIO_BUS.isRoomLoaded("block4") && typeof loadLogMountOptions === "function") {
       loadLogMountOptions();
     }
+    return d;
   } catch (_e) {}
 }
 
@@ -178,15 +191,16 @@ async function toggleOptionalStudioFeature(featureId, enabled) {
     });
     const d = await r.json();
     if (r.ok && d && d.ok) {
+      if (_lastExtensionsPayload) _lastExtensionsPayload.optional_features = d.optional_features;
       applyOptionalFeatureSwitchesToRail(d.optional_features);
       showToast(enabled ? "已开启侧栏快捷工具" : "已隐藏侧栏快捷工具（界面更精简）");
     } else {
       showToast("切换失败：" + ((d && d.error) || `HTTP ${r.status}`), 3800);
-      await loadExtensionsAndOptionalFeatures();
+      await loadExtensionsAndOptionalFeatures({ force: true });
     }
   } catch (err) {
     showToast("切换失败：" + (err?.message || "网络异常"), 3800);
-    await loadExtensionsAndOptionalFeatures();
+    await loadExtensionsAndOptionalFeatures({ force: true });
   }
 }
 
@@ -211,7 +225,7 @@ async function handleInstallExtensionZip(fileList) {
       failedList.push(`${f.name}: ${err.message}`);
     }
   }
-  await loadExtensionsAndOptionalFeatures();
+  await loadExtensionsAndOptionalFeatures({ force: true, refreshLogs: true });
   const extViewActive = Boolean(document.getElementById("blockExtensionView")?.classList.contains("active"));
   if (extViewActive && STATE.activeExtensionId && installedList.some(x => x && x.id === STATE.activeExtensionId)) {
     reloadActiveExtensionSandbox();
@@ -244,7 +258,7 @@ async function toggleInstalledExtension(extId, enabled) {
     const d = await r.json();
     if (!d.ok) {
       showToast("切换失败：" + d.error, 3800);
-      await loadExtensionsAndOptionalFeatures();
+      await loadExtensionsAndOptionalFeatures({ force: true });
       return;
     }
     if (!enabled && STATE.activeExtensionId === extId) {
@@ -260,11 +274,11 @@ async function toggleInstalledExtension(extId, enabled) {
       }
       await switchBlock("block1");
     }
-    await loadExtensionsAndOptionalFeatures();
+    await loadExtensionsAndOptionalFeatures({ force: true, refreshLogs: true });
     showToast(enabled ? "已启用扩展模块" : "已停用扩展模块（已释放沙盒资源）");
   } catch (err) {
     showToast("切换失败：" + (err?.message || "网络异常"), 3800);
-    await loadExtensionsAndOptionalFeatures();
+    await loadExtensionsAndOptionalFeatures({ force: true });
   }
 }
 
@@ -337,7 +351,7 @@ async function uninstallExtensionModule(extId, extName) {
       }
       await switchBlock("block1");
     }
-    await loadExtensionsAndOptionalFeatures();
+    await loadExtensionsAndOptionalFeatures({ force: true, refreshLogs: true });
     if (deleteExtraFolders && Array.isArray(d.deleted_extra_folders) && d.deleted_extra_folders.length > 0) {
       if (typeof loadWorkspaceTree === "function") {
         try { await loadWorkspaceTree({ skipAutoOpen: true }); } catch (_e) {}
@@ -351,7 +365,7 @@ async function uninstallExtensionModule(extId, extName) {
     showToast(notes.length ? `已卸载「${displayName}」（${notes.join("、")}）` : `已卸载扩展模块「${displayName}」`);
   } catch (err) {
     showToast("卸载失败：" + (err?.message || "网络异常"), 3800);
-    await loadExtensionsAndOptionalFeatures();
+    await loadExtensionsAndOptionalFeatures({ force: true });
   }
 }
 

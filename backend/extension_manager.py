@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import json
 import mimetypes
@@ -24,6 +25,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 import zipfile
 from typing import Any
 
@@ -42,6 +44,16 @@ EXTENSIONS_DIR = STUDIO_ROOT / "extensions"
 EXTENSION_DATA_DIR = CONFIG_DIR / "extension_data"
 EXTENSIONS_STATE_FILE = CONFIG_DIR / "extensions_state.json"
 _EXT_LOCK = threading.RLock()
+_EXT_LIST_CACHE_TS: float = 0.0
+_EXT_LIST_CACHE_VAL: list[dict[str, Any]] | None = None
+_EXT_LIST_CACHE_TTL: float = 15.0
+
+
+def invalidate_extensions_cache() -> None:
+    global _EXT_LIST_CACHE_TS, _EXT_LIST_CACHE_VAL
+    with _EXT_LOCK:
+        _EXT_LIST_CACHE_TS = 0.0
+        _EXT_LIST_CACHE_VAL = None
 _MAX_EXT_STORAGE_BYTES = 2 * 1024 * 1024
 _MAX_EXT_STORAGE_KEYS = 200
 _MAX_EXT_ASSET_TEXT_BYTES = 4 * 1024 * 1024
@@ -541,7 +553,13 @@ def collect_active_extension_ai_knowledge_sync() -> list[dict[str, Any]]:
     return out
 
 
-def list_installed_extensions() -> list[dict[str, Any]]:
+def list_installed_extensions(force: bool = False) -> list[dict[str, Any]]:
+    global _EXT_LIST_CACHE_TS, _EXT_LIST_CACHE_VAL
+    now = time.monotonic()
+    if not force:
+        with _EXT_LOCK:
+            if _EXT_LIST_CACHE_VAL is not None and (now - _EXT_LIST_CACHE_TS) < _EXT_LIST_CACHE_TTL:
+                return copy.deepcopy(_EXT_LIST_CACHE_VAL)
     EXTENSIONS_DIR.mkdir(parents=True, exist_ok=True)
     st = _load_ext_state()
     enabled_map = st["enabled_extensions"]
@@ -589,7 +607,10 @@ def list_installed_extensions() -> list[dict[str, Any]]:
             )
         except Exception as exc:
             log.warning("跳过损坏的扩展目录 %s: %s", sub.name, exc)
-    return items
+    with _EXT_LOCK:
+        _EXT_LIST_CACHE_VAL = items
+        _EXT_LIST_CACHE_TS = time.monotonic()
+    return copy.deepcopy(items)
 
 
 def _is_macos_zip_junk(filename: str) -> bool:
@@ -741,12 +762,13 @@ def install_extension_zip_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 st = _load_ext_state()
                 st["enabled_extensions"][ext_id] = True
                 _save_ext_state(st)
+                invalidate_extensions_cache()
         finally:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
     log.info("已安全安装本地扩展模块: %s (%s v%s, upgraded_from=%s)", mf["name"], ext_id, mf["version"], upgraded_from or "-")
-    all_exts = list_installed_extensions()
+    all_exts = list_installed_extensions(force=True)
     installed = next((x for x in all_exts if x["id"] == ext_id), mf)
     if upgraded_from:
         installed = {**installed, "upgraded_from": upgraded_from}
@@ -755,8 +777,9 @@ def install_extension_zip_bytes(raw_bytes: bytes) -> dict[str, Any]:
 
 # ==================== HTTP Routes ====================
 async def api_architecture_and_extensions_get(request: Request) -> JSONResponse:
+    force_flag = str(request.query_params.get("force") or "").strip().lower() in {"1", "true", "yes"}
     st = await asyncio.to_thread(_load_ext_state)
-    exts = await asyncio.to_thread(list_installed_extensions)
+    exts = await asyncio.to_thread(list_installed_extensions, force_flag)
     return JSONResponse(
         {
             "ok": True,
@@ -786,6 +809,7 @@ def _set_extension_enabled_sync(ext_id: str, enabled: bool | None) -> None:
         else:
             st["enabled_extensions"][ext_id] = enabled
         _save_ext_state(st)
+        invalidate_extensions_cache()
 
 
 async def api_optional_feature_toggle(request: Request) -> JSONResponse:
@@ -891,6 +915,7 @@ async def api_extension_uninstall_delete(request: Request) -> JSONResponse:
     if ext_dir.is_dir() and ext_dir.is_relative_to(base_abs) and ext_dir != base_abs:
         try:
             await asyncio.to_thread(shutil.rmtree, ext_dir)
+            invalidate_extensions_cache()
         except OSError as exc:
             log.warning("卸载扩展目录失败 (%s): %s", ext_id, exc)
             return JSONResponse(
@@ -1005,6 +1030,7 @@ def _write_ext_storage_sync(ext_id: str, mode: str, patch_data: Any, delete_keys
             raise ValueError(f"单扩展持久化存档超出 {_MAX_EXT_STORAGE_BYTES // (1024 * 1024)}MB 安全上限")
         fp = EXTENSION_DATA_DIR / f"{ext_id}.json"
         save_json_file(fp, nxt)
+        invalidate_extensions_cache()
         return nxt, len(encoded)
 
 

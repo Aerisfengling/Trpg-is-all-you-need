@@ -8,8 +8,10 @@ const _DEFAULT_STAT_KW = "HP, MP, SAN, IP, FP, PD, MD, AC, DC, STA, 生命, 体�
 const _DEFAULT_DICE_KW = "大成功, 大失败, 极难成功, 困难成功, 成功, 失败, 检定, 豁免, 先攻, 暗骰, Critical, Fumble, Hope, Fear";
 
 function applyStudioSettingsToUI(st) {
-  const prevTheme = STATE.studioSettings?.theme_mode;
-  STATE.studioSettings = {
+  const prevTheme = document.documentElement.getAttribute("data-theme") || "";
+  const prevFontScale = document.documentElement.getAttribute("data-font-scale") || "";
+  const prevAutoSave = STATE._appliedAutoSaveMinutes;
+  const next = {
     auto_save_minutes: st.auto_save_minutes !== undefined ? Number(st.auto_save_minutes) : 2,
     close_to_minimize: Boolean(st.close_to_minimize),
     minimize_to_tray: Boolean(st.minimize_to_tray),
@@ -18,37 +20,55 @@ function applyStudioSettingsToUI(st) {
     stat_keywords: st.stat_keywords !== undefined ? String(st.stat_keywords) : _DEFAULT_STAT_KW,
     dice_keywords: st.dice_keywords !== undefined ? String(st.dice_keywords) : _DEFAULT_DICE_KW,
   };
-  document.documentElement.setAttribute("data-theme", STATE.studioSettings.theme_mode);
-  document.documentElement.setAttribute("data-font-scale", STATE.studioSettings.font_scale);
+  STATE.studioSettings = next;
+
+  const themeChanged = prevTheme !== next.theme_mode;
+  const fontScaleChanged = prevFontScale !== next.font_scale;
+  const autoSaveChanged = prevAutoSave !== next.auto_save_minutes;
+
+  if (themeChanged) {
+    document.documentElement.setAttribute("data-theme", next.theme_mode);
+  }
+  if (fontScaleChanged) {
+    document.documentElement.setAttribute("data-font-scale", next.font_scale);
+  }
 
   document.querySelectorAll("#settingsThemeGrid .theme-card").forEach(b => {
-    b.classList.toggle("active", b.dataset.tmode === STATE.studioSettings.theme_mode);
+    const active = b.dataset.tmode === next.theme_mode;
+    if (b.classList.contains("active") !== active) b.classList.toggle("active", active);
   });
   document.querySelectorAll("#settingsFontScalePills .as-pill").forEach(b => {
-    b.classList.toggle("active", b.dataset.fscale === STATE.studioSettings.font_scale);
+    const active = b.dataset.fscale === next.font_scale;
+    if (b.classList.contains("active") !== active) b.classList.toggle("active", active);
   });
   document.querySelectorAll("#settingsAutoSavePills .as-pill").forEach(b => {
-    b.classList.toggle("active", Number(b.dataset.asmin) === STATE.studioSettings.auto_save_minutes);
+    const active = Number(b.dataset.asmin) === next.auto_save_minutes;
+    if (b.classList.contains("active") !== active) b.classList.toggle("active", active);
   });
   const ck = document.getElementById("cfgCloseToMinimize");
-  if (ck) ck.checked = STATE.studioSettings.close_to_minimize;
+  if (ck && ck.checked !== next.close_to_minimize) ck.checked = next.close_to_minimize;
   const ckTray = document.getElementById("cfgMinimizeToTray");
-  if (ckTray) ckTray.checked = STATE.studioSettings.minimize_to_tray;
+  if (ckTray && ckTray.checked !== next.minimize_to_tray) ckTray.checked = next.minimize_to_tray;
   const skEl = document.getElementById("cfgStatKeywords");
-  if (skEl) skEl.value = STATE.studioSettings.stat_keywords;
+  if (skEl && skEl.value !== next.stat_keywords) skEl.value = next.stat_keywords;
   const dkEl = document.getElementById("cfgDiceKeywords");
-  if (dkEl) dkEl.value = STATE.studioSettings.dice_keywords;
+  if (dkEl && dkEl.value !== next.dice_keywords) dkEl.value = next.dice_keywords;
 
-  restartAutoSaveTimer();
-  if (prevTheme !== STATE.studioSettings.theme_mode) {
-    if (typeof window.markRoomCacheDirty === "function") window.markRoomCacheDirty("block2");
-    const b2Active = document.getElementById("block2")?.classList.contains("active");
-    if (b2Active && STATE.activeSession && typeof refreshB2Preview === "function") {
-      refreshB2Preview();
-    }
+  if (autoSaveChanged) {
+    STATE._appliedAutoSaveMinutes = next.auto_save_minutes;
+    restartAutoSaveTimer();
   }
-  if (typeof notifyActiveExtensionThemeChanged === "function") {
-    notifyActiveExtensionThemeChanged(STATE.studioSettings.theme_mode);
+  if (themeChanged) {
+    if (prevTheme) {
+      if (typeof window.markRoomCacheDirty === "function") window.markRoomCacheDirty("block2");
+      const b2Active = document.getElementById("block2")?.classList.contains("active");
+      if (b2Active && STATE.activeSession && typeof refreshB2Preview === "function") {
+        refreshB2Preview();
+      }
+    }
+    if (typeof notifyActiveExtensionThemeChanged === "function") {
+      notifyActiveExtensionThemeChanged(next.theme_mode);
+    }
   }
 }
 
@@ -77,7 +97,9 @@ async function loadStudioSettings() {
 function openStudioSettingsModal() {
   applyStudioSettingsToUI(STATE.studioSettings);
   document.getElementById("studioSettingsModal").classList.add("open");
-  loadExtensionsAndOptionalFeatures();
+  if (document.getElementById("settingsExtensionBayDetails")?.open) {
+    loadExtensionsAndOptionalFeatures({ force: false });
+  }
 }
 
 function closeStudioSettingsModal() {
@@ -88,9 +110,6 @@ async function selectStudioTheme(mode) {
   STATE.studioSettings.theme_mode = mode;
   applyStudioSettingsToUI(STATE.studioSettings);
   await saveStudioSettingsImmediate();
-  if (STATE.activeSession && document.getElementById("block2").classList.contains("active")) {
-    refreshB2Preview();
-  }
 }
 
 async function selectStudioFontScale(scale) {
@@ -161,7 +180,7 @@ async function handleRestoreBackupZip(files) {
   }
   const refreshTasks = [loadStudioSettings(), loadWorkspaceTree(), loadUploads(), loadLogMountOptions()];
   if (typeof loadAppIconMeta === "function") refreshTasks.push(loadAppIconMeta());
-  if (typeof loadExtensionsAndOptionalFeatures === "function") refreshTasks.push(loadExtensionsAndOptionalFeatures());
+  if (typeof loadExtensionsAndOptionalFeatures === "function") refreshTasks.push(loadExtensionsAndOptionalFeatures({ force: true }));
   await Promise.all(refreshTasks);
   showToast(`✓ 成功恢复 ${d.restored_files} 个文件！`);
 }

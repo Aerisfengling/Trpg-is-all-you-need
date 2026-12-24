@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import copy
 import ipaddress
 import json
 import os
@@ -570,16 +572,31 @@ def _discover_host_dsh_binary() -> tuple[str | None, str]:
     return None, ""
 
 
-def _probe_dsh_runtime() -> tuple[bool, str]:
+_DSH_PROBE_CACHE_LOCK = threading.Lock()
+_DSH_PROBE_CACHE_TS: float = 0.0
+_DSH_PROBE_CACHE_VAL: tuple[bool, str] = (False, "")
+_DSH_PROBE_CACHE_TTL: float = 45.0
+
+
+def _probe_dsh_runtime(force: bool = False) -> tuple[bool, str]:
     """Check whether `deepseek_harness` SDK client and an installed host `dsh` runtime binary are available."""
+    global _DSH_PROBE_CACHE_TS, _DSH_PROBE_CACHE_VAL
+    now = time.monotonic()
+    if not force:
+        with _DSH_PROBE_CACHE_LOCK:
+            if _DSH_PROBE_CACHE_TS > 0.0 and (now - _DSH_PROBE_CACHE_TS) < _DSH_PROBE_CACHE_TTL:
+                return _DSH_PROBE_CACHE_VAL
     try:
         import deepseek_harness  # noqa: F401
     except Exception:
-        return False, ""
-    dsh_bin, ver = _discover_host_dsh_binary()
-    if dsh_bin:
-        return True, ver or "installed"
-    return False, ""
+        res: tuple[bool, str] = (False, "")
+    else:
+        dsh_bin, ver = _discover_host_dsh_binary()
+        res = (True, ver or "installed") if dsh_bin else (False, "")
+    with _DSH_PROBE_CACHE_LOCK:
+        _DSH_PROBE_CACHE_VAL = res
+        _DSH_PROBE_CACHE_TS = time.monotonic()
+    return res
 
 
 class EmbeddedAntigravityBridge:
@@ -611,6 +628,10 @@ class EmbeddedAntigravityBridge:
         self._ls_ping_cache_ts: float = 0.0
         self._ls_ping_cache_ok: bool = False
         self._ls_ping_cache_ttl: float = 8.0
+        self._local_env_cache_lock = threading.Lock()
+        self._local_env_cache_ts: float = 0.0
+        self._local_env_cache_val: dict[str, Any] | None = None
+        self._local_env_cache_ttl: float = 20.0
 
         self._lock = asyncio.Lock()
         self.history: list[dict[str, Any]] = []
@@ -848,30 +869,45 @@ class EmbeddedAntigravityBridge:
             return saved or preset_url
         return preset_url or saved
 
-    def detect_local_environments(self) -> dict[str, Any]:
-        ls_alive = self._ping_local_antigravity()
-        dsh_installed, dsh_ver = _probe_dsh_runtime()
-        dsh_login = self._has_user_dsh_login()
-
-        ollama_models: list[str] = []
+    @staticmethod
+    def _probe_ollama_models(timeout: float = 0.25) -> list[str]:
         try:
             req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
-            with _no_proxy_opener().open(req, timeout=0.65) as resp:
+            with _no_proxy_opener().open(req, timeout=timeout) as resp:
                 j = json.loads(resp.read().decode("utf-8"))
-                ollama_models = [str(m.get("name")) for m in (j.get("models") or []) if m.get("name")]
+                return [str(m.get("name")) for m in (j.get("models") or []) if m.get("name")]
         except Exception:
-            pass
+            return []
 
-        lmstudio_models: list[str] = []
+    @staticmethod
+    def _probe_lmstudio_models(timeout: float = 0.25) -> list[str]:
         try:
             req = urllib.request.Request("http://127.0.0.1:1234/v1/models", method="GET")
-            with _no_proxy_opener().open(req, timeout=0.65) as resp:
+            with _no_proxy_opener().open(req, timeout=timeout) as resp:
                 j = json.loads(resp.read().decode("utf-8"))
-                lmstudio_models = [str(m.get("id")) for m in (j.get("data") or []) if m.get("id")]
+                return [str(m.get("id")) for m in (j.get("data") or []) if m.get("id")]
         except Exception:
-            pass
+            return []
 
-        return {
+    def detect_local_environments(self, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force:
+            with self._local_env_cache_lock:
+                if self._local_env_cache_val is not None and (now - self._local_env_cache_ts) < self._local_env_cache_ttl:
+                    return copy.deepcopy(self._local_env_cache_val)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_ls = pool.submit(self._ping_local_antigravity, force)
+            fut_dsh = pool.submit(_probe_dsh_runtime, force)
+            fut_ollama = pool.submit(self._probe_ollama_models, 0.25)
+            fut_lm = pool.submit(self._probe_lmstudio_models, 0.25)
+            dsh_login = self._has_user_dsh_login()
+            ls_alive = fut_ls.result()
+            dsh_installed, dsh_ver = fut_dsh.result()
+            ollama_models = fut_ollama.result()
+            lmstudio_models = fut_lm.result()
+
+        result = {
             "antigravity_alive": ls_alive,
             "antigravity_desktop": {"available": ls_alive},
             "dsh_installed": dsh_installed,
@@ -885,6 +921,10 @@ class EmbeddedAntigravityBridge:
             "lmstudio_models": lmstudio_models,
             "lmstudio_local": {"available": len(lmstudio_models) > 0, "models": lmstudio_models},
         }
+        with self._local_env_cache_lock:
+            self._local_env_cache_val = result
+            self._local_env_cache_ts = time.monotonic()
+        return copy.deepcopy(result)
 
     def get_public_status(self) -> dict[str, Any]:
         cfg = self.load_settings()
